@@ -1,0 +1,499 @@
+use std::fmt;
+use std::{ops::Range, path::Path};
+
+use ropey::Rope;
+use tree_sitter::{InputEdit, Language, Parser, Point, Tree};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BufferChange {
+    pub start_char: usize,
+    pub old_end_char: usize,
+    pub new_end_char: usize,
+}
+
+#[derive(Clone, Debug)]
+struct Snapshot {
+    text: Rope,
+    cursor: usize,
+    selection: Option<Range<usize>>,
+}
+
+#[derive(Debug)]
+pub struct EditorBuffer {
+    text: Rope,
+    cursor: usize,
+    selection: Option<Range<usize>>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    saved_text: Rope,
+}
+
+impl EditorBuffer {
+    pub fn new(text: &str) -> Self {
+        let text = Rope::from_str(text);
+        Self {
+            saved_text: text.clone(),
+            text,
+            cursor: 0,
+            selection: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+
+    pub fn text(&self) -> &Rope {
+        &self.text
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn selection(&self) -> Option<Range<usize>> {
+        self.selection.clone()
+    }
+
+    pub fn is_modified(&self) -> bool {
+        self.text != self.saved_text
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.text.len_lines()
+    }
+
+    pub fn line(&self, line: usize) -> Option<String> {
+        (line < self.text.len_lines()).then(|| self.text.line(line).to_string())
+    }
+
+    pub fn move_cursor(&mut self, char_index: usize, extend_selection: bool) {
+        let target = char_index.min(self.text.len_chars());
+        if extend_selection {
+            let anchor = self.selection.as_ref().map_or(self.cursor, |range| {
+                if self.cursor == range.start {
+                    range.end
+                } else {
+                    range.start
+                }
+            });
+            self.selection = (anchor != target).then(|| anchor.min(target)..anchor.max(target));
+        } else {
+            self.selection = None;
+        }
+        self.cursor = target;
+    }
+
+    pub fn move_horizontal(&mut self, right: bool, extend_selection: bool) {
+        let target = if right {
+            (self.cursor + 1).min(self.text.len_chars())
+        } else {
+            self.cursor.saturating_sub(1)
+        };
+        self.move_cursor(target, extend_selection);
+    }
+
+    pub fn move_line_edge(&mut self, end: bool, extend_selection: bool) {
+        let line_index = self
+            .text
+            .char_to_line(self.cursor.min(self.text.len_chars()));
+        let line_start = self.text.line_to_char(line_index);
+        let target = if end {
+            line_start + line_content_chars(self.text.line(line_index))
+        } else {
+            line_start
+        };
+        self.move_cursor(target, extend_selection);
+    }
+
+    pub fn move_vertical(&mut self, down: bool, extend_selection: bool) {
+        let line_index = self
+            .text
+            .char_to_line(self.cursor.min(self.text.len_chars()));
+        let column = self
+            .cursor
+            .saturating_sub(self.text.line_to_char(line_index));
+        let target_line = if down {
+            (line_index + 1).min(self.text.len_lines().saturating_sub(1))
+        } else {
+            line_index.saturating_sub(1)
+        };
+        let line_start = self.text.line_to_char(target_line);
+        let target_column = column.min(line_content_chars(self.text.line(target_line)));
+        self.move_cursor(line_start + target_column, extend_selection);
+    }
+
+    pub fn replace_selection(&mut self, replacement: &str) -> BufferChange {
+        let range = self.selection.clone().unwrap_or(self.cursor..self.cursor);
+        self.replace(range, replacement)
+    }
+
+    pub fn replace(&mut self, range: Range<usize>, replacement: &str) -> BufferChange {
+        let start = range.start.min(self.text.len_chars());
+        let end = range.end.min(self.text.len_chars()).max(start);
+        self.undo.push(self.snapshot());
+        self.redo.clear();
+        self.text.remove(start..end);
+        self.text.insert(start, replacement);
+        let inserted = replacement.chars().count();
+        self.cursor = start + inserted;
+        self.selection = None;
+        BufferChange {
+            start_char: start,
+            old_end_char: end,
+            new_end_char: start + inserted,
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(snapshot) = self.undo.pop() else {
+            return false;
+        };
+        self.redo.push(self.snapshot());
+        self.restore(snapshot);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(snapshot) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push(self.snapshot());
+        self.restore(snapshot);
+        true
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.saved_text = self.text.clone();
+    }
+
+    pub fn save(&mut self, path: &Path) -> std::io::Result<()> {
+        std::fs::write(path, self.text.to_string())?;
+        self.mark_saved();
+        Ok(())
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            text: self.text.clone(),
+            cursor: self.cursor,
+            selection: self.selection.clone(),
+        }
+    }
+
+    fn restore(&mut self, snapshot: Snapshot) {
+        self.text = snapshot.text;
+        self.cursor = snapshot.cursor;
+        self.selection = snapshot.selection;
+    }
+}
+
+impl fmt::Display for EditorBuffer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.text, formatter)
+    }
+}
+
+fn line_content_chars(line: ropey::RopeSlice<'_>) -> usize {
+    let mut chars = line.len_chars();
+    if chars > 0 && line.char(chars - 1) == '\n' {
+        chars -= 1;
+        if chars > 0 && line.char(chars - 1) == '\r' {
+            chars -= 1;
+        }
+    }
+    chars
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceLanguage {
+    Rust,
+    Toml,
+    PlainText,
+}
+
+impl SourceLanguage {
+    pub fn from_path(path: &Path) -> Self {
+        match path.extension().and_then(|extension| extension.to_str()) {
+            Some("rs") => Self::Rust,
+            Some("toml") => Self::Toml,
+            _ => Self::PlainText,
+        }
+    }
+
+    fn tree_sitter(self) -> Option<Language> {
+        match self {
+            Self::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
+            Self::Toml => Some(tree_sitter_toml_ng::LANGUAGE.into()),
+            Self::PlainText => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TokenKind {
+    Keyword,
+    Type,
+    Function,
+    String,
+    Number,
+    Comment,
+    DocComment,
+    Todo,
+    Fixme,
+    Question,
+    Emphasis,
+    Plain,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SyntaxSpan {
+    pub range: Range<usize>,
+    pub kind: TokenKind,
+}
+
+pub struct SyntaxDocument {
+    parser: Parser,
+    tree: Option<Tree>,
+    language: SourceLanguage,
+}
+
+impl SyntaxDocument {
+    pub fn new(language: SourceLanguage, text: &str) -> Result<Self, tree_sitter::LanguageError> {
+        let mut parser = Parser::new();
+        if let Some(grammar) = language.tree_sitter() {
+            parser.set_language(&grammar)?;
+        }
+        let tree = language
+            .tree_sitter()
+            .and_then(|_| parser.parse(text, None));
+        Ok(Self {
+            parser,
+            tree,
+            language,
+        })
+    }
+
+    pub fn update(&mut self, old_text: &str, new_text: &str, change: &BufferChange) {
+        let Some(tree) = self.tree.as_mut() else {
+            return;
+        };
+        let start_byte = byte_for_char(old_text, change.start_char);
+        let old_end_byte = byte_for_char(old_text, change.old_end_char);
+        let new_end_byte = byte_for_char(new_text, change.new_end_char);
+        let edit = InputEdit {
+            start_byte,
+            old_end_byte,
+            new_end_byte,
+            start_position: point_for_byte(old_text, start_byte),
+            old_end_position: point_for_byte(old_text, old_end_byte),
+            new_end_position: point_for_byte(new_text, new_end_byte),
+        };
+        tree.edit(&edit);
+        self.tree = self.parser.parse(new_text, self.tree.as_ref());
+    }
+
+    pub fn spans(&self, text: &str) -> Vec<SyntaxSpan> {
+        let Some(tree) = self.tree.as_ref() else {
+            return Vec::new();
+        };
+        let mut spans = Vec::new();
+        collect_spans(tree.root_node(), text, self.language, &mut spans);
+        spans.sort_by_key(|span| span.range.start);
+        spans
+    }
+}
+
+fn byte_for_char(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map_or(text.len(), |(byte, _)| byte)
+}
+
+fn point_for_byte(text: &str, byte_index: usize) -> Point {
+    let prefix = &text[..byte_index.min(text.len())];
+    let row = prefix.bytes().filter(|byte| *byte == b'\n').count();
+    let column = prefix.rsplit('\n').next().map_or(0, str::len);
+    Point::new(row, column)
+}
+
+fn collect_spans(
+    node: tree_sitter::Node<'_>,
+    text: &str,
+    language: SourceLanguage,
+    output: &mut Vec<SyntaxSpan>,
+) {
+    let kind = node.kind();
+    let is_function_name = kind == "identifier"
+        && node.parent().is_some_and(|parent| {
+            parent.kind() == "function_item"
+                && parent
+                    .child_by_field_name("name")
+                    .is_some_and(|name| name.id() == node.id())
+        });
+    let span_kind = match kind {
+        "line_comment" | "block_comment" => Some(comment_kind(&text[node.byte_range()])),
+        "string_literal" | "string" | "quoted_string" => Some(TokenKind::String),
+        "integer_literal" | "float_literal" | "integer" | "float" => Some(TokenKind::Number),
+        "type_identifier" | "primitive_type" | "type" => Some(TokenKind::Type),
+        _ if is_function_name => Some(TokenKind::Function),
+        "let" | "fn" | "struct" | "enum" | "impl" | "mod" | "pub" | "use" | "trait" | "const"
+        | "static" | "mut" | "async" | "await" | "return" | "if" | "else" | "match" | "for"
+        | "while" | "loop" | "in" | "where" => Some(TokenKind::Keyword),
+        _ if language == SourceLanguage::Toml && (kind.contains("key") || kind == "bare_key") => {
+            Some(TokenKind::Type)
+        }
+        _ => None,
+    };
+    if let Some(kind) = span_kind {
+        output.push(SyntaxSpan {
+            range: node.byte_range(),
+            kind,
+        });
+    } else {
+        for index in 0..node.child_count() {
+            if let Some(child) = node.child(index) {
+                collect_spans(child, text, language, output);
+            }
+        }
+    }
+}
+
+fn comment_kind(comment: &str) -> TokenKind {
+    let trimmed = comment.trim_start();
+    if trimmed.starts_with("//!") || trimmed.starts_with("///") || trimmed.starts_with("/*!") {
+        TokenKind::DocComment
+    } else if trimmed.starts_with("// TODO:") || trimmed.starts_with("/* TODO:") {
+        TokenKind::Todo
+    } else if trimmed.starts_with("// FIXME:") || trimmed.starts_with("/* FIXME:") {
+        TokenKind::Fixme
+    } else if trimmed.starts_with("// ?") || trimmed.starts_with("/* ?") {
+        TokenKind::Question
+    } else if trimmed.starts_with("// *") || trimmed.starts_with("/* *") {
+        TokenKind::Emphasis
+    } else {
+        TokenKind::Comment
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EditorBuffer, SourceLanguage, SyntaxDocument, TokenKind};
+    use std::path::Path;
+
+    #[test]
+    fn rope_buffer_inserts_and_deletes_unicode_safely() {
+        let mut buffer = EditorBuffer::new("a🦀b");
+        buffer.move_cursor(2, false);
+        buffer.replace_selection("!");
+        assert_eq!(buffer.to_string(), "a🦀!b");
+        buffer.replace(1..2, "");
+        assert_eq!(buffer.to_string(), "a!b");
+    }
+
+    #[test]
+    fn undo_redo_restores_text_and_cursor_state() {
+        let mut buffer = EditorBuffer::new("abc");
+        buffer.move_cursor(3, false);
+        buffer.replace_selection("d");
+        assert_eq!(buffer.to_string(), "abcd");
+        assert!(buffer.undo());
+        assert_eq!(buffer.to_string(), "abc");
+        assert!(buffer.redo());
+        assert_eq!(buffer.to_string(), "abcd");
+    }
+
+    #[test]
+    fn save_persists_buffer_and_clears_modified_state() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is after Unix epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "rustlangide-editor-{}-{}.rs",
+            std::process::id(),
+            nonce
+        ));
+        let mut buffer = EditorBuffer::new("fn saved() {}\n");
+        buffer.replace(0..0, "// written\n");
+        assert!(buffer.is_modified());
+        buffer.save(&path).expect("save file");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read file"),
+            buffer.to_string()
+        );
+        assert!(!buffer.is_modified());
+        std::fs::remove_file(path).expect("remove test file");
+    }
+
+    #[test]
+    fn cursor_moves_by_line_without_losing_column() {
+        let mut buffer = EditorBuffer::new("abc\nx\n1234");
+        buffer.move_cursor(2, false);
+        buffer.move_vertical(true, false);
+        assert_eq!(buffer.cursor(), 5);
+        buffer.move_vertical(true, false);
+        assert_eq!(buffer.cursor(), 7);
+        buffer.move_line_edge(false, false);
+        assert_eq!(buffer.cursor(), 6);
+        buffer.move_line_edge(true, false);
+        assert_eq!(buffer.cursor(), 10);
+    }
+
+    #[test]
+    fn detects_better_comment_markers() {
+        let source =
+            "//! docs\n/// item\n// TODO: work\n// FIXME: bug\n// ? check\n// * note\n// plain";
+        let syntax = SyntaxDocument::new(SourceLanguage::Rust, source).expect("Rust grammar");
+        let kinds = syntax
+            .spans(source)
+            .into_iter()
+            .map(|span| span.kind)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            vec![
+                TokenKind::DocComment,
+                TokenKind::DocComment,
+                TokenKind::Todo,
+                TokenKind::Fixme,
+                TokenKind::Question,
+                TokenKind::Emphasis,
+                TokenKind::Comment,
+            ]
+        );
+    }
+
+    #[test]
+    fn incremental_edit_updates_syntax_tree() {
+        let before = "fn alpha() {}";
+        let after = "fn bravo() {}";
+        let mut syntax = SyntaxDocument::new(SourceLanguage::Rust, before).expect("Rust grammar");
+        syntax.update(
+            before,
+            after,
+            &super::BufferChange {
+                start_char: 3,
+                old_end_char: 8,
+                new_end_char: 8,
+            },
+        );
+        assert!(syntax.spans(after).iter().any(|span| {
+            span.kind == TokenKind::Function && &after[span.range.clone()] == "bravo"
+        }));
+    }
+
+    #[test]
+    fn selects_toml_parser_from_file_extension() {
+        assert_eq!(
+            SourceLanguage::from_path(Path::new("Cargo.toml")),
+            SourceLanguage::Toml
+        );
+        let source = "[package]\nname = \"rustlangide\"\n";
+        let syntax = SyntaxDocument::new(SourceLanguage::Toml, source).expect("TOML grammar");
+        assert!(
+            syntax
+                .spans(source)
+                .iter()
+                .any(|span| span.kind == TokenKind::String)
+        );
+    }
+}

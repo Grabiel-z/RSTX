@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ide-app",
+    "crates/ide-editor",
+    "crates/ide-lsp",
+    "crates/ide-dap",
+    "crates/ide-cargo",
+    "crates/ide-git",
+    "crates/ide-theme",
+    "crates/ide-toolchain",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+directories = "6.0"
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["font-kit", "wayland"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

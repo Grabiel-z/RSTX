@@ -1,0 +1,25 @@
+[package]
+name = "ide-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+x11 = ["gpui_platform/x11"]
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+ide-theme = { path = "../ide-theme" }
+ide-toolchain = { path = "../ide-toolchain" }
+ide-editor = { path = "../ide-editor" }
+ide-cargo = { path = "../ide-cargo" }
+ide-lsp = { path = "../ide-lsp" }
+ide-dap = { path = "../ide-dap" }
+ide-git = { path = "../ide-git" }
+ignore = "0.4.35"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync"] }
+serde_json.workspace = true
+ropey = "1.6"
+semver = "1.0"

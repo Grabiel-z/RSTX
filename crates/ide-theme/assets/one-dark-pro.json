@@ -1,0 +1,17 @@
+{
+  "background": 2632756,
+  "foreground": 11252415,
+  "panel": 2172203,
+  "accent": 6402031,
+  "keyword": 13007069,
+  "type": 15057019,
+  "function": 6402031,
+  "string": 10011513,
+  "number": 15057019,
+  "comment": 6054768,
+  "doc_comment": 8687779,
+  "todo": 2336888,
+  "fixme": 14707829,
+  "question": 15057019,
+  "emphasis": 6402031
+}
