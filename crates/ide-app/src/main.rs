@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    future::Future,
     ops::Range,
     path::{Path, PathBuf},
 };
@@ -7,7 +8,7 @@ use std::{
 use gpui::{
     App, AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, QuitMode, Render, TaskExt, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size, uniform_list,
+    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size, svg, uniform_list,
 };
 use gpui_platform::application;
 use ide_cargo::{CargoAction, CargoDiagnostic, CargoEvent};
@@ -119,6 +120,14 @@ type LspCompletionResult = (
     Vec<ide_lsp::InlayHint>,
 );
 type RenderAnnotations<'a> = (&'a [(&'a str, u32)], &'a [(&'a str, u32)]);
+
+fn run_tokio_runtime<F: Future>(future: F) -> Result<F::Output, String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("could not start Tokio runtime: {error}"))?;
+    Ok(runtime.block_on(future))
+}
 
 enum LspCommand {
     Restart {
@@ -389,6 +398,7 @@ impl RustIde {
                         }
                         let server_path = path.clone();
                         let actor_task = cx.background_spawn(async move {
+                            run_tokio_runtime(async move {
                             let client = LspClient::spawn(&server_path, &root).await;
                             let Ok(mut client) = client else {
                                 return;
@@ -549,6 +559,7 @@ impl RustIde {
                                 let diagnostics: Vec<(PathBuf, Vec<ide_lsp::Diagnostic>)> = client.take_diagnostics().into_iter().filter_map(|(uri, diagnostics)| ide_lsp::uri_path(&uri).map(|path| (path, diagnostics))).collect();
                                 if !diagnostics.is_empty() { let _ = updates.send(diagnostics); }
                             }
+                            })
                         });
                         actor_task.detach();
                     }
@@ -564,6 +575,7 @@ impl RustIde {
                             tokio::sync::mpsc::unbounded_channel::<DebugCommand>();
                         ide.debug_sender = Some(sender);
                         let debug_task = cx.background_spawn(async move {
+                            run_tokio_runtime(async move {
                             let mut adapter: Option<ide_dap::DebugAdapter> = None;
                             while let Some(command) = receiver.recv().await {
                                 match command {
@@ -693,6 +705,7 @@ impl RustIde {
                                     }
                                 }
                             }
+                            })
                         });
                         debug_task.detach();
                     }
@@ -955,10 +968,13 @@ impl RustIde {
         let root = self.root.clone();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let task = cx.background_spawn(async move {
-            ide_cargo::run(action, &root, move |event| {
-                let _ = sender.send(event);
+            run_tokio_runtime(async move {
+                ide_cargo::run(action, &root, move |event| {
+                    let _ = sender.send(event);
+                })
+                .await
             })
-            .await
+            .and_then(|status| status.map_err(|error| error.to_string()))
         });
         cx.spawn(async move |this, cx| {
             tokio::pin!(task);
@@ -1435,7 +1451,11 @@ impl RustIde {
         let source = manifest.to_owned();
         let lookup_source = source.clone();
         let task = cx.background_spawn(async move {
-            ide_toolchain::dependency_versions(&directories, &lookup_source).await
+            run_tokio_runtime(ide_toolchain::dependency_versions(
+                &directories,
+                &lookup_source,
+            ))?
+            .map_err(|error| error.to_string())
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -1820,15 +1840,11 @@ impl Render for RustIde {
             .flex_col()
             .bg(rgb(theme.background))
             .text_color(rgb(theme.foreground))
-            .child(top_bar(self, cx))
             .child(main_area(self, cx))
             .child(completion_popup(self, cx))
             .child(path_completion_popup(self, cx))
             .child(quick_fixes_popup(self, cx))
             .child(hover_popup(self))
-            .child(bottom_panel(self, cx))
-            .child(modal_overlay(self, cx))
-            .child(status_bar(self, cx))
     }
 }
 
@@ -1984,47 +2000,116 @@ fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
-    div()
-        .h(px(42.))
+    let mut bar = div()
+        .h(px(33.))
+        .min_h(px(33.))
         .flex()
         .items_center()
-        .gap_4()
-        .px_4()
+        .overflow_hidden()
         .bg(rgb(0x21252b))
         .border_b_1()
-        .border_color(rgb(0x181a1f))
-        .child(div().text_color(rgb(0x61afef)).child("◈ RustlangIDE"))
+        .border_color(rgb(0x181a1f));
+    for (index, tab) in ide.tabs.iter().enumerate() {
+        let name = tab
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let dirty = tab.buffer.is_modified();
+        let active = ide.active == Some(index);
+        let tab_path = tab.path.clone();
+        let mut item = div()
+            .id(format!("top-tab-{index}"))
+            .h(px(33.))
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(if active { rgb(0x282c34) } else { rgb(0x21252b) })
+            .border_t_1()
+            .border_color(if active { rgb(0x4b5263) } else { rgb(0x21252b) })
+            .text_size(px(12.))
+            .text_color(if active { rgb(0xd7dae0) } else { rgb(0x9da5b4) })
+            .child(if dirty { format!("{name} •") } else { name })
+            .on_click(cx.listener(move |ide, _, _, cx| {
+                if let Some(index) = ide.tabs.iter().position(|tab| tab.path == tab_path) {
+                    ide.active = Some(index);
+                }
+                cx.notify();
+            }));
+        let close_path = tab.path.clone();
+        item = item.child(
+            div()
+                .px_1()
+                .text_color(rgb(0x7f8793))
+                .hover(|style| style.text_color(rgb(0xd7dae0)))
+                .child("×")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |ide, _, _, cx| {
+                        if let Some(index) = ide.tabs.iter().position(|tab| tab.path == close_path)
+                        {
+                            ide.tabs.remove(index);
+                            ide.active = if ide.tabs.is_empty() {
+                                None
+                            } else {
+                                Some(index.min(ide.tabs.len() - 1))
+                            };
+                            cx.notify();
+                        }
+                    }),
+                ),
+        );
+        bar = bar.child(item);
+    }
+    bar.child(div().flex_1())
         .child(
             div()
-                .text_sm()
-                .text_color(rgb(0x9da5b4))
-                .child("Rust  ·  Ctrl+P Files  ·  Ctrl+Shift+F Search"),
+                .mr_2()
+                .text_xs()
+                .text_color(rgb(0x7f8793))
+                .child(format!("◈ {root_name}")),
         )
         .child(cargo_button(ide, cx, "Run", CargoAction::Run))
-        .child(cargo_button(ide, cx, "Test", CargoAction::Test))
+        .child(debug_button(
+            ide,
+            cx,
+            if ide.debug_status == "Debugging" {
+                "Continue"
+            } else {
+                "Debug"
+            },
+            if ide.debug_status == "Debugging" {
+                DebugButton::Continue
+            } else {
+                DebugButton::Start
+            },
+        ))
         .child(cargo_button(ide, cx, "Check", CargoAction::Check))
-        .child(cargo_button(ide, cx, "Clippy", CargoAction::Clippy))
-        .child(cargo_button(ide, cx, "Fmt", CargoAction::Fmt))
-        .child(debug_button(ide, cx, "Start", DebugButton::Start))
-        .child(debug_button(ide, cx, "Continue", DebugButton::Continue))
+        .child(cargo_button(ide, cx, "Test", CargoAction::Test))
         .child(debug_button(ide, cx, "Over", DebugButton::Next))
         .child(debug_button(ide, cx, "Into", DebugButton::StepIn))
         .child(debug_button(ide, cx, "Out", DebugButton::StepOut))
         .child(debug_button(ide, cx, "Stop", DebugButton::Stop))
         .child(
             div()
+                .id("panel-toggle")
+                .mx_1()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .text_size(px(12.))
+                .text_color(rgb(0xaeb6c2))
+                .bg(rgb(0x2c313a))
+                .hover(|style| style.bg(rgb(0x353b45)))
                 .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|ide, _, _, cx| {
-                        ide.panel_open = !ide.panel_open;
-                        cx.notify();
-                    }),
-                )
-                .child("Terminal"),
+                .child("Panel")
+                .on_click(cx.listener(|ide, _, _, cx| {
+                    ide.panel_open = !ide.panel_open;
+                    cx.notify();
+                })),
         )
-        .child(div().flex_1())
-        .child(div().text_sm().text_color(rgb(0x7f8793)).child(root_name))
 }
 
 #[derive(Clone, Copy)]
@@ -2038,16 +2123,25 @@ enum DebugButton {
 }
 
 fn debug_button(
-    _ide: &mut RustIde,
+    ide: &mut RustIde,
     cx: &mut Context<RustIde>,
     label: &'static str,
     action: DebugButton,
-) -> impl IntoElement {
+) -> gpui::AnyElement {
+    if !matches!(action, DebugButton::Start) && ide.debug_status != "Debugging" {
+        return div().into_any_element();
+    }
     div()
         .id(format!("debug-{label}"))
-        .px_1()
+        .mx_1()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .text_size(px(12.))
         .cursor_pointer()
-        .text_color(rgb(0xc678dd))
+        .text_color(rgb(0xb8bec9))
+        .bg(rgb(0x2c313a))
+        .hover(|style| style.bg(rgb(0x353b45)))
         .on_click(cx.listener(move |ide, _, _, cx| match action {
             DebugButton::Start => ide.start_debug(cx),
             DebugButton::Continue
@@ -2063,6 +2157,7 @@ fn debug_button(
             }
         }))
         .child(label)
+        .into_any_element()
 }
 
 fn cargo_button(
@@ -2073,9 +2168,15 @@ fn cargo_button(
 ) -> impl IntoElement {
     div()
         .id(format!("cargo-{label}"))
-        .px_1()
+        .mx_1()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .text_size(px(12.))
         .cursor_pointer()
-        .text_color(rgb(0x98c379))
+        .text_color(rgb(0xb8bec9))
+        .bg(rgb(0x2c313a))
+        .hover(|style| style.bg(rgb(0x353b45)))
         .on_click(cx.listener(move |ide, _, _, cx| ide.run_cargo(action, cx)))
         .child(label)
 }
@@ -2085,7 +2186,7 @@ fn bottom_panel(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElemen
         return div().h(px(0.)).into_any_element();
     }
     let mut panel = div()
-        .h(px(180.))
+        .h(px(150.))
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -2121,7 +2222,22 @@ fn bottom_panel(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElemen
                         ide.panel_tab = PanelTab::Debug;
                         cx.notify();
                     }),
-                )),
+                ))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .px_2()
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgb(0xd7dae0)))
+                        .child("×")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|ide, _, _, cx| {
+                                ide.panel_open = false;
+                                cx.notify();
+                            }),
+                        ),
+                ),
         );
     if ide.panel_tab == PanelTab::Problems {
         for problem in &ide.problems {
@@ -2458,12 +2574,20 @@ fn dependency_is_current(required: &str, latest: &str) -> bool {
 }
 
 fn main_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
-    div()
-        .flex_1()
-        .flex()
-        .overflow_hidden()
-        .child(explorer(ide, cx))
-        .child(editor_area(ide, cx))
+    let mut layout = div().flex_1().flex().flex_col().overflow_hidden();
+    layout = layout.child(top_bar(ide, cx));
+    layout = layout.child(
+        div()
+            .flex_1()
+            .flex()
+            .overflow_hidden()
+            .child(explorer(ide, cx))
+            .child(editor_area(ide, cx)),
+    );
+    layout
+        .child(bottom_panel(ide, cx))
+        .child(status_bar(ide, cx))
+        .child(modal_overlay(ide, cx))
 }
 
 fn explorer(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
@@ -2474,7 +2598,7 @@ fn explorer(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
         .to_string_lossy()
         .to_string();
     let mut panel = div()
-        .w(px(250.))
+        .w(px(220.))
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -2483,7 +2607,7 @@ fn explorer(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
         .border_color(rgb(0x181a1f))
         .child(
             div()
-                .h(px(40.))
+                .h(px(30.))
                 .px_4()
                 .flex()
                 .items_center()
@@ -2515,28 +2639,55 @@ fn explorer(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
         }
         let depth = entry.relative.components().count().saturating_sub(1);
         let collapsed = ide.collapsed.contains(&entry.path);
-        let icon = if entry.is_dir {
-            if collapsed { "▸" } else { "▾" }
+        let folder_kind = entry
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        let icon_name = if entry.is_dir {
+            if folder_kind == "src" {
+                "src"
+            } else if matches!(folder_kind, "tests" | "test") {
+                "tests"
+            } else if folder_kind == ".git" {
+                "git"
+            } else {
+                "folder"
+            }
         } else {
-            file_icon(&entry.path)
+            icon_key(&entry.path)
         };
         let path = entry.path.clone();
         let is_dir = entry.is_dir;
         let row = div()
             .h(px(24.))
-            .pl(px(12. + depth as f32 * 13.))
+            .pl(px(10. + depth as f32 * 12.))
             .pr_2()
             .flex()
             .items_center()
             .gap_2()
-            .text_sm()
+            .gap_2()
+            .text_size(px(12.))
             .text_color(if entry.is_dir {
                 rgb(0xe5c07b)
             } else {
                 rgb(0xb8bec9)
             })
             .hover(|style| style.bg(rgb(0x2c313a)))
-            .child(icon.to_string())
+            .child(if entry.is_dir {
+                if collapsed { "›" } else { "⌄" }
+            } else {
+                ""
+            })
+            .child(
+                svg()
+                    .data(
+                        ide_theme::icon(icon_name)
+                            .unwrap_or(ide_theme::icon("file").unwrap_or_default()),
+                    )
+                    .size(px(15.))
+                    .flex_shrink_0(),
+            )
             .child(
                 entry
                     .path
@@ -2585,45 +2736,13 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
             cx.listener(|ide, _, window, cx| window.focus(&ide.focus_handle, cx)),
         )
         .on_key_down(cx.listener(|ide, event, _, cx| ide.handle_key(event, cx)));
-    let mut tab_bar = div()
-        .h(px(38.))
+    let tab_bar = div()
+        .h(px(1.))
         .flex()
         .overflow_hidden()
         .bg(rgb(0x21252b))
         .border_b_1()
         .border_color(rgb(0x181a1f));
-    for (index, tab) in ide.tabs.iter().enumerate() {
-        let label = tab
-            .path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let modified = tab.buffer.is_modified();
-        let active = ide.active == Some(index);
-        tab_bar = tab_bar.child(
-            div()
-                .id(format!("tab-{index}"))
-                .h(px(38.))
-                .px_4()
-                .flex()
-                .items_center()
-                .gap_2()
-                .bg(if active { rgb(0x282c34) } else { rgb(0x21252b) })
-                .border_t_1()
-                .border_color(if active { rgb(0xe06c75) } else { rgb(0x21252b) })
-                .text_sm()
-                .child(if modified {
-                    format!("{label} ●")
-                } else {
-                    label
-                })
-                .on_click(cx.listener(move |ide, _, _, cx| {
-                    ide.active = Some(index);
-                    cx.notify();
-                })),
-        );
-    }
     area = area.child(tab_bar);
     if let Some(tab) = ide.active_document() {
         let line_count = tab.buffer.line_count();
@@ -2721,13 +2840,20 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
                         let visible = line.trim_end_matches(['\r', '\n']);
                         let byte_start = tab.buffer.text().line_to_byte(line_index);
                         let line_end = byte_start + visible.len();
+                        let is_cursor_line = byte_start <= cursor_byte && cursor_byte <= line_end;
                         let row = div()
                             .id(line_index)
-                            .h(px(21.))
+                            .h(px(22.))
+                            .min_h(px(22.))
                             .flex()
                             .items_center()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(13.))
+                            .line_height(px(22.))
                             .bg(if execution_line == Some(line_index + 1) {
                                 rgb(0x4b3b20)
+                            } else if is_cursor_line {
+                                rgb(0x2c313c)
                             } else {
                                 rgb(0x282c34)
                             })
@@ -2835,7 +2961,13 @@ fn render_line(
 ) -> impl IntoElement {
     let (diagnostics, hints) = annotations;
     let theme = ide_theme::one_dark_pro();
-    let mut row = div().flex().flex_1().whitespace_nowrap();
+    let mut row = div()
+        .flex()
+        .flex_1()
+        .whitespace_nowrap()
+        .font_family("JetBrains Mono")
+        .text_size(px(13.))
+        .line_height(px(22.));
     let mut offset = line_start;
     let selected_start = selection.map_or(usize::MAX, |range| range.start);
     let selected_end = selection.map_or(usize::MAX, |range| range.end);
@@ -2957,8 +3089,20 @@ fn status_bar(ide: &RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
             format!("Ln {line}, Col {column}")
         },
     );
+    let ra = if ide.lsp_sender.is_some() {
+        "RA: Ready"
+    } else if ide.tool_status.contains("Downloading") {
+        "RA: Downloading…"
+    } else {
+        "RA: Offline"
+    };
+    let lldb = if ide.debug_sender.is_some() {
+        "LLDB: Ready"
+    } else {
+        "LLDB: Offline"
+    };
     div()
-        .h(px(25.))
+        .h(px(22.))
         .px_3()
         .flex()
         .items_center()
@@ -2966,16 +3110,14 @@ fn status_bar(ide: &RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
         .bg(rgb(0x21252b))
         .text_xs()
         .text_color(rgb(0xd7dae0))
-        .child(format!(
-            "⎇ {}",
-            ide.root.file_name().unwrap_or_default().to_string_lossy()
-        ))
-        .child(ide.status.clone())
-        .child(ide.tool_status.clone())
-        .child(ide.debug_status.clone())
+        .child(location)
+        .child(ra)
+        .child(lldb)
         .child(
             div()
                 .id("retry-tool-download")
+                .px_1()
+                .text_size(px(11.))
                 .cursor_pointer()
                 .text_color(rgb(0xe5c07b))
                 .child(if ide.tool_error { "Retry download" } else { "" })
@@ -2983,7 +3125,7 @@ fn status_bar(ide: &RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
         )
         .child(div().flex_1())
         .child(format!(
-            "UTF-8   {}   {location}",
+            "Spaces: 4   UTF-8   {}",
             ide.active_document().map_or("Plain Text", |tab| {
                 match SourceLanguage::from_path(&tab.path) {
                     SourceLanguage::Rust => "Rust",
@@ -3002,7 +3144,7 @@ fn scan_workspace(root: &Path) -> std::io::Result<Vec<TreeEntry>> {
         .git_global(false)
         .git_exclude(true)
         .require_git(false)
-        .filter_entry(|entry| entry.file_name() != "target")
+        .filter_entry(|entry| !matches!(entry.file_name().to_str(), Some("target" | ".git")))
         .build();
     for result in walker {
         let entry = result.map_err(std::io::Error::other)?;
@@ -3030,12 +3172,12 @@ fn scan_workspace(root: &Path) -> std::io::Result<Vec<TreeEntry>> {
     Ok(entries)
 }
 
-fn file_icon(path: &Path) -> &'static str {
+fn icon_key(path: &Path) -> &'static str {
     match path.extension().and_then(|extension| extension.to_str()) {
-        Some("rs") => "🦀",
-        Some("toml") => "⚙",
-        _ if path.file_name().is_some_and(|name| name == "Cargo.lock") => "🔒",
-        _ => "·",
+        Some("rs") => "rust",
+        Some("toml") => "toml",
+        _ if path.file_name().is_some_and(|name| name == "Cargo.lock") => "lock",
+        _ => "file",
     }
 }
 
