@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashSet,
     future::Future,
     ops::Range,
@@ -8,8 +9,10 @@ use std::{
 use gpui::{
     App, AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, QuitMode, Render, TaskExt, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size, svg, uniform_list,
+    WindowBounds, WindowControlArea, WindowOptions, div, prelude::*, px, rgb, size, svg,
+    uniform_list,
 };
+use gpui::{AssetSource, SharedString};
 use gpui_platform::application;
 use ide_cargo::{CargoAction, CargoDiagnostic, CargoEvent};
 use ide_editor::{EditorBuffer, SourceLanguage, SyntaxDocument, SyntaxSpan, TokenKind};
@@ -127,6 +130,42 @@ fn run_tokio_runtime<F: Future>(future: F) -> Result<F::Output, String> {
         .build()
         .map_err(|error| format!("could not start Tokio runtime: {error}"))?;
     Ok(runtime.block_on(future))
+}
+
+struct ThemeAssets;
+
+impl AssetSource for ThemeAssets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        let stripped = path.strip_prefix("icons/").unwrap_or(path);
+        let name = stripped.strip_suffix(".svg").unwrap_or(stripped);
+        let name = match name {
+            "folder-src" => "src",
+            "folder-tests" => "tests",
+            "folder-git" => "git",
+            other => other,
+        };
+        Ok(ide_theme::icon(name).map(Cow::Borrowed))
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        if path == "icons" {
+            Ok([
+                "file.svg",
+                "folder.svg",
+                "folder-git.svg",
+                "folder-src.svg",
+                "folder-tests.svg",
+                "lock.svg",
+                "rust.svg",
+                "toml.svg",
+            ]
+            .into_iter()
+            .map(SharedString::from)
+            .collect())
+        } else {
+            Ok(Vec::new())
+        }
+    }
 }
 
 enum LspCommand {
@@ -1994,12 +2033,6 @@ fn hover_popup(ide: &RustIde) -> impl IntoElement {
 }
 
 fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
-    let root_name = ide
-        .root
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
     let mut bar = div()
         .h(px(33.))
         .min_h(px(33.))
@@ -2063,53 +2096,93 @@ fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
         );
         bar = bar.child(item);
     }
-    bar.child(div().flex_1())
-        .child(
-            div()
-                .mr_2()
-                .text_xs()
-                .text_color(rgb(0x7f8793))
-                .child(format!("◈ {root_name}")),
-        )
-        .child(cargo_button(ide, cx, "Run", CargoAction::Run))
-        .child(debug_button(
-            ide,
-            cx,
-            if ide.debug_status == "Debugging" {
-                "Continue"
-            } else {
-                "Debug"
-            },
-            if ide.debug_status == "Debugging" {
-                DebugButton::Continue
-            } else {
-                DebugButton::Start
-            },
-        ))
-        .child(cargo_button(ide, cx, "Check", CargoAction::Check))
-        .child(cargo_button(ide, cx, "Test", CargoAction::Test))
-        .child(debug_button(ide, cx, "Over", DebugButton::Next))
-        .child(debug_button(ide, cx, "Into", DebugButton::StepIn))
-        .child(debug_button(ide, cx, "Out", DebugButton::StepOut))
-        .child(debug_button(ide, cx, "Stop", DebugButton::Stop))
-        .child(
-            div()
-                .id("panel-toggle")
-                .mx_1()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .text_size(px(12.))
-                .text_color(rgb(0xaeb6c2))
-                .bg(rgb(0x2c313a))
-                .hover(|style| style.bg(rgb(0x353b45)))
-                .cursor_pointer()
-                .child("Panel")
-                .on_click(cx.listener(|ide, _, _, cx| {
-                    ide.panel_open = !ide.panel_open;
-                    cx.notify();
-                })),
-        )
+    bar.child(
+        div()
+            .flex_1()
+            .h_full()
+            .window_control_area(WindowControlArea::Drag),
+    )
+    .child(cargo_button(ide, cx, "▶ Run", CargoAction::Run))
+    .child(debug_button(
+        ide,
+        cx,
+        if ide.debug_status == "Debugging" {
+            "Continue"
+        } else {
+            "⚙ Debug"
+        },
+        if ide.debug_status == "Debugging" {
+            DebugButton::Continue
+        } else {
+            DebugButton::Start
+        },
+    ))
+    .child(cargo_button(ide, cx, "✓ Check", CargoAction::Check))
+    .child(cargo_button(ide, cx, "▷ Test", CargoAction::Test))
+    .child(debug_button(ide, cx, "Over", DebugButton::Next))
+    .child(debug_button(ide, cx, "Into", DebugButton::StepIn))
+    .child(debug_button(ide, cx, "Out", DebugButton::StepOut))
+    .child(debug_button(ide, cx, "Stop", DebugButton::Stop))
+    .child(
+        div()
+            .id("panel-toggle")
+            .mx_1()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .text_size(px(12.))
+            .text_color(rgb(0xaeb6c2))
+            .bg(rgb(0x2c313a))
+            .hover(|style| style.bg(rgb(0x353b45)))
+            .cursor_pointer()
+            .child("▤ Panel")
+            .on_click(cx.listener(|ide, _, _, cx| {
+                ide.panel_open = !ide.panel_open;
+                cx.notify();
+            })),
+    )
+    .child(
+        div()
+            .id("window-minimize")
+            .px_2()
+            .py_1()
+            .cursor_pointer()
+            .text_color(rgb(0xb8bec9))
+            .hover(|s| s.bg(rgb(0x353b45)))
+            .child("−")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, window, _| window.minimize_window()),
+            ),
+    )
+    .child(
+        div()
+            .id("window-maximize")
+            .px_2()
+            .py_1()
+            .cursor_pointer()
+            .text_color(rgb(0xb8bec9))
+            .hover(|s| s.bg(rgb(0x353b45)))
+            .child("□")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, window, _| window.zoom_window()),
+            ),
+    )
+    .child(
+        div()
+            .id("window-close")
+            .px_2()
+            .py_1()
+            .cursor_pointer()
+            .text_color(rgb(0xb8bec9))
+            .hover(|s| s.bg(rgb(0xe06c75)).text_color(rgb(0xffffff)))
+            .child("×")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, window, _| window.remove_window()),
+            ),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -2659,6 +2732,9 @@ fn explorer(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
         };
         let path = entry.path.clone();
         let is_dir = entry.is_dir;
+        let selected = ide
+            .active_document()
+            .is_some_and(|document| document.path == entry.path);
         let row = div()
             .h(px(24.))
             .pl(px(10. + depth as f32 * 12.))
@@ -2666,14 +2742,24 @@ fn explorer(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
             .flex()
             .items_center()
             .gap_2()
-            .gap_2()
             .text_size(px(12.))
+            .bg(if selected {
+                rgb(0x343b48)
+            } else {
+                rgb(0x21252b)
+            })
+            .border_l_1()
+            .border_color(if depth > 0 {
+                rgb(0x343b48)
+            } else {
+                rgb(0x21252b)
+            })
             .text_color(if entry.is_dir {
                 rgb(0xe5c07b)
             } else {
                 rgb(0xb8bec9)
             })
-            .hover(|style| style.bg(rgb(0x2c313a)))
+            .hover(|style| style.bg(rgb(0x353b45)))
             .child(if entry.is_dir {
                 if collapsed { "›" } else { "⌄" }
             } else {
@@ -2686,15 +2772,32 @@ fn explorer(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
                             .unwrap_or(ide_theme::icon("file").unwrap_or_default()),
                     )
                     .size(px(15.))
+                    .text_color(rgb(if entry.is_dir {
+                        0x61afef
+                    } else {
+                        match icon_name {
+                            "rust" => 0xdea584,
+                            "toml" | "lock" => 0xe5c07b,
+                            _ => 0xabb2bf,
+                        }
+                    }))
                     .flex_shrink_0(),
             )
             .child(
-                entry
-                    .path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string(),
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(
+                        entry
+                            .path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string(),
+                    ),
             );
         let row = if is_dir {
             row.on_mouse_down(
@@ -2847,7 +2950,7 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
                             .min_h(px(22.))
                             .flex()
                             .items_center()
-                            .font_family("JetBrains Mono")
+                            .font_family("DejaVu Sans Mono")
                             .text_size(px(13.))
                             .line_height(px(22.))
                             .bg(if execution_line == Some(line_index + 1) {
@@ -2965,7 +3068,7 @@ fn render_line(
         .flex()
         .flex_1()
         .whitespace_nowrap()
-        .font_family("JetBrains Mono")
+        .font_family("DejaVu Sans Mono")
         .text_size(px(13.))
         .line_height(px(22.));
     let mut offset = line_start;
@@ -3208,8 +3311,15 @@ fn main() {
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
     application()
+        .with_assets(ThemeAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
+            if let Err(error) = cx
+                .text_system()
+                .add_fonts(vec![Cow::Borrowed(ide_theme::EDITOR_MONO_FONT)])
+            {
+                eprintln!("Could not register embedded editor font: {error}");
+            }
             let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
             cx.open_window(
                 WindowOptions {

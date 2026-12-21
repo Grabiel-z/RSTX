@@ -1,6 +1,7 @@
 use serde::Deserialize;
 
 pub const ONE_DARK_PRO_JSON: &str = include_str!("../assets/one-dark-pro.json");
+pub const EDITOR_MONO_FONT: &[u8] = include_bytes!("../assets/fonts/DejaVuSansMono.ttf");
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub struct Theme {
@@ -77,5 +78,11 @@ mod tests {
             assert!(icon(name).is_some(), "missing embedded icon: {name}");
         }
         assert!(icon("unknown").is_none());
+    }
+
+    #[test]
+    fn editor_monospace_font_is_embedded() {
+        assert!(super::EDITOR_MONO_FONT.len() > 100_000);
+        assert_eq!(&super::EDITOR_MONO_FONT[..4], b"\0\x01\0\0");
     }
 }
