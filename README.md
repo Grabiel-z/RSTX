@@ -70,13 +70,28 @@ On Linux, Wayland is enabled by default. For X11, install `xkbcommon-x11` develo
 cargo run --release -p ide-app --features ide-app/x11 -- /path/to/workspace
 ```
 
+## Rendimiento y memoria
+
+Optimizaciones aplicadas en `ide-app`, `ide-editor`, `ide-lsp` y el perfil release:
+
+- **Resaltado por rango visible:** `SyntaxDocument` conserva el árbol completo de Tree-sitter actualizado de forma incremental. `highlight_byte_range` y `highlight_line_range` usan `QueryCursor::set_byte_range` y recortan los spans al rango pedido. El documento no almacena spans de todo el archivo. Los comentarios de bloque, las raw strings y Better Comments se colorean correctamente aunque crucen el inicio o el fin del viewport.
+- **Caché de viewport:** cada `OpenDocument` guarda `(revision, line_range, spans)` del último rango resaltado. Al renderizar se pide el rango visible con un margen de ±50 líneas y solo se recalcula si cambia la revisión del buffer o si el rango visible sale de la caché.
+- **Hover:** se ignora la misma posición `(línea, columna)`, se aplica un debounce de 150 ms y se cachean el Markdown y su traducción. `render()` no vuelve a parsear el contenido.
+- **Inlay hints:** debounce de 150 ms para el rango visible con un margen de 20 líneas. Las ventanas repetidas se fusionan y cancelan para evitar peticiones en bucle. Al desactivar la preferencia se limpian las ventanas pendientes.
+- **Cierre y limpieza:** al cerrar una pestaña se envía `textDocument/didClose` a `rust-analyzer` y se liberan el buffer, la sintaxis, los diagnósticos, los inlay hints y las cachés.
+- **rust-analyzer:** `initializationOptions` limita la caché LRU a 64 entradas.
+- **Perfil release:** `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` y `panic = "abort"`.
+
+Las pruebas de `ide-editor` cubren el rango pedido en un archivo grande y el recorte de comentarios multilínea y raw strings que cruzan el viewport.
+
 ## Workspace crates
 
-`ide-app`, `ide-editor`, `ide-lsp`, `ide-dap`, `ide-cargo`, `ide-git`, `ide-theme`, and `ide-toolchain` separate UI, editing, protocols, tooling, and assets.
+`ide-app`, `ide-editor`, `ide-lsp`, `ide-dap`, `ide-cargo`, `ide-git`, `ide-theme`, `ide-i18n` y `ide-toolchain` separan la interfaz, la edición, los protocolos, las herramientas, los textos y los recursos.
 
 ## Validation
 
 ```sh
+cargo fmt --all
 cargo test --workspace
 cargo clippy --workspace -- -D warnings
 cargo build --release
@@ -123,6 +138,9 @@ Esta sección enumera las brechas de implementación conocidas al 21 de diciembr
 
 - [ ] Probar visualmente el streaming, navegación de problemas, guardado con rustfmt, selección/portapapeles y scroll en Linux Wayland y X11. La app puede ejecutarse en Wayland; la automatización disponible en esta sesión no expone la ventana para captura o interacción visual.
 - [ ] Verificar visualmente en Wayland y X11 el rediseño Sublime completo: barra de menús y controles de ventana, barra de pestañas con botón `+`, altura, cierre de pestañas, panel inferior, etiqueta `FOLDERS` y botón de cierre. La fuente DejaVu Sans Mono está embebida.
+- [x] Calcular el resaltado de sintaxis solo para el rango visible con una caché de viewport de ±50 líneas, consultas Tree-sitter por rango de bytes y pruebas de recorte de comentarios multilínea y raw strings.
+- [x] Cachear el Markdown de hover y su traducción con debounce de 150 ms, aplicar debounce de 150 ms a los inlay hints y liberar el estado al cerrar pestañas mediante `textDocument/didClose`.
+- [ ] Volver a medir RAM y CPU en un archivo de estrés de ~100,000 líneas después de la caché de viewport. La medición anterior, previa a este cambio, dio ~352 MB RSS para `ide-app` y ~957 MB para `rust-analyzer` tras indexar.
 - [x] Limitar búsquedas globales a 3,000 resultados y omitir archivos mayores a 2 MiB.
 - [x] Hacer que Path Intellisense respete `.gitignore` y excluya `target/` y `.git/`.
 - [ ] Añadir pruebas de integración UI para `workspace/applyEdit`, guardado/formato en disco y acciones de Cargo de extremo a extremo. El cliente LSP ya prueba una solicitud `workspace/applyEdit` que cambia un buffer abierto y un archivo cerrado; hay además una prueba de transacción de varios archivos en disco.
