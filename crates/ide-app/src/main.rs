@@ -267,7 +267,7 @@ fn default_true() -> bool {
 struct Preferences {
     #[serde(default = "default_font_size")]
     font_size: f32,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     format_on_save: bool,
     #[serde(default = "default_true")]
     inlay_hints: bool,
@@ -281,7 +281,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             font_size: default_font_size(),
-            format_on_save: false,
+            format_on_save: true,
             inlay_hints: true,
             save_all_on_build: true,
             language: Language::default(),
@@ -356,6 +356,9 @@ struct RustIde {
     pending_inlay_window: Option<InlayWindow>,
     command_index: usize,
     quick_fixes: Vec<ide_lsp::QuickFix>,
+    quick_fixes_anchor: (f32, f32),
+    rename_prompt: Option<RenamePrompt>,
+    git_gutter: HashMap<PathBuf, Vec<(usize, ide_git::GutterMark)>>,
     inlay_hints: Vec<(PathBuf, Vec<ide_lsp::InlayHint>)>,
     hover_text: Option<String>,
     hover_blocks: Vec<HoverBlock>,
@@ -476,6 +479,14 @@ async fn wait_for_debug_snapshot(
             ..DebugSnapshot::default()
         })
     }
+}
+
+#[derive(Clone, Debug)]
+struct RenamePrompt {
+    path: PathBuf,
+    position: ide_lsp::Position,
+    text: String,
+    anchor: (f32, f32),
 }
 
 #[derive(Clone, Debug)]
@@ -621,6 +632,23 @@ enum LspCommand {
         position: ide_lsp::Position,
         diagnostics: Vec<ide_lsp::Diagnostic>,
         reply: tokio::sync::oneshot::Sender<Vec<ide_lsp::QuickFix>>,
+    },
+    PrepareRename {
+        path: PathBuf,
+        position: ide_lsp::Position,
+        reply: tokio::sync::oneshot::Sender<Option<String>>,
+    },
+    Rename {
+        path: PathBuf,
+        position: ide_lsp::Position,
+        new_name: String,
+        reply: tokio::sync::oneshot::Sender<Option<ide_lsp::WorkspaceEdit>>,
+    },
+    Formatting {
+        path: PathBuf,
+        tab_size: u32,
+        insert_spaces: bool,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<ide_lsp::TextEdit>, String>>,
     },
     Hover {
         path: PathBuf,
@@ -830,6 +858,9 @@ impl RustIde {
             pending_inlay_window: None,
             command_index: 0,
             quick_fixes: Vec::new(),
+            quick_fixes_anchor: (420.0, 90.0),
+            rename_prompt: None,
+            git_gutter: HashMap::new(),
             inlay_hints: Vec::new(),
             hover_text: None,
             hover_blocks: Vec::new(),
@@ -957,6 +988,13 @@ impl RustIde {
                     .line_to_char(line.min(tab.buffer.line_count() - 1));
                 tab.buffer.move_cursor(position, false);
             }
+            if !self.git_gutter.contains_key(&path)
+                && let Some(tab) = self.tabs.get(index)
+                && !tab.binary
+            {
+                let text = tab.buffer.to_string();
+                self.request_git_gutter(path.clone(), text, cx);
+            }
             cx.notify();
             return;
         }
@@ -1048,6 +1086,9 @@ impl RustIde {
                                     .line_to_char(line.min(tab.buffer.line_count() - 1));
                                 tab.buffer.move_cursor(position, false);
                             }
+                            if !large_file_mode {
+                                ide.request_git_gutter(path.clone(), text, cx);
+                            }
                             ide.status = format!(
                                 "Opened {}",
                                 path.file_name().unwrap_or_default().to_string_lossy()
@@ -1092,36 +1133,68 @@ impl RustIde {
         };
         let path = tab.path.clone();
         let saved_revision = tab.revision;
-        let content_rope = tab.buffer.text().clone();
+        let original = tab.buffer.to_string();
         let format_on_save = self.format_on_save;
-        let save = cx.background_spawn(async move {
-            let original = content_rope.to_string();
-            let (content, format_status) = if path
-                .extension()
-                .is_some_and(|extension| extension == "toml")
-            {
-                (ide_editor::format_toml(&original), "formatted with Taplo")
-            } else if format_on_save && path.extension().is_some_and(|extension| extension == "rs")
-            {
-                match format_rust_with_rustfmt(&path, &original) {
-                    Ok(formatted) => (formatted, "formatted with rustfmt"),
-                    Err(error) => {
-                        let format_status = if error.kind() == std::io::ErrorKind::NotFound {
-                            "rustfmt unavailable"
-                        } else {
-                            "rustfmt failed"
-                        };
-                        (original.clone(), format_status)
-                    }
-                }
-            } else {
-                (original.clone(), "not applicable")
-            };
-            let text_changed = content != original;
-            ide_editor::write_file_atomic(&path, &content)?;
-            Ok::<_, std::io::Error>((path, content, format_status, text_changed))
-        });
+        let lsp_format = format_on_save
+            && path.extension().is_some_and(|extension| extension == "rs")
+            && tab.lsp_enabled();
+        let lsp_sender = self.lsp_sender.clone();
         cx.spawn(async move |this, cx| {
+            let mut lsp_formatted = None;
+            if lsp_format && let Some(sender) = lsp_sender {
+                let (reply, response) = tokio::sync::oneshot::channel();
+                if sender
+                    .send(LspCommand::Formatting {
+                        path: path.clone(),
+                        tab_size: 4,
+                        insert_spaces: true,
+                        reply,
+                    })
+                    .is_ok()
+                    && let Ok(Ok(edits)) = response.await
+                    && !edits.is_empty()
+                {
+                    lsp_formatted = Some((
+                        apply_text_edits(&original, &edits),
+                        "formatted with LSP".to_owned(),
+                    ));
+                }
+            }
+            let save_path = path.clone();
+            let save = cx.background_spawn(async move {
+                let (content, format_status) = if let Some(formatted) = lsp_formatted {
+                    formatted
+                } else if save_path
+                    .extension()
+                    .is_some_and(|extension| extension == "toml")
+                {
+                    (
+                        ide_editor::format_toml(&original),
+                        "formatted with Taplo".to_owned(),
+                    )
+                } else if format_on_save
+                    && save_path
+                        .extension()
+                        .is_some_and(|extension| extension == "rs")
+                {
+                    match format_rust_with_rustfmt(&save_path, &original) {
+                        Ok(formatted) => (formatted, "formatted with rustfmt".to_owned()),
+                        Err(error) => {
+                            let format_status = if error.kind() == std::io::ErrorKind::NotFound {
+                                "rustfmt unavailable"
+                            } else {
+                                "rustfmt failed"
+                            };
+                            (original.clone(), format_status.to_owned())
+                        }
+                    }
+                } else {
+                    (original.clone(), "not applicable".to_owned())
+                };
+                let text_changed = content != original;
+                ide_editor::write_file_atomic(&save_path, &content)?;
+                Ok::<_, std::io::Error>((save_path, content, format_status, text_changed))
+            });
             let result = save.await;
             this.update(cx, |ide, cx| {
                 match result {
@@ -1163,8 +1236,14 @@ impl RustIde {
                             "Saved {} ({format_status})",
                             path.file_name().unwrap_or_default().to_string_lossy(),
                         );
-                        if unchanged && let Some(sender) = &ide.lsp_sender {
-                            let _ = sender.send(LspCommand::Save { path, text });
+                        if unchanged {
+                            if let Some(sender) = &ide.lsp_sender {
+                                let _ = sender.send(LspCommand::Save {
+                                    path: path.clone(),
+                                    text: text.clone(),
+                                });
+                            }
+                            ide.request_git_gutter(path, text, cx);
                         }
                     }
                     Err(error) => ide.status = format!("Save failed: {error}"),
@@ -1387,6 +1466,24 @@ impl RustIde {
                                 client.code_actions(&uri, position, position, diagnostics).await.ok().flatten().map(ide_lsp::quick_fixes).unwrap_or_default()
                             } else { Vec::new() };
                             let _ = reply.send(fixes);
+                        }
+                        LspCommand::PrepareRename { path, position, reply } => {
+                            let placeholder = if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                client.prepare_rename(&uri, position).await.ok().flatten()
+                            } else { None };
+                            let _ = reply.send(placeholder);
+                        }
+                        LspCommand::Rename { path, position, new_name, reply } => {
+                            let edit = if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                client.rename(&uri, position, &new_name).await.ok().flatten()
+                            } else { None };
+                            let _ = reply.send(edit);
+                        }
+                        LspCommand::Formatting { path, tab_size, insert_spaces, reply } => {
+                            let result = if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                client.formatting(&uri, tab_size, insert_spaces).await.map_err(|error| error.to_string())
+                            } else { Ok(Vec::new()) };
+                            let _ = reply.send(result);
                         }
                         LspCommand::Hover { path, position, request_id, reply } => {
                             let text = if let Ok(uri) = ide_lsp::file_uri(&path) {
@@ -2403,6 +2500,7 @@ impl RustIde {
                     .cloned()
             })
             .collect();
+        let anchor = popup_anchor_at(&tab.buffer, self.font_size);
         let Some(sender) = self.lsp_sender.clone() else {
             return;
         };
@@ -2417,10 +2515,118 @@ impl RustIde {
             if let Ok(fixes) = response.await {
                 this.update(cx, |ide, cx| {
                     ide.quick_fixes = fixes;
+                    ide.quick_fixes_anchor = anchor;
                     cx.notify();
                 })
                 .ok();
             }
+        })
+        .detach();
+    }
+
+    fn request_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_document() else {
+            return;
+        };
+        if tab.binary {
+            return;
+        }
+        let path = tab.path.clone();
+        let position = cursor_lsp_position(&tab.buffer);
+        let anchor = popup_anchor_at(&tab.buffer, self.font_size);
+        let fallback = word_at_cursor(&tab.buffer);
+        let Some(sender) = self.lsp_sender.clone() else {
+            self.status = self.i18n.t("lsp.unavailable").to_owned();
+            cx.notify();
+            return;
+        };
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let _ = sender.send(LspCommand::PrepareRename {
+            path: path.clone(),
+            position,
+            reply,
+        });
+        cx.spawn(async move |this, cx| {
+            let placeholder = response.await.ok().flatten().unwrap_or_default();
+            let text = if placeholder.is_empty() {
+                fallback
+            } else {
+                placeholder
+            };
+            this.update(cx, |ide, cx| {
+                if !text.is_empty() {
+                    ide.rename_prompt = Some(RenamePrompt {
+                        path,
+                        position,
+                        text,
+                        anchor,
+                    });
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn submit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.rename_prompt.take() else {
+            return;
+        };
+        let new_name = prompt.text.trim().to_owned();
+        if new_name.is_empty() {
+            cx.notify();
+            return;
+        }
+        let Some(sender) = self.lsp_sender.clone() else {
+            self.status = self.i18n.t("lsp.unavailable").to_owned();
+            cx.notify();
+            return;
+        };
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let _ = sender.send(LspCommand::Rename {
+            path: prompt.path,
+            position: prompt.position,
+            new_name,
+            reply,
+        });
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |ide, cx| match result {
+                Ok(Some(edit)) => ide.apply_workspace_edit(edit, "Renamed symbol", cx),
+                _ => {
+                    ide.status = ide.i18n.t("rename.failed").to_owned();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn request_git_gutter(&mut self, path: PathBuf, text: String, cx: &mut Context<Self>) {
+        let workspace = self.root.clone();
+        let task_path = path.clone();
+        let task =
+            cx.background_spawn(async move { ide_git::git_gutter(&workspace, &task_path, &text) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |ide, cx| {
+                if ide.tabs.iter().any(|tab| tab.path == path) {
+                    match result {
+                        Ok(marks) => {
+                            ide.git_gutter.insert(path, marks);
+                        }
+                        Err(_) => {
+                            ide.git_gutter.remove(&path);
+                        }
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -2664,41 +2870,30 @@ impl RustIde {
             return;
         };
         self.quick_fixes.clear();
-        if matches!(
-            fix.edit.document_changes.as_ref(),
-            Some(ide_lsp::DocumentChanges::Operations(_))
-        ) {
-            self.status = "Quick fix uses unsupported file operations".to_owned();
+        self.apply_workspace_edit(fix.edit, &format!("Quick fix: {}", fix.title), cx);
+    }
+
+    /// Applies a `WorkspaceEdit` to closed files (atomically on disk) and then
+    /// to open buffers, notifying the language server of each updated buffer.
+    fn apply_workspace_edit(
+        &mut self,
+        edit: ide_lsp::WorkspaceEdit,
+        action: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let edits_by_path = ide_lsp::workspace_edit_text_edits(&edit)
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if edits_by_path.is_empty() {
+            self.status = format!("{action}: no changes");
             cx.notify();
             return;
-        }
-        let mut edits_by_path =
-            std::collections::BTreeMap::<PathBuf, Vec<ide_lsp::TextEdit>>::new();
-        if let Some(changes) = fix.edit.changes {
-            for (uri, edits) in changes {
-                if let Some(path) = ide_lsp::uri_path(&uri) {
-                    edits_by_path.entry(path).or_default().extend(edits);
-                }
-            }
-        }
-        if let Some(ide_lsp::DocumentChanges::Edits(documents)) = fix.edit.document_changes {
-            for document in documents {
-                if let Some(path) = ide_lsp::uri_path(&document.text_document.uri) {
-                    edits_by_path
-                        .entry(path)
-                        .or_default()
-                        .extend(document.edits.into_iter().map(|edit| match edit {
-                            ide_lsp::OneOf::Left(edit) => edit,
-                            ide_lsp::OneOf::Right(edit) => edit.text_edit,
-                        }));
-                }
-            }
         }
         if edits_by_path.keys().any(|path| {
             let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
             !resolved.starts_with(&self.root)
         }) {
-            self.status = "Quick fix targets a file outside this workspace".to_owned();
+            self.status = format!("{action}: target is outside this workspace");
             cx.notify();
             return;
         }
@@ -2711,6 +2906,7 @@ impl RustIde {
                 disk_edits.insert(path, edits);
             }
         }
+        let action = action.to_owned();
         let task = cx.background_spawn(async move {
             apply_disk_text_edits(&disk_edits)?;
             Ok::<_, std::io::Error>(open_edits)
@@ -2720,6 +2916,7 @@ impl RustIde {
             this.update(cx, |ide, cx| match result {
                 Ok(open_edits) => {
                     let mut changed_documents = Vec::new();
+                    let mut gutter_updates = Vec::new();
                     for (path, edits) in open_edits {
                         if let Some(index) = ide.tabs.iter().position(|tab| tab.path == path) {
                             if ide.tabs[index].safe_mode() {
@@ -2730,7 +2927,8 @@ impl RustIde {
                             let chars = ide.tabs[index].buffer.text().len_chars();
                             let change = ide.tabs[index].buffer.replace(0..chars, &new);
                             ide.finish_tab_edit(index, &old_rope, &change, cx);
-                            changed_documents.push((path, new));
+                            changed_documents.push((path.clone(), new.clone()));
+                            gutter_updates.push((path, new));
                         }
                     }
                     if let Some(sender) = &ide.lsp_sender {
@@ -2742,8 +2940,12 @@ impl RustIde {
                             });
                         }
                     }
+                    for (path, text) in gutter_updates {
+                        ide.request_git_gutter(path, text, cx);
+                    }
+                    ide.status = action;
                 }
-                Err(error) => ide.status = format!("Quick fix failed: {error}"),
+                Err(error) => ide.status = format!("{action} failed: {error}"),
             })
             .ok();
             this.update(cx, |_, cx| cx.notify()).ok();
@@ -2889,8 +3091,42 @@ impl RustIde {
             cx.notify();
             return;
         }
+        if self.rename_prompt.is_some() {
+            if key == "escape" {
+                self.rename_prompt = None;
+                cx.notify();
+                return;
+            }
+            if key == "enter" {
+                self.submit_rename(cx);
+                return;
+            }
+            if key == "backspace" {
+                if let Some(prompt) = self.rename_prompt.as_mut() {
+                    prompt.text.pop();
+                }
+                cx.notify();
+                return;
+            }
+            if !command
+                && !alt
+                && let Some(character) = event.keystroke.key_char.as_deref()
+                && !character.is_empty()
+                && character.chars().all(|ch| !ch.is_control())
+            {
+                if let Some(prompt) = self.rename_prompt.as_mut() {
+                    prompt.text.push_str(character);
+                }
+                cx.notify();
+            }
+            return;
+        }
         if key == "f11" {
             window.toggle_fullscreen();
+            return;
+        }
+        if key == "f2" {
+            self.request_rename(cx);
             return;
         }
         if command && alt && key.eq_ignore_ascii_case("p") {
@@ -3903,6 +4139,8 @@ impl RustIde {
             "edit.move_line_up" => self.move_lines_active(true, cx),
             "edit.move_line_down" => self.move_lines_active(false, cx),
             "edit.format" => self.run_cargo(CargoAction::Fmt, cx),
+            "edit.quick_fix" => self.request_quick_fixes(cx),
+            "edit.rename" => self.request_rename(cx),
             "edit.completions" => {
                 self.sync_lsp(cx, true, false);
                 cx.notify();
@@ -4097,6 +4335,11 @@ const KEYBOARD_SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+G", "shortcut.goto_line"),
     ("Ctrl+M", "shortcut.matching_bracket"),
     ("Ctrl+Shift+P", "shortcut.command_palette"),
+    ("Ctrl+.", "shortcut.quick_fix"),
+    ("F2", "shortcut.rename"),
+    ("Ctrl+Shift+D", "shortcut.duplicate_line"),
+    ("Alt+Up", "shortcut.move_line_up"),
+    ("Alt+Down", "shortcut.move_line_down"),
     ("Ctrl+Alt+P", "shortcut.switch_project"),
     ("Ctrl+=", "shortcut.increase_font"),
     ("Ctrl+-", "shortcut.decrease_font"),
@@ -4135,6 +4378,7 @@ impl Render for RustIde {
             .child(completion_popup(self, cx))
             .child(path_completion_popup(self, cx))
             .child(quick_fixes_popup(self, cx))
+            .child(rename_popup(self, cx))
             .child(menu_overlay(self, cx))
     }
 }
@@ -4250,8 +4494,8 @@ fn quick_fixes_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoE
     }
     let mut popup = div()
         .absolute()
-        .top(px(90.))
-        .left(px(420.))
+        .top(px(ide.quick_fixes_anchor.1))
+        .left(px(ide.quick_fixes_anchor.0))
         .w(px(460.))
         .max_h(px(280.))
         .overflow_hidden()
@@ -4285,6 +4529,50 @@ fn quick_fixes_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoE
         );
     }
     popup.into_any_element()
+}
+
+fn rename_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
+    let Some(prompt) = ide.rename_prompt.clone() else {
+        return div().into_any_element();
+    };
+    let _ = cx;
+    div()
+        .absolute()
+        .top(px(prompt.anchor.1))
+        .left(px(prompt.anchor.0))
+        .w(px(320.))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .bg(rgb(0x21252b))
+        .border_1()
+        .border_color(rgb(0x61afef))
+        .shadow_lg()
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(0x7f8793))
+                .child(ide.i18n.t("rename.title").to_owned()),
+        )
+        .child(
+            div()
+                .px_1()
+                .py_1()
+                .bg(rgb(0x1e2228))
+                .border_1()
+                .border_color(rgb(0x3e4451))
+                .text_sm()
+                .text_color(rgb(0xd7dae0))
+                .child(format!("{}▏", prompt.text)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(0x636d83))
+                .child(ide.i18n.t("rename.hint").to_owned()),
+        )
+        .into_any_element()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5402,6 +5690,37 @@ fn cursor_lsp_position(buffer: &EditorBuffer) -> ide_lsp::Position {
     ide_lsp::Position::new(line as u32, character)
 }
 
+fn popup_anchor_at(buffer: &EditorBuffer, font_size: f32) -> (f32, f32) {
+    let rope = buffer.text();
+    let cursor = buffer.cursor().min(rope.len_chars());
+    let line = rope.char_to_line(cursor);
+    let line_start = rope.line_to_char(line);
+    let column = rope.slice(line_start..cursor).chars().count();
+    (
+        320.0 + column as f32 * font_size * 0.602,
+        56.0 + line as f32 * (font_size * 1.7).round(),
+    )
+}
+
+fn word_at_cursor(buffer: &EditorBuffer) -> String {
+    let rope = buffer.text();
+    let chars = rope.chars().collect::<Vec<_>>();
+    let mut cursor = buffer.cursor().min(chars.len());
+    let is_word = |character: char| character.is_alphanumeric() || character == '_';
+    if cursor < chars.len() && !is_word(chars[cursor]) && cursor > 0 && is_word(chars[cursor - 1]) {
+        cursor -= 1;
+    }
+    let mut start = cursor;
+    while start > 0 && is_word(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = cursor;
+    while end < chars.len() && is_word(chars[end]) {
+        end += 1;
+    }
+    chars[start..end].iter().collect()
+}
+
 fn complete_project_paths(
     root: &Path,
     source: &Path,
@@ -5815,6 +6134,20 @@ fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
                     "Ctrl+Space",
                     "edit.completions",
                     has_document,
+                    None,
+                ),
+                menu_entry(
+                    t("edit.quick_fix"),
+                    "Ctrl+.",
+                    "edit.quick_fix",
+                    has_document && ide.lsp_sender.is_some(),
+                    None,
+                ),
+                menu_entry(
+                    t("edit.rename"),
+                    "F2",
+                    "edit.rename",
+                    has_document && ide.lsp_sender.is_some(),
                     None,
                 ),
             ]
@@ -6611,6 +6944,11 @@ fn editor_area(
                     return Vec::new();
                 };
                 let active_path = tab.path.clone();
+                let gutter_marks = ide
+                    .git_gutter
+                    .get(&active_path)
+                    .cloned()
+                    .unwrap_or_default();
                 let breakpoints = ide
                     .breakpoints
                     .get(&active_path)
@@ -6938,8 +7276,18 @@ fn editor_area(
                                 ),
                         )
                         .child(
+                            div().w(px(3.)).h(px(line_height)).bg(gutter_marks
+                                .iter()
+                                .find(|(line, _)| *line == line_index + 1)
+                                .map_or(rgb(0x282c34), |(_, mark)| match mark {
+                                    ide_git::GutterMark::Added => rgb(0x98c379),
+                                    ide_git::GutterMark::Modified => rgb(0x61afef),
+                                    ide_git::GutterMark::Deleted => rgb(0xe06c75),
+                                })),
+                        )
+                        .child(
                             div()
-                                .w(px(38.))
+                                .w(px(35.))
                                 .pr_3()
                                 .text_right()
                                 .text_color(rgb(0x636d83))

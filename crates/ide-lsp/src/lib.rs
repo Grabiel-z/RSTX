@@ -148,7 +148,10 @@ impl LspClient {
                             "definition": {},
                             "publishDiagnostics": { "relatedInformation": true },
                             "inlayHint": { "dynamicRegistration": false },
-                            "codeAction": { "codeActionLiteralSupport": { "codeActionKind": { "valueSet": ["quickfix", "refactor"] } } }
+                            "rename": { "prepareSupport": true },
+                            "formatting": { "dynamicRegistration": false },
+                            "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+                            "codeAction": { "codeActionLiteralSupport": { "codeActionKind": { "valueSet": ["quickfix", "refactor", "source.fixAll"] } } }
                         },
                         "workspace": { "applyEdit": true, "workspaceFolders": true }
                     },
@@ -358,10 +361,56 @@ impl LspClient {
             json!({
                 "textDocument": { "uri": uri },
                 "range": { "start": start, "end": end },
-                "context": { "diagnostics": diagnostics, "only": ["quickfix"] }
+                "context": { "diagnostics": diagnostics, "only": ["quickfix", "refactor"] }
             }),
         )
         .await
+    }
+
+    pub async fn prepare_rename(
+        &mut self,
+        uri: &Uri,
+        position: Position,
+    ) -> Result<Option<String>> {
+        let value: Value = self
+            .request("textDocument/prepareRename", text_position(uri, position))
+            .await?;
+        Ok(prepare_rename_placeholder(&value))
+    }
+
+    pub async fn rename(
+        &mut self,
+        uri: &Uri,
+        position: Position,
+        new_name: &str,
+    ) -> Result<Option<WorkspaceEdit>> {
+        self.request(
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": position,
+                "newName": new_name
+            }),
+        )
+        .await
+    }
+
+    pub async fn formatting(
+        &mut self,
+        uri: &Uri,
+        tab_size: u32,
+        insert_spaces: bool,
+    ) -> Result<Vec<TextEdit>> {
+        let edits: Option<Vec<TextEdit>> = self
+            .request(
+                "textDocument/formatting",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "options": { "tabSize": tab_size, "insertSpaces": insert_spaces }
+                }),
+            )
+            .await?;
+        Ok(edits.unwrap_or_default())
     }
 
     pub fn take_diagnostics(&mut self) -> Vec<(Uri, Vec<Diagnostic>)> {
@@ -673,7 +722,7 @@ pub fn text_change_range(source: &str, start_char: usize, old_end_char: usize) -
     )
 }
 
-fn apply_lsp_text_edits(source: &str, edits: &[TextEdit]) -> String {
+pub fn apply_lsp_text_edits(source: &str, edits: &[TextEdit]) -> String {
     let mut edits = edits
         .iter()
         .map(|edit| {
@@ -690,6 +739,63 @@ fn apply_lsp_text_edits(source: &str, edits: &[TextEdit]) -> String {
         result.replace_range(start..end.max(start), replacement);
     }
     result
+}
+
+/// Collects all text edits of a `WorkspaceEdit` per local file path.
+///
+/// Resource operations (create/rename/delete) are intentionally ignored here;
+/// callers that need them use the LSP client's transaction path instead.
+pub fn workspace_edit_text_edits(edit: &WorkspaceEdit) -> Vec<(PathBuf, Vec<TextEdit>)> {
+    let mut edits_by_path = std::collections::BTreeMap::<PathBuf, Vec<TextEdit>>::new();
+    if let Some(changes) = &edit.changes {
+        for (uri, edits) in changes {
+            if let Some(path) = uri_path(uri) {
+                edits_by_path
+                    .entry(path)
+                    .or_default()
+                    .extend(edits.iter().cloned());
+            }
+        }
+    }
+    let mut add_document = |document: &lsp_types::TextDocumentEdit| {
+        if let Some(path) = uri_path(&document.text_document.uri) {
+            edits_by_path
+                .entry(path)
+                .or_default()
+                .extend(document.edits.iter().map(|edit| match edit {
+                    OneOf::Left(edit) => edit.clone(),
+                    OneOf::Right(edit) => edit.text_edit.clone(),
+                }));
+        }
+    };
+    if let Some(document_changes) = &edit.document_changes {
+        match document_changes {
+            DocumentChanges::Edits(documents) => {
+                for document in documents {
+                    add_document(document);
+                }
+            }
+            DocumentChanges::Operations(operations) => {
+                for operation in operations {
+                    if let lsp_types::DocumentChangeOperation::Edit(document) = operation {
+                        add_document(document);
+                    }
+                }
+            }
+        }
+    }
+    edits_by_path.into_iter().collect()
+}
+
+pub fn prepare_rename_placeholder(value: &Value) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    let placeholder = value
+        .get("placeholder")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Some(placeholder.to_owned())
 }
 
 fn lsp_position_to_byte(source: &str, position: Position) -> usize {
@@ -1519,6 +1625,94 @@ mod tests {
         assert_eq!(header, format!("Content-Length: {}", payload.len()));
         let decoded: serde_json::Value = serde_json::from_slice(payload).expect("valid JSON body");
         assert_eq!(decoded, notification);
+    }
+
+    #[test]
+    fn workspace_edit_collects_changes_and_document_changes_per_file() {
+        let first = Uri::from_str("file:///workspace/src/main.rs").expect("valid URI");
+        let second = Uri::from_str("file:///workspace/src/lib.rs").expect("valid URI");
+        let edit = lsp_types::WorkspaceEdit {
+            changes: Some(std::collections::HashMap::from([(
+                first.clone(),
+                vec![TextEdit {
+                    range: Range::new(Position::new(0, 0), Position::new(0, 4)),
+                    new_text: "call".to_owned(),
+                }],
+            )])),
+            document_changes: Some(lsp_types::DocumentChanges::Edits(vec![
+                lsp_types::TextDocumentEdit {
+                    text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                        uri: first.clone(),
+                        version: None,
+                    },
+                    edits: vec![lsp_types::OneOf::Left(TextEdit {
+                        range: Range::new(Position::new(1, 0), Position::new(1, 2)),
+                        new_text: "ok".to_owned(),
+                    })],
+                },
+                lsp_types::TextDocumentEdit {
+                    text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                        uri: second.clone(),
+                        version: None,
+                    },
+                    edits: vec![lsp_types::OneOf::Right(lsp_types::AnnotatedTextEdit {
+                        text_edit: TextEdit {
+                            range: Range::new(Position::new(0, 0), Position::new(0, 1)),
+                            new_text: "x".to_owned(),
+                        },
+                        annotation_id: "import".to_owned(),
+                    })],
+                },
+            ])),
+            ..Default::default()
+        };
+        let collected = super::workspace_edit_text_edits(&edit);
+        assert_eq!(collected.len(), 2);
+        let main = collected
+            .iter()
+            .find(|(path, _)| path.ends_with("main.rs"))
+            .expect("main edit");
+        assert_eq!(main.1.len(), 2);
+        assert_eq!(main.1[0].new_text, "call");
+        assert_eq!(main.1[1].new_text, "ok");
+        let lib = collected
+            .iter()
+            .find(|(path, _)| path.ends_with("lib.rs"))
+            .expect("lib edit");
+        assert_eq!(lib.1.len(), 1);
+        assert_eq!(lib.1[0].new_text, "x");
+    }
+
+    #[test]
+    fn workspace_edit_text_edits_apply_in_reverse_utf16_order() {
+        let source = "let x = 1;\nlet x = 2;\n";
+        let edits = vec![
+            TextEdit {
+                range: Range::new(Position::new(0, 4), Position::new(0, 5)),
+                new_text: "value".to_owned(),
+            },
+            TextEdit {
+                range: Range::new(Position::new(1, 4), Position::new(1, 5)),
+                new_text: "other".to_owned(),
+            },
+        ];
+        assert_eq!(
+            super::apply_lsp_text_edits(source, &edits),
+            "let value = 1;\nlet other = 2;\n"
+        );
+    }
+
+    #[test]
+    fn prepare_rename_placeholder_reads_optional_response() {
+        assert_eq!(super::prepare_rename_placeholder(&json!(null)), None);
+        assert_eq!(
+            super::prepare_rename_placeholder(&json!({"placeholder": "valor"})),
+            Some("valor".to_owned())
+        );
+        assert_eq!(
+            super::prepare_rename_placeholder(&json!({})),
+            Some(String::new())
+        );
     }
 
     #[test]
