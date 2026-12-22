@@ -82,6 +82,88 @@ struct RustIde {
     dependencies: Vec<DependencyStatus>,
     path_completions: Vec<String>,
     path_completion_generation: u64,
+    open_menu: Option<MenuId>,
+    open_submenu: Option<&'static str>,
+    sidebar_open: bool,
+    status_bar_open: bool,
+    minimap_open: bool,
+    word_wrap: bool,
+    save_all_on_build: bool,
+    format_on_save: bool,
+    inlay_hints_enabled: bool,
+    font_size: f32,
+    recent: Vec<PathBuf>,
+    modal_lines: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MenuId {
+    File,
+    Edit,
+    Selection,
+    Find,
+    View,
+    Goto,
+    Tools,
+    Project,
+    Preferences,
+    Help,
+}
+
+impl MenuId {
+    fn label(self) -> &'static str {
+        match self {
+            MenuId::File => "File",
+            MenuId::Edit => "Edit",
+            MenuId::Selection => "Selection",
+            MenuId::Find => "Find",
+            MenuId::View => "View",
+            MenuId::Goto => "Goto",
+            MenuId::Tools => "Tools",
+            MenuId::Project => "Project",
+            MenuId::Preferences => "Preferences",
+            MenuId::Help => "Help",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum MenuAction {
+    Named(&'static str),
+    OpenRecent(usize),
+}
+
+const MENU_IDS: &[MenuId] = &[
+    MenuId::File,
+    MenuId::Edit,
+    MenuId::Selection,
+    MenuId::Find,
+    MenuId::View,
+    MenuId::Goto,
+    MenuId::Tools,
+    MenuId::Project,
+    MenuId::Preferences,
+    MenuId::Help,
+];
+
+fn load_recent(root: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(root.join("recent.json")) else {
+        return Vec::new();
+    };
+    let Ok(values) = serde_json::from_str::<Vec<String>>(&text) else {
+        return Vec::new();
+    };
+    values.into_iter().map(PathBuf::from).collect()
+}
+
+fn save_recent(root: &Path, items: &[PathBuf]) {
+    let values = items
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    if let Ok(text) = serde_json::to_string_pretty(&values) {
+        let _ = std::fs::write(root.join("recent.json"), text);
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -138,7 +220,7 @@ type LspInlayResult = (
     Vec<ide_lsp::InlayHint>,
     Vec<(PathBuf, Vec<ide_lsp::Diagnostic>)>,
 );
-type RenderAnnotations<'a> = (&'a [(&'a str, u32)], &'a [(&'a str, u32)]);
+type RenderAnnotations<'a> = (&'a [(&'a str, u32)], &'a [(usize, &'a str, u32)], f32);
 
 fn run_tokio_runtime<F: Future>(future: F) -> Result<F::Output, String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -215,6 +297,11 @@ enum LspCommand {
         path: PathBuf,
         position: ide_lsp::Position,
         reply: tokio::sync::oneshot::Sender<Option<(PathBuf, usize)>>,
+    },
+    References {
+        path: PathBuf,
+        position: ide_lsp::Position,
+        reply: tokio::sync::oneshot::Sender<Vec<(PathBuf, usize)>>,
     },
     CodeActions {
         path: PathBuf,
@@ -341,8 +428,14 @@ async fn read_debug_snapshot(adapter: &mut ide_dap::DebugAdapter) -> Result<Debu
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Modal {
     QuickOpen,
+    Find,
     Search,
+    Replace,
     Commands,
+    GotoLine,
+    Status,
+    Shortcuts,
+    About,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -374,6 +467,7 @@ const COMMANDS: &[&str] = &[
 
 impl RustIde {
     fn new(root: PathBuf, toolchain: DataDirectories, cx: &mut Context<Self>) -> Self {
+        let recent = load_recent(&toolchain.root);
         let ide = Self {
             focus_handle: cx.focus_handle(),
             selecting: false,
@@ -423,6 +517,18 @@ impl RustIde {
             dependencies: Vec::new(),
             path_completions: Vec::new(),
             path_completion_generation: 0,
+            open_menu: None,
+            open_submenu: None,
+            sidebar_open: true,
+            status_bar_open: true,
+            minimap_open: false,
+            word_wrap: false,
+            save_all_on_build: true,
+            format_on_save: false,
+            inlay_hints_enabled: true,
+            font_size: 13.0,
+            recent,
+            modal_lines: Vec::new(),
         };
         let toolchain_task = cx.background_spawn(async move {
             let analyzer = install_rust_analyzer(&toolchain);
@@ -494,6 +600,7 @@ impl RustIde {
     }
 
     fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.record_recent(&path);
         if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
             self.active = Some(index);
             if let Some((pending, line)) = self.pending_line.take()
@@ -577,6 +684,7 @@ impl RustIde {
         };
         let path = tab.path.clone();
         let content = tab.buffer.to_string();
+        let format_on_save = self.format_on_save;
         let save = cx.background_spawn(async move {
             let original = content;
             let (content, format_status) = if path
@@ -584,7 +692,8 @@ impl RustIde {
                 .is_some_and(|extension| extension == "toml")
             {
                 (ide_editor::format_toml(&original), "formatted with Taplo")
-            } else if path.extension().is_some_and(|extension| extension == "rs") {
+            } else if format_on_save && path.extension().is_some_and(|extension| extension == "rs")
+            {
                 std::fs::write(&path, &original)?;
                 match std::process::Command::new("rustfmt")
                     .args(["--edition", "2024"])
@@ -626,6 +735,33 @@ impl RustIde {
                             } else {
                                 false
                             };
+                        if path == ide.toolchain.root.join("settings.json")
+                            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+                        {
+                            if let Some(size) =
+                                value.get("font_size").and_then(serde_json::Value::as_f64)
+                            {
+                                ide.font_size = size as f32;
+                            }
+                            if let Some(flag) = value
+                                .get("format_on_save")
+                                .and_then(serde_json::Value::as_bool)
+                            {
+                                ide.format_on_save = flag;
+                            }
+                            if let Some(flag) = value
+                                .get("inlay_hints")
+                                .and_then(serde_json::Value::as_bool)
+                            {
+                                ide.inlay_hints_enabled = flag;
+                            }
+                            if let Some(flag) = value
+                                .get("save_all_on_build")
+                                .and_then(serde_json::Value::as_bool)
+                            {
+                                ide.save_all_on_build = flag;
+                            }
+                        }
                         ide.status = format!(
                             "Saved {} ({format_status})",
                             path.file_name().unwrap_or_default().to_string_lossy(),
@@ -817,6 +953,12 @@ impl RustIde {
                                 client.definition(&uri, position).await.ok().flatten().and_then(|response| ide_lsp::definition_path_line(Some(response)))
                             } else { None };
                             let _ = reply.send(location);
+                        }
+                        LspCommand::References { path, position, reply } => {
+                            let locations = if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                client.references(&uri, position, true).await.ok().flatten()
+                            } else { None };
+                            let _ = reply.send(ide_lsp::references_paths(locations));
                         }
                         LspCommand::CodeActions { path, position, diagnostics, reply } => {
                             let fixes = if let Ok(uri) = ide_lsp::file_uri(&path) {
@@ -1069,6 +1211,9 @@ impl RustIde {
     }
 
     fn run_cargo(&mut self, action: CargoAction, cx: &mut Context<Self>) {
+        if self.save_all_on_build {
+            self.save_all_documents(cx);
+        }
         self.panel_open = true;
         self.panel_tab = if action == CargoAction::Check {
             PanelTab::Problems
@@ -1504,6 +1649,44 @@ impl RustIde {
         .detach();
     }
 
+    fn go_to_reference(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_document() else {
+            return;
+        };
+        let path = tab.path.clone();
+        let prefix = tab.buffer.text().slice(..tab.buffer.cursor()).to_string();
+        let position = ide_lsp::Position::new(
+            prefix.bytes().filter(|byte| *byte == b'\n').count() as u32,
+            prefix
+                .rsplit('\n')
+                .next()
+                .map_or(0, |tail| tail.encode_utf16().count()) as u32,
+        );
+        let Some(sender) = self.lsp_sender.clone() else {
+            return;
+        };
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let _ = sender.send(LspCommand::References {
+            path,
+            position,
+            reply,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(locations) = response.await {
+                this.update(cx, |ide, cx| {
+                    if let Some((path, line)) = locations.first().cloned() {
+                        ide.open_file_at(path, line, cx);
+                    } else {
+                        ide.status = "No references found".to_owned();
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     fn request_quick_fixes(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.active_document() else {
             return;
@@ -1881,10 +2064,136 @@ impl RustIde {
         }
     }
 
-    fn handle_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let command = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let shift = event.keystroke.modifiers.shift;
+        let alt = event.keystroke.modifiers.alt;
+        if key == "escape" && self.open_menu.is_some() {
+            self.open_menu = None;
+            self.open_submenu = None;
+            cx.notify();
+            return;
+        }
+        if key == "f11" {
+            window.toggle_fullscreen();
+            return;
+        }
+        if command && alt && key.eq_ignore_ascii_case("p") {
+            self.open_folder_dialog(cx);
+            return;
+        }
+        if command && shift && key.eq_ignore_ascii_case("s") {
+            self.save_active_as(cx);
+            return;
+        }
+        if command && shift && key.eq_ignore_ascii_case("i") {
+            self.run_cargo(CargoAction::Fmt, cx);
+            return;
+        }
+        if command && (key == "/" || key == "?") {
+            self.toggle_comment(cx);
+            return;
+        }
+        if command && key.eq_ignore_ascii_case("m") {
+            self.jump_to_matching_bracket(cx);
+            return;
+        }
+        if command && key.eq_ignore_ascii_case("b") {
+            self.sidebar_open = !self.sidebar_open;
+            cx.notify();
+            return;
+        }
+        if command && key.eq_ignore_ascii_case("j") {
+            self.panel_open = !self.panel_open;
+            cx.notify();
+            return;
+        }
+        if command && key.eq_ignore_ascii_case("w") {
+            self.close_active_tab(cx);
+            return;
+        }
+        if command && key.eq_ignore_ascii_case("n") {
+            self.new_untitled_tab(cx);
+            return;
+        }
+        if command && key.eq_ignore_ascii_case("o") {
+            self.open_file_dialog(cx);
+            return;
+        }
+        if command && key.eq_ignore_ascii_case("q") {
+            cx.quit();
+            return;
+        }
+        if command && !shift && key.eq_ignore_ascii_case("f") {
+            self.modal = Some(Modal::Find);
+            self.query.clear();
+            cx.notify();
+            return;
+        }
+        if command && key.eq_ignore_ascii_case("h") {
+            self.modal = Some(Modal::Replace);
+            self.query.clear();
+            cx.notify();
+            return;
+        }
+        if command && key.eq_ignore_ascii_case("g") {
+            self.modal = Some(Modal::GotoLine);
+            self.query.clear();
+            cx.notify();
+            return;
+        }
+        if command && key.eq_ignore_ascii_case("l") {
+            if let Some(tab) = self.active_document_mut() {
+                let cursor = tab.buffer.cursor();
+                let rope = tab.buffer.text().clone();
+                let line = rope.char_to_line(cursor.min(rope.len_chars()));
+                let start = rope.line_to_char(line);
+                let end = rope.line_to_char((line + 1).min(rope.len_lines().saturating_sub(1)));
+                tab.buffer.move_cursor(start, false);
+                tab.buffer.move_cursor(end, true);
+            }
+            cx.notify();
+            return;
+        }
+        if command && key.eq_ignore_ascii_case("d") {
+            if let Some(tab) = self.active_document_mut() {
+                let text = tab.buffer.to_string();
+                let chars = text.chars().collect::<Vec<_>>();
+                let cursor = tab.buffer.cursor().min(chars.len());
+                let is_word = |character: char| character.is_alphanumeric() || character == '_';
+                let mut start = cursor;
+                while start > 0 && is_word(chars[start - 1]) {
+                    start -= 1;
+                }
+                let mut end = cursor;
+                while end < chars.len() && is_word(chars[end]) {
+                    end += 1;
+                }
+                tab.buffer.move_cursor(start, false);
+                tab.buffer.move_cursor(end, true);
+            }
+            cx.notify();
+            return;
+        }
+        if command && (key == "=" || key == "+") {
+            self.change_font_size(1.0, cx);
+            return;
+        }
+        if command && key == "-" {
+            self.change_font_size(-1.0, cx);
+            return;
+        }
+        if command && key == "0" {
+            self.font_size = 13.0;
+            self.persist_preferences();
+            cx.notify();
+            return;
+        }
+        if key == "f3" {
+            self.find_next_occurrence(shift, cx);
+            return;
+        }
         self.hover_generation = self.hover_generation.wrapping_add(1);
         self.last_hover_position = None;
         self.hover_text = None;
@@ -1912,10 +2221,19 @@ impl RustIde {
             self.command_index = self.command_index.saturating_sub(1);
         } else if self.modal == Some(Modal::Commands) && key == "enter" {
             self.execute_palette_command(cx);
+        } else if matches!(self.modal, Some(Modal::Find | Modal::Replace)) && key == "enter" {
+            self.modal = None;
+            self.find_next_occurrence(false, cx);
+        } else if self.modal == Some(Modal::GotoLine) && key == "enter" {
+            self.goto_line_selection(cx);
         } else if command && key == "." {
             self.request_quick_fixes(cx);
         } else if key == "f12" {
-            self.go_to_definition(cx);
+            if shift {
+                self.go_to_reference(cx);
+            } else {
+                self.go_to_definition(cx);
+            }
         } else if self.completions.is_empty() && key == "tab" && !self.snippet_tabstops.is_empty() {
             self.move_snippet_tabstop(!shift);
         } else if !self.completions.is_empty() && key == "escape" {
@@ -2121,6 +2439,659 @@ impl RustIde {
     }
 }
 
+impl RustIde {
+    fn record_recent(&mut self, path: &Path) {
+        self.recent.retain(|item| item != path);
+        self.recent.insert(0, path.to_path_buf());
+        self.recent.truncate(12);
+        save_recent(&self.toolchain.root, &self.recent);
+    }
+
+    fn new_untitled_tab(&mut self, cx: &mut Context<Self>) {
+        let existing = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("untitled"))
+            })
+            .count();
+        let name = if existing == 0 {
+            "untitled".to_owned()
+        } else {
+            format!("untitled-{existing}")
+        };
+        let path = self.root.join(&name);
+        match SyntaxDocument::new(SourceLanguage::PlainText, "") {
+            Ok(syntax) => {
+                self.tabs.push(OpenDocument {
+                    path,
+                    buffer: EditorBuffer::new(""),
+                    syntax,
+                });
+                self.active = Some(self.tabs.len() - 1);
+                self.status = format!("New file {name}");
+                self.modal = None;
+            }
+            Err(error) => self.status = format!("Could not create new file: {error}"),
+        }
+        cx.notify();
+    }
+
+    fn open_file_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = rfd::FileDialog::new().pick_file() {
+            self.record_recent(&path);
+            self.open_file(path, cx);
+        }
+    }
+
+    fn open_folder_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+            self.open_folder(folder, cx);
+        }
+    }
+
+    fn open_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.root = folder.clone();
+        self.collapsed.clear();
+        self.record_recent(&folder);
+        self.refresh_workspace_entries(cx);
+        self.start_lsp_actor(self.toolchain.rust_analyzer_path(), cx);
+        self.status = format!("Workspace: {}", folder.display());
+        cx.notify();
+    }
+
+    fn save_active_as(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_document() else {
+            return;
+        };
+        let name = tab
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("untitled")
+            .to_owned();
+        if let Some(path) = rfd::FileDialog::new().set_file_name(name).save_file() {
+            if let Some(tab) = self.active_document_mut() {
+                tab.path = path.clone();
+            }
+            self.record_recent(&path);
+            self.save_active(cx);
+        }
+    }
+
+    fn save_all_documents(&mut self, cx: &mut Context<Self>) {
+        let mut saved = 0usize;
+        for tab in &mut self.tabs {
+            if tab.buffer.is_modified() && std::fs::write(&tab.path, tab.buffer.to_string()).is_ok()
+            {
+                tab.buffer.mark_saved();
+                saved += 1;
+            }
+        }
+        self.status = format!("Saved {saved} file(s)");
+        cx.notify();
+    }
+
+    fn close_active_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(index) = self.active
+            && index < self.tabs.len()
+        {
+            self.tabs.remove(index);
+            self.active = if self.tabs.is_empty() {
+                None
+            } else {
+                Some(index.min(self.tabs.len() - 1))
+            };
+            cx.notify();
+        }
+    }
+
+    fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
+        self.tabs.clear();
+        self.active = None;
+        cx.notify();
+    }
+
+    fn revert_active_tab(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.active_document().map(|tab| tab.path.clone()) else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        if let Some(tab) = self.active_document_mut() {
+            let old = tab.buffer.to_string();
+            let change = tab.buffer.replace(0..tab.buffer.text().len_chars(), &text);
+            tab.syntax.update(&old, &text, &change);
+            tab.buffer.mark_saved();
+            self.status = "Reverted file".to_owned();
+        }
+        cx.notify();
+    }
+
+    fn toggle_comment(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_document_mut() else {
+            return;
+        };
+        let old = tab.buffer.to_string();
+        let cursor = tab.buffer.cursor();
+        let (start, end) = if let Some(selection) = tab.buffer.selection() {
+            (selection.start, selection.end)
+        } else {
+            (cursor, cursor)
+        };
+        let rope = tab.buffer.text();
+        let line_count = rope.len_lines();
+        let start_line = rope
+            .char_to_line(start.min(rope.len_chars()))
+            .min(line_count - 1);
+        let end_line = rope
+            .char_to_line(end.min(rope.len_chars()))
+            .min(line_count - 1);
+        let mut lines = old.split('\n').map(str::to_owned).collect::<Vec<_>>();
+        let all_commented = (start_line..=end_line).all(|index| {
+            lines
+                .get(index)
+                .is_some_and(|line| line.trim_start().starts_with("//"))
+        });
+        for index in start_line..=end_line {
+            let Some(line) = lines.get_mut(index) else {
+                continue;
+            };
+            if all_commented {
+                if let Some(position) = line.find("// ") {
+                    line.replace_range(position..position + 3, "");
+                } else if let Some(position) = line.find("//") {
+                    line.replace_range(position..position + 2, "");
+                }
+            } else {
+                *line = format!("// {line}");
+            }
+        }
+        let new = lines.join("\n");
+        if new != old {
+            let change = tab.buffer.replace(0..tab.buffer.text().len_chars(), &new);
+            tab.syntax.update(&old, &new, &change);
+        }
+        cx.notify();
+    }
+
+    fn find_next_occurrence(&mut self, backwards: bool, cx: &mut Context<Self>) {
+        let query = self.query.clone();
+        if query.is_empty() {
+            return;
+        }
+        let Some(tab) = self.active_document_mut() else {
+            return;
+        };
+        let text = tab.buffer.to_string();
+        let cursor = tab.buffer.cursor();
+        let byte_cursor = char_to_byte(&text, cursor.min(text.chars().count()));
+        let found = if backwards {
+            text[..byte_cursor].rfind(&query)
+        } else {
+            text[byte_cursor.saturating_add(1).min(text.len())..]
+                .find(&query)
+                .map(|index| index + byte_cursor.saturating_add(1).min(text.len()))
+        };
+        if let Some(byte) = found {
+            let start_char = text[..byte].chars().count();
+            tab.buffer.move_cursor(start_char, false);
+            tab.buffer
+                .move_cursor(start_char + query.chars().count(), true);
+            let line = byte_offset_position(&text, byte).line as usize + 1;
+            self.status = format!("Match at line {line}");
+        } else {
+            self.status = format!("No match for {query}");
+        }
+        cx.notify();
+    }
+
+    fn goto_line_selection(&mut self, cx: &mut Context<Self>) {
+        let line = self.query.trim().parse::<usize>().ok();
+        if let Some(tab) = self.active_document_mut() {
+            let target = line.unwrap_or(1).saturating_sub(1);
+            let target = target.min(tab.buffer.line_count().saturating_sub(1));
+            let position = tab.buffer.text().line_to_char(target);
+            tab.buffer.move_cursor(position, false);
+        }
+        self.modal = None;
+        cx.notify();
+    }
+
+    fn jump_to_matching_bracket(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_document_mut() else {
+            return;
+        };
+        let text = tab.buffer.to_string();
+        let chars = text.chars().collect::<Vec<_>>();
+        let cursor = tab.buffer.cursor().min(chars.len());
+        let pairs = [('(', ')'), ('[', ']'), ('{', '}')];
+        let mut found = None;
+        for (index, character) in chars.iter().enumerate().skip(cursor) {
+            if pairs
+                .iter()
+                .any(|(open, close)| character == open || character == close)
+            {
+                found = Some(index);
+                break;
+            }
+        }
+        if let Some(index) = found {
+            let character = chars[index];
+            for (open, close) in pairs {
+                if character == open {
+                    let mut depth = 0i32;
+                    for (step, current) in chars.iter().enumerate().skip(index) {
+                        if *current == open {
+                            depth += 1;
+                        } else if *current == close {
+                            depth -= 1;
+                            if depth == 0 {
+                                tab.buffer.move_cursor(step, false);
+                                self.status = "Matched bracket".to_owned();
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                } else if character == close {
+                    let mut depth = 0i32;
+                    for (step, current) in chars.iter().enumerate().take(index + 1).rev() {
+                        if *current == close {
+                            depth += 1;
+                        } else if *current == open {
+                            depth -= 1;
+                            if depth == 0 {
+                                tab.buffer.move_cursor(step, false);
+                                self.status = "Matched bracket".to_owned();
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn persist_preferences(&self) {
+        let settings = serde_json::json!({
+            "font_size": self.font_size,
+            "format_on_save": self.format_on_save,
+            "inlay_hints": self.inlay_hints_enabled,
+            "save_all_on_build": self.save_all_on_build,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&settings) {
+            let _ = std::fs::write(self.toolchain.root.join("settings.json"), text);
+        }
+    }
+
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        let path = self.toolchain.root.join("settings.json");
+        if !path.exists() {
+            self.persist_preferences();
+        }
+        self.modal = None;
+        self.open_file(path, cx);
+    }
+
+    fn change_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.font_size = (self.font_size + delta).clamp(9.0, 32.0);
+        self.persist_preferences();
+        self.status = format!("Font size {:.0}px", self.font_size);
+        cx.notify();
+    }
+
+    fn show_toolchain_status(&mut self, cx: &mut Context<Self>) {
+        let analyzer = self.toolchain.rust_analyzer_path();
+        let analyzer_line = if analyzer.is_file() {
+            command_version(&analyzer, &["--version"]).unwrap_or_else(|| "available".to_owned())
+        } else {
+            "not installed".to_owned()
+        };
+        let adapter = self
+            .toolchain
+            .bin
+            .join("codelldb")
+            .join("adapter")
+            .join(if cfg!(windows) {
+                "codelldb.exe"
+            } else {
+                "codelldb"
+            });
+        let lldb_line = if adapter.is_file() {
+            "installed".to_owned()
+        } else {
+            "not installed".to_owned()
+        };
+        let cargo_line = command_version(Path::new("cargo"), &["--version"])
+            .unwrap_or_else(|| "unavailable".to_owned());
+        let rustc_line = command_version(Path::new("rustc"), &["--version"])
+            .unwrap_or_else(|| "unavailable".to_owned());
+        self.modal_lines = vec![
+            format!("rust-analyzer: {analyzer_line}"),
+            format!("CodeLLDB: {lldb_line}"),
+            format!("cargo: {cargo_line}"),
+            format!("rustc: {rustc_line}"),
+            format!("data_dir: {}", self.toolchain.root.display()),
+        ];
+        self.modal = Some(Modal::Status);
+        self.query.clear();
+        cx.notify();
+    }
+
+    fn show_keyboard_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.modal_lines = KEYBOARD_SHORTCUTS
+            .iter()
+            .map(|(keys, action)| format!("{keys:<20} {action}"))
+            .collect();
+        self.modal = Some(Modal::Shortcuts);
+        self.query.clear();
+        cx.notify();
+    }
+
+    fn show_about(&mut self, cx: &mut Context<Self>) {
+        self.modal_lines = vec![
+            format!("RSTX (RustlangIDE) {}", env!("CARGO_PKG_VERSION")),
+            "Native Rust editor built with GPUI.".to_owned(),
+            "Open source under Apache-2.0.".to_owned(),
+            "Includes Material Icon Theme assets (MIT).".to_owned(),
+            "Third-party crates retain their own licenses.".to_owned(),
+        ];
+        self.modal = Some(Modal::About);
+        self.query.clear();
+        cx.notify();
+    }
+
+    fn run_menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.open_submenu = None;
+        let action_id = match action {
+            MenuAction::Named(name) => {
+                if name == "file.open_recent.clear" {
+                    self.recent.clear();
+                    save_recent(&self.toolchain.root, &self.recent);
+                    self.status = "Recent items cleared".to_owned();
+                    cx.notify();
+                    return;
+                }
+                name
+            }
+            MenuAction::OpenRecent(index) => {
+                if let Some(path) = self.recent.get(index).cloned() {
+                    if path.is_dir() {
+                        self.open_folder(path, cx);
+                    } else {
+                        self.open_file(path, cx);
+                    }
+                }
+                return;
+            }
+        };
+        match action_id {
+            "file.new" => self.new_untitled_tab(cx),
+            "file.open" => self.open_file_dialog(cx),
+            "file.open_folder" => self.open_folder_dialog(cx),
+            "file.save" => self.save_active(cx),
+            "file.save_as" => self.save_active_as(cx),
+            "file.save_all" => self.save_all_documents(cx),
+            "file.close" => self.close_active_tab(cx),
+            "file.close_all" => self.close_all_tabs(cx),
+            "file.revert" => self.revert_active_tab(cx),
+            "file.quit" => cx.quit(),
+            "edit.undo" | "edit.redo" => {
+                let redo = action_id == "edit.redo";
+                if let Some(tab) = self.active_document_mut() {
+                    let old = tab.buffer.to_string();
+                    let changed = if redo {
+                        tab.buffer.redo()
+                    } else {
+                        tab.buffer.undo()
+                    };
+                    if changed {
+                        let new = tab.buffer.to_string();
+                        let change = ide_editor::BufferChange {
+                            start_char: 0,
+                            old_end_char: old.chars().count(),
+                            new_end_char: new.chars().count(),
+                        };
+                        tab.syntax.update(&old, &new, &change);
+                    }
+                }
+                cx.notify();
+            }
+            "edit.cut" => {
+                if let Some(text) = self.active_document().and_then(|tab| {
+                    tab.buffer
+                        .selection()
+                        .map(|range| char_slice(&tab.buffer.to_string(), range))
+                }) {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    self.edit_active("");
+                }
+                cx.notify();
+            }
+            "edit.copy" => {
+                if let Some(text) = self.active_document().and_then(|tab| {
+                    tab.buffer
+                        .selection()
+                        .map(|range| char_slice(&tab.buffer.to_string(), range))
+                }) {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                }
+                cx.notify();
+            }
+            "edit.paste" => {
+                if let Some(text) = cx
+                    .read_from_clipboard()
+                    .and_then(|clipboard| clipboard.text())
+                {
+                    self.edit_active(&text);
+                }
+                cx.notify();
+            }
+            "edit.toggle_comment" => self.toggle_comment(cx),
+            "edit.format" => self.run_cargo(CargoAction::Fmt, cx),
+            "edit.completions" => {
+                self.sync_lsp(cx, true);
+                cx.notify();
+            }
+            "selection.all" => {
+                if let Some(tab) = self.active_document_mut() {
+                    tab.buffer.move_cursor(tab.buffer.text().len_chars(), false);
+                    tab.buffer.move_cursor(0, true);
+                }
+                cx.notify();
+            }
+            "selection.line" => {
+                if let Some(tab) = self.active_document_mut() {
+                    let cursor = tab.buffer.cursor();
+                    let rope = tab.buffer.text().clone();
+                    let line = rope.char_to_line(cursor.min(rope.len_chars()));
+                    let start = rope.line_to_char(line);
+                    let end = rope.line_to_char((line + 1).min(rope.len_lines().saturating_sub(1)));
+                    tab.buffer.move_cursor(start, false);
+                    tab.buffer.move_cursor(end, true);
+                }
+                cx.notify();
+            }
+            "selection.word" => {
+                if let Some(tab) = self.active_document_mut() {
+                    let text = tab.buffer.to_string();
+                    let chars = text.chars().collect::<Vec<_>>();
+                    let cursor = tab.buffer.cursor().min(chars.len());
+                    let is_word = |character: char| character.is_alphanumeric() || character == '_';
+                    let mut start = cursor;
+                    while start > 0 && is_word(chars[start - 1]) {
+                        start -= 1;
+                    }
+                    let mut end = cursor;
+                    while end < chars.len() && is_word(chars[end]) {
+                        end += 1;
+                    }
+                    tab.buffer.move_cursor(start, false);
+                    tab.buffer.move_cursor(end, true);
+                }
+                cx.notify();
+            }
+            "selection.single" => {
+                if let Some(tab) = self.active_document_mut() {
+                    let target = tab
+                        .buffer
+                        .selection()
+                        .map(|range| range.end)
+                        .unwrap_or_else(|| tab.buffer.cursor());
+                    tab.buffer.move_cursor(target, false);
+                }
+                cx.notify();
+            }
+            "find.open" => {
+                self.modal = Some(Modal::Find);
+                self.query.clear();
+                cx.notify();
+            }
+            "find.next" => self.find_next_occurrence(false, cx),
+            "find.prev" => self.find_next_occurrence(true, cx),
+            "find.replace" => {
+                self.modal = Some(Modal::Replace);
+                self.query.clear();
+                cx.notify();
+            }
+            "find.in_files" => {
+                self.choose_modal(Modal::Search);
+                cx.notify();
+            }
+            "view.sidebar" => {
+                self.sidebar_open = !self.sidebar_open;
+                cx.notify();
+            }
+            "view.minimap" => {
+                self.minimap_open = !self.minimap_open;
+                cx.notify();
+            }
+            "view.status_bar" => {
+                self.status_bar_open = !self.status_bar_open;
+                cx.notify();
+            }
+            "view.panel" => {
+                self.panel_open = !self.panel_open;
+                cx.notify();
+            }
+            "view.word_wrap" => {
+                self.word_wrap = !self.word_wrap;
+                cx.notify();
+            }
+            "view.fullscreen" => {
+                window.toggle_fullscreen();
+                cx.notify();
+            }
+            "goto.anything" => {
+                self.choose_modal(Modal::QuickOpen);
+                cx.notify();
+            }
+            "goto.definition" => self.go_to_definition(cx),
+            "goto.reference" => self.go_to_reference(cx),
+            "goto.line" => {
+                self.modal = Some(Modal::GotoLine);
+                self.query.clear();
+                cx.notify();
+            }
+            "goto.bracket" => self.jump_to_matching_bracket(cx),
+            "tools.palette" => {
+                self.choose_modal(Modal::Commands);
+                cx.notify();
+            }
+            "cargo.run" => self.run_cargo(CargoAction::Run, cx),
+            "cargo.check" => self.run_cargo(CargoAction::Check, cx),
+            "cargo.test" => self.run_cargo(CargoAction::Test, cx),
+            "cargo.clippy" => self.run_cargo(CargoAction::Clippy, cx),
+            "debug.start" => self.start_debug(cx),
+            "tools.save_all_on_build" => {
+                self.save_all_on_build = !self.save_all_on_build;
+                self.persist_preferences();
+                cx.notify();
+            }
+            "project.switch" => self.open_folder_dialog(cx),
+            "project.refresh" => self.refresh_workspace_entries(cx),
+            "prefs.settings" => self.open_settings(cx),
+            "prefs.font_larger" => self.change_font_size(1.0, cx),
+            "prefs.font_smaller" => self.change_font_size(-1.0, cx),
+            "prefs.font_reset" => {
+                self.font_size = 13.0;
+                self.persist_preferences();
+                cx.notify();
+            }
+            "prefs.format_on_save" => {
+                self.format_on_save = !self.format_on_save;
+                self.persist_preferences();
+                cx.notify();
+            }
+            "prefs.inlay_hints" => {
+                self.inlay_hints_enabled = !self.inlay_hints_enabled;
+                self.persist_preferences();
+                cx.notify();
+            }
+            "help.status" => self.show_toolchain_status(cx),
+            "help.shortcuts" => self.show_keyboard_shortcuts(cx),
+            "help.about" => self.show_about(cx),
+            _ => {}
+        }
+    }
+}
+
+const KEYBOARD_SHORTCUTS: &[(&str, &str)] = &[
+    ("Ctrl+N", "New File"),
+    ("Ctrl+O", "Open File"),
+    ("Ctrl+S", "Save"),
+    ("Ctrl+Shift+S", "Save As"),
+    ("Ctrl+W", "Close File"),
+    ("Ctrl+Q", "Quit"),
+    ("Ctrl+Z", "Undo"),
+    ("Ctrl+Y", "Redo"),
+    ("Ctrl+X", "Cut"),
+    ("Ctrl+C", "Copy"),
+    ("Ctrl+V", "Paste"),
+    ("Ctrl+/", "Toggle Comment"),
+    ("Ctrl+Shift+I", "Format Document"),
+    ("Ctrl+Space", "Show Completions"),
+    ("Ctrl+A", "Select All"),
+    ("Ctrl+L", "Expand Selection to Line"),
+    ("Ctrl+D", "Expand Selection to Word"),
+    ("Esc", "Single Selection / Close"),
+    ("Ctrl+F", "Find"),
+    ("F3", "Find Next"),
+    ("Shift+F3", "Find Previous"),
+    ("Ctrl+H", "Replace"),
+    ("Ctrl+Shift+F", "Find in Files"),
+    ("Ctrl+B", "Toggle Side Bar"),
+    ("Ctrl+J", "Toggle Bottom Panel"),
+    ("F11", "Toggle Full Screen"),
+    ("Ctrl+P", "Goto Anything"),
+    ("F12", "Goto Definition"),
+    ("Shift+F12", "Goto Reference"),
+    ("Ctrl+G", "Goto Line"),
+    ("Ctrl+M", "Matching Bracket"),
+    ("Ctrl+Shift+P", "Command Palette"),
+    ("Ctrl+Alt+P", "Switch Project"),
+    ("Ctrl+=", "Increase Font"),
+    ("Ctrl+-", "Decrease Font"),
+    ("Ctrl+0", "Reset Font"),
+];
+
+fn command_version(program: &Path, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if text.is_empty() { None } else { Some(text) }
+}
+
 impl Render for RustIde {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = ide_theme::one_dark_pro();
@@ -2130,11 +3101,22 @@ impl Render for RustIde {
             .flex_col()
             .bg(rgb(theme.background))
             .text_color(rgb(theme.foreground))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ide, _, _, cx| {
+                    if ide.open_menu.is_some() {
+                        ide.open_menu = None;
+                        ide.open_submenu = None;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(main_area(self, cx))
             .child(completion_popup(self, cx))
             .child(path_completion_popup(self, cx))
             .child(quick_fixes_popup(self, cx))
             .child(hover_popup(self))
+            .child(menu_overlay(self, cx))
     }
 }
 
@@ -2372,6 +3354,20 @@ fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
         );
         bar = bar.child(item);
     }
+    bar = bar.child(
+        div()
+            .id("new-tab-button")
+            .h(px(33.))
+            .px_2()
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_size(px(16.))
+            .text_color(rgb(0x9da5b4))
+            .hover(|style| style.bg(rgb(0x2c313a)).text_color(rgb(0xd7dae0)))
+            .child("+")
+            .on_click(cx.listener(|ide, _, _, cx| ide.new_untitled_tab(cx))),
+    );
     bar.child(
         div()
             .flex_1()
@@ -2422,51 +3418,6 @@ fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
                 ide.panel_open = !ide.panel_open;
                 cx.notify();
             })),
-    )
-    .child(
-        div()
-            .id("window-minimize")
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .cursor_pointer()
-            .text_color(rgb(0xb8bec9))
-            .hover(|s| s.bg(rgb(0x2c313a)))
-            .child(toolbar_icon("minimize"))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_, _, window, _| window.minimize_window()),
-            ),
-    )
-    .child(
-        div()
-            .id("window-maximize")
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .cursor_pointer()
-            .text_color(rgb(0xb8bec9))
-            .hover(|s| s.bg(rgb(0x2c313a)))
-            .child(toolbar_icon("maximize"))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_, _, window, _| window.zoom_window()),
-            ),
-    )
-    .child(
-        div()
-            .id("window-close")
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .cursor_pointer()
-            .text_color(rgb(0xb8bec9))
-            .hover(|s| s.bg(rgb(0xe06c75)).text_color(rgb(0xffffff)))
-            .child(toolbar_icon("close"))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_, _, window, _| window.remove_window()),
-            ),
     )
 }
 
@@ -2743,11 +3694,37 @@ fn modal_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoEleme
                 .text_color(rgb(0xd7dae0))
                 .child(match modal {
                     Modal::QuickOpen => format!("Open file: {}", ide.query),
+                    Modal::Find => format!("Find: {}", ide.query),
                     Modal::Search => format!("Search: {}", ide.query),
+                    Modal::Replace => format!("Replace: {}", ide.query),
                     Modal::Commands => format!("Commands: {}", ide.query),
+                    Modal::GotoLine => format!("Goto line: {}", ide.query),
+                    Modal::Status => "Toolchain & Indexing Status".to_owned(),
+                    Modal::Shortcuts => "Keyboard Shortcuts".to_owned(),
+                    Modal::About => "About RSTX".to_owned(),
                 }),
         );
-    if modal == Modal::Commands {
+    if matches!(modal, Modal::Status | Modal::Shortcuts | Modal::About) {
+        for line in &ide.modal_lines {
+            panel = panel.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_size(px(12.))
+                    .text_color(rgb(0xc8ccd4))
+                    .font_family("DejaVu Sans Mono")
+                    .child(line.clone()),
+            );
+        }
+        panel = panel.child(
+            div()
+                .px_3()
+                .py_2()
+                .text_xs()
+                .text_color(rgb(0x7f8793))
+                .child("Press Esc to close"),
+        );
+    } else if modal == Modal::Commands {
         let matching = COMMANDS
             .iter()
             .filter(|command| fuzzy_match(command, &query))
@@ -3074,21 +4051,586 @@ fn dependency_is_current(required: &str, latest: &str) -> bool {
     requirement.matches(&version)
 }
 
-fn main_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
-    let mut layout = div().flex_1().flex().flex_col().overflow_hidden();
-    layout = layout.child(top_bar(ide, cx));
-    layout = layout.child(
+enum MenuEntry {
+    Separator,
+    Item {
+        label: String,
+        shortcut: String,
+        action: MenuAction,
+        enabled: bool,
+        checked: Option<bool>,
+    },
+    Submenu {
+        label: String,
+        key: &'static str,
+    },
+}
+
+fn menu_entry(
+    label: &str,
+    shortcut: &str,
+    action: &'static str,
+    enabled: bool,
+    checked: Option<bool>,
+) -> MenuEntry {
+    MenuEntry::Item {
+        label: label.to_owned(),
+        shortcut: shortcut.to_owned(),
+        action: MenuAction::Named(action),
+        enabled,
+        checked,
+    }
+}
+
+fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
+    match menu {
+        MenuId::File => vec![
+            menu_entry("New File", "Ctrl+N", "file.new", true, None),
+            menu_entry("Open File...", "Ctrl+O", "file.open", true, None),
+            menu_entry("Open Folder...", "", "file.open_folder", true, None),
+            MenuEntry::Submenu {
+                label: "Open Recent".to_owned(),
+                key: "recent",
+            },
+            MenuEntry::Separator,
+            menu_entry("Save", "Ctrl+S", "file.save", true, None),
+            menu_entry("Save As...", "Ctrl+Shift+S", "file.save_as", true, None),
+            menu_entry("Save All", "", "file.save_all", true, None),
+            MenuEntry::Separator,
+            menu_entry("Close File", "Ctrl+W", "file.close", true, None),
+            menu_entry("Close All Files", "", "file.close_all", true, None),
+            menu_entry("Revert File", "", "file.revert", true, None),
+            MenuEntry::Separator,
+            menu_entry("Quit", "Ctrl+Q", "file.quit", true, None),
+        ],
+        MenuId::Edit => {
+            let undo_enabled = ide
+                .active_document()
+                .is_some_and(|tab| tab.buffer.is_modified());
+            let has_document = ide.active_document().is_some();
+            vec![
+                menu_entry("Undo", "Ctrl+Z", "edit.undo", undo_enabled, None),
+                menu_entry("Redo", "Ctrl+Y", "edit.redo", undo_enabled, None),
+                MenuEntry::Separator,
+                menu_entry("Cut", "Ctrl+X", "edit.cut", has_document, None),
+                menu_entry("Copy", "Ctrl+C", "edit.copy", has_document, None),
+                menu_entry("Paste", "Ctrl+V", "edit.paste", has_document, None),
+                MenuEntry::Separator,
+                menu_entry(
+                    "Toggle Comment",
+                    "Ctrl+/",
+                    "edit.toggle_comment",
+                    has_document,
+                    None,
+                ),
+                menu_entry(
+                    "Format Document",
+                    "Ctrl+Shift+I",
+                    "edit.format",
+                    has_document,
+                    None,
+                ),
+                menu_entry(
+                    "Show Completions",
+                    "Ctrl+Space",
+                    "edit.completions",
+                    has_document,
+                    None,
+                ),
+            ]
+        }
+        MenuId::Selection => {
+            let has_document = ide.active_document().is_some();
+            vec![
+                menu_entry("Select All", "Ctrl+A", "selection.all", has_document, None),
+                menu_entry(
+                    "Expand Selection to Line",
+                    "Ctrl+L",
+                    "selection.line",
+                    has_document,
+                    None,
+                ),
+                menu_entry(
+                    "Expand Selection to Word",
+                    "Ctrl+D",
+                    "selection.word",
+                    has_document,
+                    None,
+                ),
+                menu_entry(
+                    "Single Selection",
+                    "Esc",
+                    "selection.single",
+                    has_document,
+                    None,
+                ),
+            ]
+        }
+        MenuId::Find => vec![
+            menu_entry("Find...", "Ctrl+F", "find.open", true, None),
+            menu_entry("Find Next", "F3", "find.next", true, None),
+            menu_entry("Find Previous", "Shift+F3", "find.prev", true, None),
+            MenuEntry::Separator,
+            menu_entry("Replace...", "Ctrl+H", "find.replace", true, None),
+            MenuEntry::Separator,
+            menu_entry(
+                "Find in Files...",
+                "Ctrl+Shift+F",
+                "find.in_files",
+                true,
+                None,
+            ),
+        ],
+        MenuId::View => vec![
+            menu_entry(
+                "Toggle Side Bar",
+                "Ctrl+B",
+                "view.sidebar",
+                true,
+                Some(ide.sidebar_open),
+            ),
+            menu_entry(
+                "Toggle Minimap",
+                "",
+                "view.minimap",
+                true,
+                Some(ide.minimap_open),
+            ),
+            menu_entry(
+                "Toggle Status Bar",
+                "",
+                "view.status_bar",
+                true,
+                Some(ide.status_bar_open),
+            ),
+            menu_entry(
+                "Toggle Bottom Panel",
+                "Ctrl+J",
+                "view.panel",
+                true,
+                Some(ide.panel_open),
+            ),
+            MenuEntry::Separator,
+            menu_entry(
+                "Toggle Word Wrap",
+                "",
+                "view.word_wrap",
+                true,
+                Some(ide.word_wrap),
+            ),
+            menu_entry("Enter Full Screen", "F11", "view.fullscreen", true, None),
+        ],
+        MenuId::Goto => vec![
+            menu_entry("Goto Anything...", "Ctrl+P", "goto.anything", true, None),
+            menu_entry(
+                "Goto Definition...",
+                "F12",
+                "goto.definition",
+                ide.lsp_sender.is_some(),
+                None,
+            ),
+            menu_entry(
+                "Goto Reference...",
+                "Shift+F12",
+                "goto.reference",
+                ide.lsp_sender.is_some(),
+                None,
+            ),
+            menu_entry("Goto Line...", "Ctrl+G", "goto.line", true, None),
+            menu_entry(
+                "Jump to Matching Bracket",
+                "Ctrl+M",
+                "goto.bracket",
+                ide.active_document().is_some(),
+                None,
+            ),
+        ],
+        MenuId::Tools => vec![
+            menu_entry(
+                "Command Palette...",
+                "Ctrl+Shift+P",
+                "tools.palette",
+                true,
+                None,
+            ),
+            MenuEntry::Separator,
+            menu_entry("Cargo Run", "", "cargo.run", true, None),
+            menu_entry("Cargo Check", "", "cargo.check", true, None),
+            menu_entry("Cargo Test", "", "cargo.test", true, None),
+            menu_entry("Cargo Clippy", "", "cargo.clippy", true, None),
+            menu_entry("Start Debug", "", "debug.start", true, None),
+            menu_entry(
+                "Save All on Build",
+                "",
+                "tools.save_all_on_build",
+                true,
+                Some(ide.save_all_on_build),
+            ),
+        ],
+        MenuId::Project => vec![
+            menu_entry(
+                "Switch Project / Open Folder...",
+                "Ctrl+Alt+P",
+                "project.switch",
+                true,
+                None,
+            ),
+            menu_entry("Refresh Folders", "", "project.refresh", true, None),
+        ],
+        MenuId::Preferences => vec![
+            menu_entry("Settings", "", "prefs.settings", true, None),
+            MenuEntry::Separator,
+            MenuEntry::Submenu {
+                label: "Font".to_owned(),
+                key: "font",
+            },
+            MenuEntry::Separator,
+            menu_entry(
+                "Toggle Format on Save",
+                "",
+                "prefs.format_on_save",
+                true,
+                Some(ide.format_on_save),
+            ),
+            menu_entry(
+                "Toggle Inlay Hints",
+                "",
+                "prefs.inlay_hints",
+                true,
+                Some(ide.inlay_hints_enabled),
+            ),
+        ],
+        MenuId::Help => vec![
+            menu_entry(
+                "Toolchain & Indexing Status...",
+                "",
+                "help.status",
+                true,
+                None,
+            ),
+            menu_entry("Keyboard Shortcuts", "", "help.shortcuts", true, None),
+            MenuEntry::Separator,
+            menu_entry("About RSTX", "", "help.about", true, None),
+        ],
+    }
+}
+
+fn submenu_entries(key: &str, ide: &RustIde) -> Vec<MenuEntry> {
+    match key {
+        "recent" => {
+            let mut entries = Vec::new();
+            for (index, path) in ide.recent.iter().enumerate() {
+                entries.push(MenuEntry::Item {
+                    label: path.display().to_string(),
+                    shortcut: String::new(),
+                    action: MenuAction::OpenRecent(index),
+                    enabled: true,
+                    checked: None,
+                });
+            }
+            if !ide.recent.is_empty() {
+                entries.push(MenuEntry::Separator);
+            }
+            entries.push(menu_entry(
+                "Clear Items",
+                "",
+                "file.open_recent.clear",
+                true,
+                None,
+            ));
+            entries
+        }
+        "font" => vec![
+            menu_entry("Larger", "Ctrl+=", "prefs.font_larger", true, None),
+            menu_entry("Smaller", "Ctrl+-", "prefs.font_smaller", true, None),
+            menu_entry("Reset Size", "Ctrl+0", "prefs.font_reset", true, None),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn menu_left(menu: MenuId) -> f32 {
+    let mut left = 4.0;
+    for item in MENU_IDS {
+        if *item == menu {
+            return left;
+        }
+        left += item.label().len() as f32 * 6.8 + 16.0;
+    }
+    4.0
+}
+
+fn menu_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
+    let mut bar = div()
+        .h(px(27.))
+        .min_h(px(27.))
+        .flex()
+        .items_center()
+        .bg(rgb(0x1e2228))
+        .border_b_1()
+        .border_color(rgb(0x181a1f))
+        .text_size(px(12.));
+    for menu in MENU_IDS {
+        let active = ide.open_menu == Some(*menu);
+        let label = menu.label();
+        bar = bar.child(
+            div()
+                .id(format!("menu-{label}"))
+                .h(px(27.))
+                .px_2()
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_color(if active { rgb(0xffffff) } else { rgb(0xc8ccd4) })
+                .bg(if active { rgb(0x2c313a) } else { rgb(0x1e2228) })
+                .hover(|style| style.bg(rgb(0x2c313a)))
+                .child(label)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |ide, _, _, cx| {
+                        cx.stop_propagation();
+                        if ide.open_menu == Some(*menu) {
+                            ide.open_menu = None;
+                            ide.open_submenu = None;
+                        } else {
+                            ide.open_menu = Some(*menu);
+                            ide.open_submenu = None;
+                        }
+                        cx.notify();
+                    }),
+                ),
+        );
+    }
+    bar = bar.child(
         div()
             .flex_1()
-            .flex()
-            .overflow_hidden()
-            .child(explorer(ide, cx))
-            .child(editor_area(ide, cx)),
+            .h_full()
+            .window_control_area(WindowControlArea::Drag),
     );
-    layout
-        .child(bottom_panel(ide, cx))
-        .child(status_bar(ide, cx))
-        .child(modal_overlay(ide, cx))
+    bar = bar.child(
+        div()
+            .id("window-minimize")
+            .px_2()
+            .h_full()
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_color(rgb(0xb8bec9))
+            .hover(|style| style.bg(rgb(0x2c313a)))
+            .child(toolbar_icon("minimize"))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, window, cx| {
+                    cx.stop_propagation();
+                    window.minimize_window();
+                }),
+            ),
+    );
+    bar = bar.child(
+        div()
+            .id("window-maximize")
+            .px_2()
+            .h_full()
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_color(rgb(0xb8bec9))
+            .hover(|style| style.bg(rgb(0x2c313a)))
+            .child(toolbar_icon("maximize"))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, window, cx| {
+                    cx.stop_propagation();
+                    window.zoom_window();
+                }),
+            ),
+    );
+    bar = bar.child(
+        div()
+            .id("window-close")
+            .px_2()
+            .h_full()
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_color(rgb(0xb8bec9))
+            .hover(|style| style.bg(rgb(0xe06c75)).text_color(rgb(0xffffff)))
+            .child(toolbar_icon("close"))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, window, cx| {
+                    cx.stop_propagation();
+                    window.remove_window();
+                }),
+            ),
+    );
+    bar
+}
+
+fn menu_item_row(
+    cx: &mut Context<RustIde>,
+    label: String,
+    shortcut: String,
+    action: MenuAction,
+    enabled: bool,
+    checked: Option<bool>,
+    indent: f32,
+) -> gpui::AnyElement {
+    let text_color = if enabled { 0xd7dae0 } else { 0x5c6370 };
+    let row = div()
+        .h(px(24.))
+        .pl(px(indent))
+        .pr_3()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_size(px(12.))
+        .text_color(rgb(text_color))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0x2c313a)))
+        .child(
+            div()
+                .w(px(14.))
+                .text_color(rgb(0x98c379))
+                .child(match checked {
+                    Some(true) => "✓".to_owned(),
+                    Some(false) => " ".to_owned(),
+                    None => String::new(),
+                }),
+        )
+        .child(div().flex_1().child(label))
+        .child(div().text_color(rgb(0x7f8793)).child(shortcut));
+    if enabled {
+        row.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |ide, _, window, cx| {
+                cx.stop_propagation();
+                ide.run_menu_action(action.clone(), window, cx);
+                cx.notify();
+            }),
+        )
+        .into_any_element()
+    } else {
+        row.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        .into_any_element()
+    }
+}
+
+fn menu_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> gpui::AnyElement {
+    let Some(open) = ide.open_menu else {
+        return div().into_any_element();
+    };
+    let mut panel = div()
+        .id("menu-dropdown")
+        .absolute()
+        .top(px(27.))
+        .left(px(menu_left(open)))
+        .w(px(290.))
+        .flex()
+        .flex_col()
+        .py_1()
+        .bg(rgb(0x21252b))
+        .border_1()
+        .border_color(rgb(0x3e4451))
+        .shadow_lg()
+        .text_size(px(12.))
+        .text_color(rgb(0xd7dae0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        );
+    for entry in menu_entries(open, ide) {
+        match entry {
+            MenuEntry::Separator => {
+                panel = panel.child(div().h(px(1.)).mx_2().my_1().bg(rgb(0x3e4451)));
+            }
+            MenuEntry::Item {
+                label,
+                shortcut,
+                action,
+                enabled,
+                checked,
+            } => {
+                panel = panel.child(menu_item_row(
+                    cx, label, shortcut, action, enabled, checked, 10.,
+                ));
+            }
+            MenuEntry::Submenu { label, key } => {
+                let is_open = ide.open_submenu == Some(key);
+                panel = panel.child(
+                    div()
+                        .h(px(24.))
+                        .pl(px(10.))
+                        .pr_3()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(px(12.))
+                        .text_color(rgb(0xd7dae0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(0x2c313a)))
+                        .child(div().w(px(14.)).child(if is_open { "▾" } else { "›" }))
+                        .child(div().flex_1().child(label))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |ide, _, _, cx| {
+                                cx.stop_propagation();
+                                ide.open_submenu = if ide.open_submenu == Some(key) {
+                                    None
+                                } else {
+                                    Some(key)
+                                };
+                                cx.notify();
+                            }),
+                        ),
+                );
+                if is_open {
+                    for sub in submenu_entries(key, ide) {
+                        match sub {
+                            MenuEntry::Separator => {
+                                panel =
+                                    panel.child(div().h(px(1.)).mx_2().my_1().bg(rgb(0x3e4451)));
+                            }
+                            MenuEntry::Item {
+                                label,
+                                shortcut,
+                                action,
+                                enabled,
+                                checked,
+                            } => {
+                                panel = panel.child(menu_item_row(
+                                    cx, label, shortcut, action, enabled, checked, 28.,
+                                ));
+                            }
+                            MenuEntry::Submenu { .. } => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    panel.into_any_element()
+}
+
+fn main_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
+    let mut layout = div().flex_1().flex().flex_col().overflow_hidden();
+    layout = layout.child(menu_bar(ide, cx));
+    layout = layout.child(top_bar(ide, cx));
+    let mut body = div().flex_1().flex().overflow_hidden();
+    if ide.sidebar_open {
+        body = body.child(explorer(ide, cx));
+    }
+    layout = layout.child(body.child(editor_area(ide, cx)));
+    layout = layout.child(bottom_panel(ide, cx));
+    if ide.status_bar_open {
+        layout = layout.child(status_bar(ide, cx));
+    }
+    layout.child(modal_overlay(ide, cx))
 }
 
 fn explorer(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
@@ -3114,7 +4656,7 @@ fn explorer(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
                 .items_center()
                 .text_xs()
                 .text_color(rgb(0x9da5b4))
-                .child("EXPLORER"),
+                .child("FOLDERS"),
         )
         .child(
             div()
@@ -3266,7 +4808,7 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
             MouseButton::Left,
             cx.listener(|ide, _, window, cx| window.focus(&ide.focus_handle, cx)),
         )
-        .on_key_down(cx.listener(|ide, event, _, cx| ide.handle_key(event, cx)));
+        .on_key_down(cx.listener(|ide, event, window, cx| ide.handle_key(event, window, cx)));
     let tab_bar = div()
         .h(px(1.))
         .flex()
@@ -3352,25 +4894,39 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
                             },
                         ));
                     }
-                    let mut hints = ide
-                        .inlay_hints
-                        .iter()
-                        .filter(|(path, _)| path == &tab.path)
-                        .flat_map(|(_, hints)| {
-                            hints.iter().map(|hint| {
-                                (
-                                    hint.position.line as usize,
-                                    ide_lsp::inlay_hint_text(hint),
-                                    0x7f8793,
-                                )
+                    let rope = tab.buffer.text();
+                    let mut hints = if ide.inlay_hints_enabled {
+                        ide.inlay_hints
+                            .iter()
+                            .filter(|(path, _)| path == &tab.path)
+                            .flat_map(|(_, hints)| {
+                                hints.iter().map(|hint| {
+                                    let character = lsp_position_to_char(rope, hint.position);
+                                    let byte = char_to_byte(&text, character);
+                                    (
+                                        hint.position.line as usize,
+                                        byte,
+                                        ide_lsp::inlay_hint_text(hint),
+                                        0x7f8793,
+                                    )
+                                })
                             })
-                        })
-                        .collect::<Vec<_>>();
+                            .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    };
                     if let Some((path, line, blame)) = &ide.line_blame
                         && path == &tab.path
                         && ide.completions.is_empty()
                     {
-                        hints.push((*line, blame.clone(), 0x5c6370));
+                        let target_line = (*line).min(tab.buffer.line_count().saturating_sub(1));
+                        let line_start = rope.line_to_byte(target_line);
+                        let line_end = line_start
+                            + tab
+                                .buffer
+                                .line(target_line)
+                                .map_or(0, |text| text.trim_end_matches(['\r', '\n']).len());
+                        hints.push((*line, line_end, blame.clone(), 0x5c6370));
                     }
                     for dependency in ide
                         .dependencies
@@ -3383,12 +4939,24 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
                             } else {
                                 0xe5c07b
                             };
+                        let target_line = dependency
+                            .line
+                            .min(tab.buffer.line_count().saturating_sub(1));
+                        let line_start = rope.line_to_byte(target_line);
+                        let line_end = line_start
+                            + tab
+                                .buffer
+                                .line(target_line)
+                                .map_or(0, |text| text.trim_end_matches(['\r', '\n']).len());
                         hints.push((
                             dependency.line,
+                            line_end,
                             format!("{} → {}", dependency.name, dependency.latest),
                             color,
                         ));
                     }
+                    let font_size = ide.font_size;
+                    let line_height = (font_size * 1.7).round();
                     let spans = tab.syntax.spans(&text);
                     let selection = tab.buffer.selection().map(|range| {
                         char_to_byte(&text, range.start)..char_to_byte(&text, range.end)
@@ -3403,13 +4971,13 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
                         let is_cursor_line = byte_start <= cursor_byte && cursor_byte <= line_end;
                         let row = div()
                             .id(line_index)
-                            .h(px(22.))
-                            .min_h(px(22.))
+                            .h(px(line_height))
+                            .min_h(px(line_height))
                             .flex()
                             .items_center()
                             .font_family("DejaVu Sans Mono")
-                            .text_size(px(13.))
-                            .line_height(px(22.))
+                            .text_size(px(font_size))
+                            .line_height(px(line_height))
                             .bg(if execution_line == Some(line_index + 1) {
                                 rgb(0x4b3b20)
                             } else if is_cursor_line {
@@ -3481,10 +5049,13 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
                                         .as_slice(),
                                     hints
                                         .iter()
-                                        .filter(|(hint_line, _, _)| *hint_line == line_index)
-                                        .map(|(_, hint, color)| (hint.as_str(), *color))
+                                        .filter(|(hint_line, _, _, _)| *hint_line == line_index)
+                                        .map(|(_, byte, hint, color)| {
+                                            (*byte, hint.as_str(), *color)
+                                        })
                                         .collect::<Vec<_>>()
                                         .as_slice(),
+                                    font_size,
                                 ),
                             ));
                         rows.push(row);
@@ -3517,15 +5088,15 @@ fn render_line(
     cursor_byte: Option<usize>,
     annotations: RenderAnnotations<'_>,
 ) -> impl IntoElement {
-    let (diagnostics, hints) = annotations;
+    let (diagnostics, hints, font_size) = annotations;
     let theme = ide_theme::one_dark_pro();
     let mut row = div()
         .flex()
         .flex_1()
         .whitespace_nowrap()
         .font_family("DejaVu Sans Mono")
-        .text_size(px(13.))
-        .line_height(px(22.));
+        .text_size(px(font_size))
+        .line_height(px((font_size * 1.7).round()));
     let mut offset = line_start;
     let selected_start = selection.map_or(usize::MAX, |range| range.start);
     let selected_end = selection.map_or(usize::MAX, |range| range.end);
@@ -3550,6 +5121,11 @@ fn render_line(
     if let Some(cursor) = cursor_byte {
         boundaries.push(cursor);
     }
+    for (byte, _, _) in hints {
+        if *byte >= line_start && *byte <= line_end {
+            boundaries.push(*byte);
+        }
+    }
     boundaries.sort_unstable();
     boundaries.dedup();
     if line.is_empty() {
@@ -3569,6 +5145,16 @@ fn render_line(
         let text = line.get(left..right).unwrap_or("");
         if cursor_byte == Some(start) {
             row = row.child(div().text_color(rgb(0xd7dae0)).child("▏"));
+        }
+        for (hint_byte, hint, color) in hints {
+            if *hint_byte == start {
+                let annotation = div().text_color(rgb(*color)).child((*hint).to_owned());
+                row = if *color == 0x5c6370 {
+                    row.child(annotation.ml(px(36.)).text_size(px(12.)))
+                } else {
+                    row.child(annotation.pl_1().pr_1().text_size(px(font_size - 1.0)))
+                };
+            }
         }
         let kind = relevant
             .iter()
@@ -3606,13 +5192,15 @@ fn render_line(
                 .child(format!("// {message}")),
         );
     }
-    for (hint, color) in hints {
-        let annotation = div().text_color(rgb(*color)).child((*hint).to_owned());
-        row = if *color == 0x5c6370 {
-            row.child(annotation.ml(px(36.)).text_size(px(12.)))
-        } else {
-            row.child(annotation.pl_2())
-        };
+    for (hint_byte, hint, color) in hints {
+        if *hint_byte >= line_end {
+            let annotation = div().text_color(rgb(*color)).child((*hint).to_owned());
+            row = if *color == 0x5c6370 {
+                row.child(annotation.ml(px(36.)).text_size(px(12.)))
+            } else {
+                row.child(annotation.pl_1().pr_1().text_size(px(font_size - 1.0)))
+            };
+        }
     }
     row
 }
@@ -3668,6 +5256,20 @@ fn status_bar(ide: &RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
         .bg(rgb(0x21252b))
         .text_xs()
         .text_color(rgb(0xd7dae0))
+        .child(
+            div()
+                .id("status-sidebar-toggle")
+                .mr_1()
+                .px_1()
+                .cursor_pointer()
+                .text_color(rgb(0x7f8793))
+                .hover(|style| style.text_color(rgb(0xd7dae0)))
+                .child("☰")
+                .on_click(cx.listener(|ide, _, _, cx| {
+                    ide.sidebar_open = !ide.sidebar_open;
+                    cx.notify();
+                })),
+        )
         .child(location)
         .child(ra)
         .child(lldb)
@@ -3726,8 +5328,60 @@ fn scan_workspace(root: &Path) -> std::io::Result<Vec<TreeEntry>> {
             });
         }
     }
-    entries.sort_by(|left, right| left.relative.cmp(&right.relative));
+    entries.sort_by(|left, right| {
+        natural_cmp(
+            &left.relative.to_string_lossy(),
+            &right.relative.to_string_lossy(),
+        )
+    });
     Ok(entries)
+}
+
+fn take_digits(chars: &mut std::iter::Peekable<std::str::Chars>) -> String {
+    let mut digits = String::new();
+    while let Some(character) = chars.peek().copied() {
+        if !character.is_ascii_digit() {
+            break;
+        }
+        digits.push(character);
+        chars.next();
+    }
+    digits
+}
+
+fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+    let mut left = left.chars().peekable();
+    let mut right = right.chars().peekable();
+    loop {
+        match (left.peek().copied(), right.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(lc), Some(rc)) => {
+                if lc.is_ascii_digit() && rc.is_ascii_digit() {
+                    let lnum = take_digits(&mut left);
+                    let rnum = take_digits(&mut right);
+                    let ltrim = lnum.trim_start_matches('0');
+                    let rtrim = rnum.trim_start_matches('0');
+                    let ordering = ltrim
+                        .len()
+                        .cmp(&rtrim.len())
+                        .then_with(|| ltrim.cmp(rtrim))
+                        .then_with(|| lnum.len().cmp(&rnum.len()));
+                    if ordering != std::cmp::Ordering::Equal {
+                        return ordering;
+                    }
+                } else {
+                    let ordering = lc.cmp(&rc);
+                    if ordering != std::cmp::Ordering::Equal {
+                        return ordering;
+                    }
+                    left.next();
+                    right.next();
+                }
+            }
+        }
+    }
 }
 
 fn selected_bin(root: &Path, path: &Path) -> Option<String> {

@@ -172,6 +172,23 @@ impl LspClient {
             .await
     }
 
+    pub async fn references(
+        &mut self,
+        uri: &Uri,
+        position: Position,
+        include_declaration: bool,
+    ) -> Result<Option<Vec<lsp_types::Location>>> {
+        self.request(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": position,
+                "context": { "includeDeclaration": include_declaration }
+            }),
+        )
+        .await
+    }
+
     pub async fn inlay_hints(
         &mut self,
         uri: &Uri,
@@ -977,6 +994,21 @@ pub fn definition_path_line(
 pub struct QuickFix {
     pub title: String,
     pub edit: lsp_types::WorkspaceEdit,
+}
+
+pub fn references_paths(
+    response: Option<Vec<lsp_types::Location>>,
+) -> Vec<(std::path::PathBuf, usize)> {
+    response
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|location| {
+            Some((
+                uri_path(&location.uri)?,
+                location.range.start.line as usize + 1,
+            ))
+        })
+        .collect()
 }
 
 pub fn quick_fixes(response: Vec<lsp_types::CodeActionOrCommand>) -> Vec<QuickFix> {
