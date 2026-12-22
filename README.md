@@ -1,6 +1,8 @@
-# RSTX *(Rust Text)* 1.0.0
+# RSTX *(Rust Text)* — Road to 1.0.0
 
 **RSTX** es un IDE nativo y ligero para Rust construido con GPUI. Usa su propio directorio de datos y configuración; no lee carpetas de extensiones de VS Code.
+
+> **Estado: pre-release (`0.1.0-alpha`, serie 0.x).** Este proyecto está en camino a la versión 1.0.0 y **no está listo para uso general**. La serie 0.x es de desarrollo y evaluación: la interfaz, la configuración, los atajos y el formato de sesión pueden cambiar sin aviso, y no hay garantía de estabilidad. La versión 1.0.0 se reserva para cuando la fase de pruebas y la verificación estén completas.
 
 ## Índice
 
@@ -36,6 +38,7 @@ rstx (ide-app)
        ├─ integrations/      LSP, DAP, Cargo y Git
        ├─ terminal/          PTY, sesión y emulador VT100
        ├─ config/            config.toml, migración y persistencia
+       ├─ state/             dominios de estado de RustIde
        └─ ui/                menús, modales, panel inferior y estado visual
   │
   ├─ ide-editor     Ropey, Tree-sitter, multi-cursor, folding, archivos binarios/grandes
@@ -48,7 +51,7 @@ rstx (ide-app)
   └─ ide-toolchain  descarga y verificación de rust-analyzer y CodeLLDB
 ```
 
-El estado de la aplicación vive en `RustIde` (`ide-app`) y se agrupa por dominios (`editor`, `workspace`, `terminal`, `lsp`, `dap`, `cargo`, `git`, `ui`, `preferences`). Los motores devuelven datos y resultados; la capa `ide/` coordina la interfaz y las tareas asíncronas.
+El estado de la aplicación vive en `RustIde` (`ide-app`) y se agrupa por dominios en `ide/state/`: `workspace` (`WorkspaceState`), `editor` (`EditorState`), `language` (`LanguageState`), `build` (`BuildState`), `debugger` (`DebuggerState`), `terminal` (`TerminalState`), `git` (`GitState`), `ui` (`UiState`) y `preferences` (`PreferencesState`). Los motores devuelven datos y resultados; la capa `ide/` coordina la interfaz y las tareas asíncronas.
 
 ## Responsabilidades de los crates
 
@@ -77,14 +80,15 @@ El estado de la aplicación vive en `RustIde` (`ide-app`) y se agrupa por domini
 │   │           ├── commands/{command,dispatcher,keyboard}.rs
 │   │           ├── config/{mod,persistence}.rs
 │   │           ├── editor/{mod,input,view,overlays,folding}.rs
-│   │           ├── integrations/{lsp,debug,cargo,git,cargo_output}.rs
+│   │           ├── integrations/{mod,lsp,debug,cargo,git}.rs
+│   │           ├── state/{mod,build,debugger,editor,git,language,preferences,terminal,ui,workspace}.rs
 │   │           ├── terminal/{mod,session,emulator}.rs
-│   │           ├── ui/ (menú, modales, paneles, estado visual)
-│   │           ├── workspace/{mod,modales,archivos}.rs
+│   │           ├── ui/{mod,layout,menu,palette,panels,status_bar}.rs
+│   │           ├── workspace/{mod,documents,explorer}.rs
 │   │           ├── workspace_edit.rs (envoltorio de aplicación)
 │   │           └── tests.rs
-│   ├── ide-editor/ (buffer, files, syntax, toml, tests)
-│   ├── ide-lsp/ (client, completion, conversion, diagnostics, protocol, transport, workspace_edit, tests)
+│   ├── ide-editor/src/ (lib, buffer/{mod,cursor,history}, files/{mod,persistence,inspection}, syntax/{mod,folding}, toml, tests)
+│   ├── ide-lsp/ (src/{lib,client,completion,conversion,diagnostics,protocol,transport,workspace_edit,tests}, tests/real_rust_analyzer.rs)
 │   ├── ide-dap/, ide-cargo/, ide-git/, ide-theme/, ide-i18n/, ide-toolchain/
 ├── packaging/linux/{install.sh,uninstall.sh,rstx.desktop,rstx.svg}
 ├── .github/workflows/{ci.yml,cla.yml}
@@ -101,7 +105,8 @@ El estado de la aplicación vive en `RustIde` (`ide-app`) y se agrupa por domini
 - `ide/integrations/`: actores y tareas de LSP, DAP, Cargo y Git. Las tareas dejan de enviarse o se cancelan cuando cambia el documento o la consulta.
 - `ide/terminal/`: crea el PTY de forma perezosa, reenvía bytes al emulador VT100 y garantiza el cierre y reaping del proceso hijo.
 - `ide/config/`: valores por defecto, lectura/escritura de `config.toml`, migración desde `settings.json` y recarga en vivo por sondeo de mtime.
-- `ide/ui/`: barra de menús nativa, modales, Command Palette, Goto Symbol, paneles y barra de estado.
+- `ide/state/`: define los dominios de estado (`WorkspaceState`, `EditorState`, `LanguageState`, `BuildState`, `DebuggerState`, `TerminalState`, `GitState`, `UiState` y `PreferencesState`) que `RustIde` reúne.
+- `ide/ui/`: barra de menús integrada en la ventana, modales, Command Palette, Goto Symbol, paneles y barra de estado.
 
 ## Flujo de comandos
 
@@ -113,7 +118,7 @@ El estado de la aplicación vive en `RustIde` (`ide-app`) y se agrupa por domini
 
 ## Gestión de estado
 
-- `RustIde` es el propietario del estado. Los submódulos de dominio agrupan los campos y operaciones; no hay estado global mutable de la interfaz.
+- `RustIde` es el propietario del estado. Los submódulos de `ide/state/` agrupan los campos y operaciones; no hay estado global mutable de la interfaz.
 - Los búferes abiertos, pestañas, cursores, borradores, scroll, Split View y diagnóstico viven en el estado del editor/workspace.
 - La terminal mantiene su sesión PTY y su emulador independientes del búfer del editor.
 - Las tareas pesadas se ejecutan fuera del hilo de UI. La sintaxis de archivos grandes se actualiza de forma incremental y solo se intercambia si la versión del búfer sigue vigente.
