@@ -44,6 +44,7 @@ struct OpenDocument {
     syntax: SyntaxDocument,
     revision: u64,
     highlight_cache: HighlightCache,
+    last_lsp_change: Option<(ide_lsp::Range, String)>,
 }
 
 impl OpenDocument {
@@ -58,12 +59,16 @@ impl OpenDocument {
                 line_range: 0..0,
                 spans: Vec::new(),
             },
+            last_lsp_change: None,
         }
     }
 
     fn update_syntax(&mut self, old: &str, new: &str, change: &BufferChange) {
         self.syntax.update(old, new, change);
         self.revision = self.revision.wrapping_add(1);
+        let range = ide_lsp::text_change_range(old, change.start_char, change.old_end_char);
+        let text = char_slice(new, change.start_char..change.new_end_char);
+        self.last_lsp_change = Some((range, text));
     }
 
     fn highlight_spans(&mut self, visible_range: Range<usize>) -> Vec<SyntaxSpan> {
@@ -156,6 +161,19 @@ fn load_preferences(root: &Path) -> Preferences {
         .unwrap_or_default()
 }
 
+#[derive(Clone)]
+struct LspControl {
+    handle: ide_lsp::LspHandle,
+    cancel: tokio::sync::mpsc::UnboundedSender<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LspRequestKind {
+    Hover,
+    Completion,
+    InlayHints,
+}
+
 struct RustIde {
     focus_handle: FocusHandle,
     selecting: bool,
@@ -176,6 +194,10 @@ struct RustIde {
     modal: Option<Modal>,
     query: String,
     lsp_sender: Option<tokio::sync::mpsc::UnboundedSender<LspCommand>>,
+    lsp_control: Option<LspControl>,
+    hover_request_id: Option<u64>,
+    completion_request_id: Option<u64>,
+    inlay_request_id: Option<u64>,
     completions: Vec<ide_lsp::CompletionEntry>,
     completion_index: usize,
     snippet_tabstops: Vec<std::ops::Range<usize>>,
@@ -343,6 +365,27 @@ enum LspActorUpdate {
     Diagnostics(Vec<(PathBuf, Vec<ide_lsp::Diagnostic>)>),
     WorkspaceText(Vec<(PathBuf, String)>),
     WorkspaceResources(Vec<ide_lsp::WorkspaceResourceUpdate>),
+    Control(LspControl),
+}
+
+fn install_lsp_control(
+    client: &LspClient,
+    updates: &tokio::sync::mpsc::UnboundedSender<LspActorUpdate>,
+) {
+    let (cancel_sender, mut cancel_receiver) = tokio::sync::mpsc::unbounded_channel::<u64>();
+    let handle = client.handle();
+    let cancel_handle = handle.clone();
+    tokio::spawn(async move {
+        while let Some(id) = cancel_receiver.recv().await {
+            if cancel_handle.cancel_request(id).await.is_err() {
+                break;
+            }
+        }
+    });
+    let _ = updates.send(LspActorUpdate::Control(LspControl {
+        handle,
+        cancel: cancel_sender,
+    }));
 }
 type LspInlayResult = (
     Vec<ide_lsp::InlayHint>,
@@ -404,6 +447,7 @@ enum LspCommand {
     },
     Change {
         path: PathBuf,
+        range: Option<ide_lsp::Range>,
         text: String,
     },
     Save {
@@ -416,12 +460,14 @@ enum LspCommand {
     Complete {
         path: PathBuf,
         position: ide_lsp::Position,
+        request_id: Option<u64>,
         reply: tokio::sync::oneshot::Sender<LspCompletionResult>,
     },
     InlayHints {
         path: PathBuf,
         start: ide_lsp::Position,
         end: ide_lsp::Position,
+        request_id: Option<u64>,
         reply: tokio::sync::oneshot::Sender<LspInlayResult>,
     },
     Definition {
@@ -443,6 +489,7 @@ enum LspCommand {
     Hover {
         path: PathBuf,
         position: ide_lsp::Position,
+        request_id: Option<u64>,
         reply: tokio::sync::oneshot::Sender<Option<String>>,
     },
 }
@@ -620,6 +667,10 @@ impl RustIde {
             modal: None,
             query: String::new(),
             lsp_sender: None,
+            lsp_control: None,
+            hover_request_id: None,
+            completion_request_id: None,
+            inlay_request_id: None,
             completions: Vec::new(),
             completion_index: 0,
             snippet_tabstops: Vec::new(),
@@ -739,6 +790,13 @@ impl RustIde {
     fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.record_recent(&path);
         if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
+            if self.active != Some(index) {
+                self.cancel_lsp_request(LspRequestKind::Hover);
+                self.cancel_lsp_request(LspRequestKind::Completion);
+                self.cancel_lsp_request(LspRequestKind::InlayHints);
+                self.hover_generation = self.hover_generation.wrapping_add(1);
+                self.inlay_generation = self.inlay_generation.wrapping_add(1);
+            }
             self.active = Some(index);
             if let Some((pending, line)) = self.pending_line.take()
                 && pending == path
@@ -988,6 +1046,12 @@ impl RustIde {
                         }
                         ide.refresh_workspace_entries(cx);
                     }
+                    LspActorUpdate::Control(control) => {
+                        ide.lsp_control = Some(control);
+                        ide.hover_request_id = None;
+                        ide.completion_request_id = None;
+                        ide.inlay_request_id = None;
+                    }
                 })
                 .ok();
                 this.update(cx, |_, cx| cx.notify()).ok();
@@ -1012,6 +1076,7 @@ impl RustIde {
                         Err(_) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
                     }
                 };
+                install_lsp_control(&client, &updates);
                 let mut version = 1_i32;
                 let mut server_alive = true;
                 loop {
@@ -1036,6 +1101,7 @@ impl RustIde {
                                 continue;
                             }
                             server_alive = true;
+                            install_lsp_control(&client, &updates);
                             for (file, contents) in documents {
                                 if let Ok(uri) = ide_lsp::file_uri(&file) {
                                     let language = if file
@@ -1063,10 +1129,12 @@ impl RustIde {
                                 let _ = client.did_open(&uri, language, 1, &text).await;
                             }
                         }
-                        LspCommand::Change { path, text } => {
+                        LspCommand::Change { path, range, text } => {
                             if let Ok(uri) = ide_lsp::file_uri(&path) {
                                 version += 1;
-                                let _ = client.did_change(&uri, version, &text).await;
+                                let _ = client
+                                    .did_change_incremental(&uri, version, range, &text)
+                                    .await;
                             }
                         }
                         LspCommand::Save { path, text } => {
@@ -1079,16 +1147,16 @@ impl RustIde {
                                 let _ = client.did_close(&uri).await;
                             }
                         }
-                        LspCommand::Complete { path, position, reply } => {
+                        LspCommand::Complete { path, position, request_id, reply } => {
                             let labels = if let Ok(uri) = ide_lsp::file_uri(&path) {
-                                client.completion(&uri, position).await.map(ide_lsp::completion_entries).unwrap_or_default()
+                                client.completion_with_id(request_id, &uri, position).await.map(ide_lsp::completion_entries).unwrap_or_default()
                             } else { Vec::new() };
                             let diagnostics = client.take_diagnostics().into_iter().filter_map(|(uri, diagnostics)| ide_lsp::uri_path(&uri).map(|path| (path, diagnostics))).collect();
                             let _ = reply.send((labels, diagnostics));
                         }
-                        LspCommand::InlayHints { path, start, end, reply } => {
+                        LspCommand::InlayHints { path, start, end, request_id, reply } => {
                             let hints = if let Ok(uri) = ide_lsp::file_uri(&path) {
-                                client.inlay_hints(&uri, start, end).await.unwrap_or_default()
+                                client.inlay_hints_with_id(request_id, &uri, start, end).await.unwrap_or_default()
                             } else { Vec::new() };
                             let diagnostics = client.take_diagnostics().into_iter().filter_map(|(uri, diagnostics)| ide_lsp::uri_path(&uri).map(|path| (path, diagnostics))).collect();
                             let _ = reply.send((hints, diagnostics));
@@ -1111,9 +1179,9 @@ impl RustIde {
                             } else { Vec::new() };
                             let _ = reply.send(fixes);
                         }
-                        LspCommand::Hover { path, position, reply } => {
+                        LspCommand::Hover { path, position, request_id, reply } => {
                             let text = if let Ok(uri) = ide_lsp::file_uri(&path) {
-                                client.hover(&uri, position).await.ok().flatten().and_then(|hover| ide_lsp::hover_text(Some(hover)))
+                                client.hover_with_id(request_id, &uri, position).await.ok().flatten().and_then(|hover| ide_lsp::hover_text(Some(hover)))
                             } else { None };
                             let _ = reply.send(text);
                         }
@@ -1628,41 +1696,87 @@ impl RustIde {
         tab.update_syntax(&old, &new, &change);
     }
 
-    fn sync_lsp(&mut self, cx: &mut Context<Self>, request_completion: bool, text_changed: bool) {
-        let Some(tab) = self.active_document() else {
-            return;
+    fn start_lsp_request(&mut self) -> Option<u64> {
+        self.lsp_control
+            .as_ref()
+            .map(|control| control.handle.allocate_request_id())
+    }
+
+    fn cancel_lsp_request(&mut self, kind: LspRequestKind) {
+        let id = match kind {
+            LspRequestKind::Hover => self.hover_request_id.take(),
+            LspRequestKind::Completion => self.completion_request_id.take(),
+            LspRequestKind::InlayHints => self.inlay_request_id.take(),
         };
-        let path = tab.path.clone();
-        let cursor = tab.buffer.cursor();
-        let position = cursor_lsp_position(&tab.buffer);
-        let text = text_changed.then(|| tab.buffer.to_string());
+        if let (Some(id), Some(control)) = (id, &self.lsp_control) {
+            let _ = control.cancel.send(id);
+        }
+    }
+
+    fn sync_lsp(&mut self, cx: &mut Context<Self>, request_completion: bool, text_changed: bool) {
+        let (path, cursor, position, pending_change, fallback_text) = {
+            let Some(tab) = self.active_document_mut() else {
+                return;
+            };
+            let pending_change = if text_changed {
+                tab.last_lsp_change.take()
+            } else {
+                None
+            };
+            let fallback_text =
+                (text_changed && pending_change.is_none()).then(|| tab.buffer.to_string());
+            (
+                tab.path.clone(),
+                tab.buffer.cursor(),
+                cursor_lsp_position(&tab.buffer),
+                pending_change,
+                fallback_text,
+            )
+        };
         self.completion_anchor = (
             306.0 + position.character as f32 * 7.8,
             56.0 + position.line as f32 * 22.0,
         );
         self.update_path_completions(path.clone(), cursor, cx);
+        if text_changed {
+            self.cancel_lsp_request(LspRequestKind::Completion);
+            self.cancel_lsp_request(LspRequestKind::Hover);
+            self.cancel_lsp_request(LspRequestKind::InlayHints);
+        }
         let Some(sender) = self.lsp_sender.clone() else {
             return;
         };
-        if let Some(text) = text {
+        if let Some((range, text)) = pending_change {
             let _ = sender.send(LspCommand::Change {
                 path: path.clone(),
+                range: Some(range),
+                text,
+            });
+        } else if let Some(text) = fallback_text {
+            let _ = sender.send(LspCommand::Change {
+                path: path.clone(),
+                range: None,
                 text,
             });
         }
         if request_completion {
+            self.cancel_lsp_request(LspRequestKind::Completion);
+            let request_id = self.start_lsp_request();
+            self.completion_request_id = request_id;
             self.completion_generation += 1;
             let generation = self.completion_generation;
             let (reply, response) = tokio::sync::oneshot::channel();
             let _ = sender.send(LspCommand::Complete {
                 path: path.clone(),
                 position,
+                request_id,
                 reply,
             });
             cx.spawn(async move |this, cx| {
                 if let Ok((labels, diagnostics)) = response.await {
                     this.update(cx, |ide, cx| {
                         if ide.completion_generation == generation {
+                            ide.completion_request_id = None;
                             ide.completions = labels;
                             ide.completion_index = 0;
                             for (path, diagnostics) in diagnostics {
@@ -1775,6 +1889,7 @@ impl RustIde {
         if self.pending_inlay_window.as_ref() == Some(&window) {
             return;
         }
+        self.cancel_lsp_request(LspRequestKind::InlayHints);
         self.pending_inlay_window = Some(window);
         let Some(sender) = self.lsp_sender.clone() else {
             return;
@@ -1792,11 +1907,15 @@ impl RustIde {
                     }
                     let pending = ide.pending_inlay_window.take()?;
                     ide.last_inlay_window = Some(pending.clone());
+                    ide.cancel_lsp_request(LspRequestKind::InlayHints);
+                    let request_id = ide.start_lsp_request();
+                    ide.inlay_request_id = request_id;
                     let (reply, response) = tokio::sync::oneshot::channel();
                     let _ = sender.send(LspCommand::InlayHints {
                         path: pending.path.clone(),
                         start: pending.start,
                         end: pending.end,
+                        request_id,
                         reply,
                     });
                     Some((pending.path, response))
@@ -1808,6 +1927,7 @@ impl RustIde {
             {
                 this.update(cx, |ide, cx| {
                     if ide.inlay_generation == generation {
+                        ide.inlay_request_id = None;
                         ide.inlay_hints.retain(|(hint_path, _)| hint_path != &path);
                         ide.inlay_hints.push((path.clone(), hints));
                         for (path, diagnostics) in diagnostics {
@@ -1956,6 +2076,7 @@ impl RustIde {
         if self.last_hover_position.as_ref() == Some(&(path.clone(), line, character)) {
             return;
         }
+        self.cancel_lsp_request(LspRequestKind::Hover);
         self.last_hover_position = Some((path.clone(), line, character));
         self.hover_generation = self.hover_generation.wrapping_add(1);
         let generation = self.hover_generation;
@@ -1974,6 +2095,7 @@ impl RustIde {
         if self.last_hover_position.as_ref() == Some(&position) {
             return;
         }
+        self.cancel_lsp_request(LspRequestKind::Hover);
         self.last_hover_position = Some(position.clone());
         self.hover_generation = self.hover_generation.wrapping_add(1);
         let generation = self.hover_generation;
@@ -2016,16 +2138,21 @@ impl RustIde {
         let Some(sender) = self.lsp_sender.clone() else {
             return;
         };
+        self.cancel_lsp_request(LspRequestKind::Hover);
+        let request_id = self.start_lsp_request();
+        self.hover_request_id = request_id;
         let (reply, response) = tokio::sync::oneshot::channel();
         let _ = sender.send(LspCommand::Hover {
             path,
             position,
+            request_id,
             reply,
         });
         cx.spawn(async move |this, cx| {
             if let Ok(text) = response.await {
                 this.update(cx, |ide, cx| {
                     if ide.hover_generation == generation {
+                        ide.hover_request_id = None;
                         ide.set_hover_text(text);
                         cx.notify();
                     }
@@ -2190,7 +2317,11 @@ impl RustIde {
                     }
                     if let Some(sender) = &ide.lsp_sender {
                         for (path, text) in changed_documents {
-                            let _ = sender.send(LspCommand::Change { path, text });
+                            let _ = sender.send(LspCommand::Change {
+                                path,
+                                range: None,
+                                text,
+                            });
                         }
                     }
                 }
@@ -2444,6 +2575,8 @@ impl RustIde {
             return;
         }
         let revision_before = self.active_document().map_or(0, |tab| tab.revision);
+        self.cancel_lsp_request(LspRequestKind::Hover);
+        self.cancel_lsp_request(LspRequestKind::Completion);
         self.hover_generation = self.hover_generation.wrapping_add(1);
         self.last_hover_position = None;
         self.set_hover_text(None);
@@ -2658,6 +2791,7 @@ impl RustIde {
             self.go_to_definition(cx);
             return;
         }
+        self.cancel_lsp_request(LspRequestKind::Completion);
         self.request_hover(cx);
         self.request_blame(line, cx);
     }
@@ -2842,6 +2976,9 @@ impl RustIde {
             self.completions.clear();
             self.path_completions.clear();
         }
+        self.cancel_lsp_request(LspRequestKind::Hover);
+        self.cancel_lsp_request(LspRequestKind::Completion);
+        self.cancel_lsp_request(LspRequestKind::InlayHints);
         self.inlay_generation = self.inlay_generation.wrapping_add(1);
         self.hover_generation = self.hover_generation.wrapping_add(1);
     }
@@ -4146,6 +4283,13 @@ fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
             .child(if dirty { format!("{name} •") } else { name })
             .on_click(cx.listener(move |ide, _, _, cx| {
                 if let Some(index) = ide.tabs.iter().position(|tab| tab.path == tab_path) {
+                    if ide.active != Some(index) {
+                        ide.cancel_lsp_request(LspRequestKind::Hover);
+                        ide.cancel_lsp_request(LspRequestKind::Completion);
+                        ide.cancel_lsp_request(LspRequestKind::InlayHints);
+                        ide.hover_generation = ide.hover_generation.wrapping_add(1);
+                        ide.inlay_generation = ide.inlay_generation.wrapping_add(1);
+                    }
                     ide.active = Some(index);
                 }
                 cx.notify();

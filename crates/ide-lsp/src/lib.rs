@@ -3,6 +3,10 @@ use std::{
     ops::Range as StdRange,
     path::{Path, PathBuf},
     str::FromStr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, bail};
@@ -17,19 +21,46 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
+    sync::Mutex as AsyncMutex,
 };
 
 pub struct LspClient {
     child: Child,
-    input: ChildStdin,
+    handle: LspHandle,
     messages: tokio::sync::mpsc::UnboundedReceiver<Result<Value, String>>,
-    next_id: u64,
     workspace_uri: Uri,
     diagnostics: Vec<(Uri, Vec<Diagnostic>)>,
     notifications: Vec<Value>,
     open_documents: HashMap<Uri, String>,
     workspace_updates: Vec<(Uri, String)>,
     workspace_resource_updates: Vec<WorkspaceResourceUpdate>,
+    incremental_sync: bool,
+}
+
+#[derive(Clone)]
+pub struct LspHandle {
+    input: Arc<AsyncMutex<ChildStdin>>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl LspHandle {
+    pub fn allocate_request_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub async fn cancel_request(&self, id: u64) -> Result<()> {
+        self.write_message(&cancel_request_notification(id)).await
+    }
+
+    async fn write_message(&self, message: &Value) -> Result<()> {
+        let framed = encode_framed_message(message)?;
+        let mut input = self.input.lock().await;
+        input
+            .write_all(&framed)
+            .await
+            .context("could not write LSP message")?;
+        input.flush().await.context("could not flush LSP message")
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -84,20 +115,24 @@ impl LspClient {
             .map_err(|_| anyhow::anyhow!("workspace path cannot be converted to an LSP URI"))?;
         let workspace_uri =
             Uri::from_str(root_uri.as_str()).context("invalid workspace LSP URI")?;
+        let handle = LspHandle {
+            input: Arc::new(AsyncMutex::new(input)),
+            next_id: Arc::new(AtomicU64::new(1)),
+        };
         let mut client = Self {
             child,
-            input,
+            handle,
             messages,
-            next_id: 1,
             workspace_uri: workspace_uri.clone(),
             diagnostics: Vec::new(),
             notifications: Vec::new(),
             open_documents: HashMap::new(),
             workspace_updates: Vec::new(),
             workspace_resource_updates: Vec::new(),
+            incremental_sync: false,
         };
         let root_uri = workspace_uri;
-        let _: Value = client
+        let initialize: Value = client
             .request(
                 "initialize",
                 json!({
@@ -121,8 +156,21 @@ impl LspClient {
                 }),
             )
             .await?;
+        client.incremental_sync = server_supports_incremental_sync(&initialize);
         client.notify("initialized", json!({})).await?;
         Ok(client)
+    }
+
+    pub fn handle(&self) -> LspHandle {
+        self.handle.clone()
+    }
+
+    pub fn supports_incremental_sync(&self) -> bool {
+        self.incremental_sync
+    }
+
+    pub async fn cancel_request(&mut self, id: u64) -> Result<()> {
+        self.handle.cancel_request(id).await
     }
 
     pub async fn completion(
@@ -130,8 +178,21 @@ impl LspClient {
         uri: &Uri,
         position: Position,
     ) -> Result<Option<CompletionResponse>> {
-        self.request("textDocument/completion", text_position(uri, position))
-            .await
+        self.completion_with_id(None, uri, position).await
+    }
+
+    pub async fn completion_with_id(
+        &mut self,
+        request_id: Option<u64>,
+        uri: &Uri,
+        position: Position,
+    ) -> Result<Option<CompletionResponse>> {
+        self.request_with_id(
+            request_id,
+            "textDocument/completion",
+            text_position(uri, position),
+        )
+        .await
     }
 
     pub async fn did_open(
@@ -147,9 +208,52 @@ impl LspClient {
     }
 
     pub async fn did_change(&mut self, uri: &Uri, version: i32, text: &str) -> Result<()> {
-        self.notify("textDocument/didChange", json!({"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": text}]})).await?;
+        self.notify(
+            "textDocument/didChange",
+            did_change_full_params(uri, version, text),
+        )
+        .await?;
         if let Some(document) = self.open_documents.get_mut(uri) {
             *document = text.to_owned();
+        }
+        Ok(())
+    }
+
+    pub async fn did_change_incremental(
+        &mut self,
+        uri: &Uri,
+        version: i32,
+        range: Option<Range>,
+        text: &str,
+    ) -> Result<()> {
+        let Some(range) = range else {
+            return self.did_change(uri, version, text).await;
+        };
+        if !self.incremental_sync {
+            let Some(document) = self.open_documents.get(uri) else {
+                bail!("cannot rebuild full document for incremental change: document is not open")
+            };
+            let updated = apply_lsp_text_edits(
+                document,
+                &[TextEdit {
+                    range,
+                    new_text: text.to_owned(),
+                }],
+            );
+            return self.did_change(uri, version, &updated).await;
+        }
+        self.write_message(&did_change_incremental_notification(
+            uri, version, range, text,
+        ))
+        .await?;
+        if let Some(document) = self.open_documents.get_mut(uri) {
+            *document = apply_lsp_text_edits(
+                document,
+                &[TextEdit {
+                    range,
+                    new_text: text.to_owned(),
+                }],
+            );
         }
         Ok(())
     }
@@ -175,8 +279,21 @@ impl LspClient {
     }
 
     pub async fn hover(&mut self, uri: &Uri, position: Position) -> Result<Option<Hover>> {
-        self.request("textDocument/hover", text_position(uri, position))
-            .await
+        self.hover_with_id(None, uri, position).await
+    }
+
+    pub async fn hover_with_id(
+        &mut self,
+        request_id: Option<u64>,
+        uri: &Uri,
+        position: Position,
+    ) -> Result<Option<Hover>> {
+        self.request_with_id(
+            request_id,
+            "textDocument/hover",
+            text_position(uri, position),
+        )
+        .await
     }
 
     pub async fn definition(
@@ -211,7 +328,18 @@ impl LspClient {
         start: Position,
         end: Position,
     ) -> Result<Vec<lsp_types::InlayHint>> {
-        self.request(
+        self.inlay_hints_with_id(None, uri, start, end).await
+    }
+
+    pub async fn inlay_hints_with_id(
+        &mut self,
+        request_id: Option<u64>,
+        uri: &Uri,
+        start: Position,
+        end: Position,
+    ) -> Result<Vec<lsp_types::InlayHint>> {
+        self.request_with_id(
+            request_id,
             "textDocument/inlayHint",
             json!({ "textDocument": { "uri": uri }, "range": { "start": start, "end": end } }),
         )
@@ -409,13 +537,21 @@ impl LspClient {
     }
 
     async fn notify(&mut self, method: &str, params: Value) -> Result<()> {
-        self.write_message(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
+        self.write_message(&json_rpc_notification(method, params))
             .await
     }
 
     async fn request<T: DeserializeOwned>(&mut self, method: &str, params: Value) -> Result<T> {
-        let id = self.next_id;
-        self.next_id += 1;
+        self.request_with_id(None, method, params).await
+    }
+
+    async fn request_with_id<T: DeserializeOwned>(
+        &mut self,
+        request_id: Option<u64>,
+        method: &str,
+        params: Value,
+    ) -> Result<T> {
+        let id = request_id.unwrap_or_else(|| self.handle.allocate_request_id());
         self.write_message(
             &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
         )
@@ -458,20 +594,83 @@ impl LspClient {
     }
 
     async fn write_message(&mut self, message: &Value) -> Result<()> {
-        let payload = serde_json::to_vec(message).context("could not encode LSP message")?;
-        self.input
-            .write_all(format!("Content-Length: {}\r\n\r\n", payload.len()).as_bytes())
-            .await
-            .context("could not write LSP header")?;
-        self.input
-            .write_all(&payload)
-            .await
-            .context("could not write LSP message")?;
-        self.input
-            .flush()
-            .await
-            .context("could not flush LSP message")
+        self.handle.write_message(message).await
     }
+}
+
+fn json_rpc_notification(method: &str, params: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "method": method, "params": params })
+}
+
+fn cancel_request_notification(id: u64) -> Value {
+    json_rpc_notification("$/cancelRequest", json!({ "id": id }))
+}
+
+fn encode_framed_message(message: &Value) -> Result<Vec<u8>> {
+    let payload = serde_json::to_vec(message).context("could not encode LSP message")?;
+    let mut framed = format!("Content-Length: {}\r\n\r\n", payload.len()).into_bytes();
+    framed.extend_from_slice(&payload);
+    Ok(framed)
+}
+
+fn server_supports_incremental_sync(initialize_result: &Value) -> bool {
+    // LSP `TextDocumentSyncKind::INCREMENTAL` is 2.
+    const INCREMENTAL: u64 = 2;
+    match initialize_result
+        .get("capabilities")
+        .and_then(|capabilities| capabilities.get("textDocumentSync"))
+    {
+        Some(Value::Number(kind)) => kind.as_u64() == Some(INCREMENTAL),
+        Some(Value::Object(sync)) => {
+            sync.get("change").and_then(Value::as_u64) == Some(INCREMENTAL)
+        }
+        _ => false,
+    }
+}
+
+fn did_change_full_params(uri: &Uri, version: i32, text: &str) -> Value {
+    json!({
+        "textDocument": { "uri": uri, "version": version },
+        "contentChanges": [{ "text": text }]
+    })
+}
+
+fn did_change_incremental_params(uri: &Uri, version: i32, range: Range, text: &str) -> Value {
+    json!({
+        "textDocument": { "uri": uri, "version": version },
+        "contentChanges": [{ "range": range, "text": text }]
+    })
+}
+
+fn did_change_incremental_notification(uri: &Uri, version: i32, range: Range, text: &str) -> Value {
+    json_rpc_notification(
+        "textDocument/didChange",
+        did_change_incremental_params(uri, version, range, text),
+    )
+}
+
+pub fn utf16_position(source: &str, char_index: usize) -> Position {
+    let mut line = 0;
+    let mut character = 0;
+    for (index, character_value) in source.chars().enumerate() {
+        if index >= char_index {
+            break;
+        }
+        if character_value == '\n' {
+            line += 1;
+            character = 0;
+        } else {
+            character += character_value.len_utf16();
+        }
+    }
+    Position::new(line as u32, character as u32)
+}
+
+pub fn text_change_range(source: &str, start_char: usize, old_end_char: usize) -> Range {
+    Range::new(
+        utf16_position(source, start_char),
+        utf16_position(source, old_end_char),
+    )
 }
 
 fn apply_lsp_text_edits(source: &str, edits: &[TextEdit]) -> String {
@@ -1262,6 +1461,64 @@ mod tests {
             super::definition_path_line(Some(lsp_types::GotoDefinitionResponse::Scalar(location))),
             Some((std::path::PathBuf::from("/tmp/lib.rs"), 5))
         );
+    }
+
+    #[test]
+    fn initialize_capabilities_detect_incremental_text_sync() {
+        assert!(super::server_supports_incremental_sync(&json!({
+            "capabilities": { "textDocumentSync": 2 }
+        })));
+        assert!(super::server_supports_incremental_sync(&json!({
+            "capabilities": { "textDocumentSync": { "openClose": true, "change": 2 } }
+        })));
+        assert!(!super::server_supports_incremental_sync(&json!({
+            "capabilities": { "textDocumentSync": 1 }
+        })));
+        assert!(!super::server_supports_incremental_sync(&json!({
+            "capabilities": { "textDocumentSync": { "change": 1 } }
+        })));
+        assert!(!super::server_supports_incremental_sync(&json!({})));
+    }
+
+    #[test]
+    fn incremental_did_change_payload_uses_utf16_positions() {
+        let source = "a🦀b\nñc";
+        let range = super::text_change_range(source, 1, 3);
+        assert_eq!(range.start, Position::new(0, 1));
+        assert_eq!(range.end, Position::new(0, 4));
+        let uri = Uri::from_str("file:///workspace/src/main.rs").expect("valid URI");
+        let notification = super::did_change_incremental_notification(&uri, 7, range, "x");
+        assert_eq!(notification["jsonrpc"], "2.0");
+        assert_eq!(notification["method"], "textDocument/didChange");
+        assert_eq!(notification["params"]["textDocument"]["uri"], uri.as_str());
+        assert_eq!(notification["params"]["textDocument"]["version"], 7);
+        let change = &notification["params"]["contentChanges"][0];
+        assert_eq!(change["range"]["start"]["line"], 0);
+        assert_eq!(change["range"]["start"]["character"], 1);
+        assert_eq!(change["range"]["end"]["line"], 0);
+        assert_eq!(change["range"]["end"]["character"], 4);
+        assert_eq!(change["text"], "x");
+        let second_line = super::text_change_range(source, 4, 5);
+        assert_eq!(second_line.start, Position::new(1, 0));
+        assert_eq!(second_line.end, Position::new(1, 1));
+    }
+
+    #[test]
+    fn cancel_request_payload_is_framed_and_uses_json_rpc() {
+        let notification = super::cancel_request_notification(42);
+        assert_eq!(notification["jsonrpc"], "2.0");
+        assert_eq!(notification["method"], "$/cancelRequest");
+        assert_eq!(notification["params"]["id"], 42);
+        let framed = super::encode_framed_message(&notification).expect("framed message");
+        let header_end = framed
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("header terminator");
+        let header = std::str::from_utf8(&framed[..header_end]).expect("header text");
+        let payload = &framed[header_end + 4..];
+        assert_eq!(header, format!("Content-Length: {}", payload.len()));
+        let decoded: serde_json::Value = serde_json::from_slice(payload).expect("valid JSON body");
+        assert_eq!(decoded, notification);
     }
 
     #[test]
