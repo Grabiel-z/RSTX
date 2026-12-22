@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description.workspace = true
+autobins = false
+
+[[bin]]
+name = "rstx"
+path = "src/main.rs"
 
 [features]
 default = []
@@ -29,3 +34,4 @@ rfd.workspace = true
 ropey = "1.6"
 semver = "1.0"
 portable-pty = "0.9"
+toml = "0.8"

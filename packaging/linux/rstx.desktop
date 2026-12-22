@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=RSTX
+GenericName=Rust IDE
+Comment=Editor ligero y nativo para Rust construido con GPUI
+Exec=rstx %F
+Icon=rstx
+Terminal=false
+Categories=Development;IDE;TextEditor;
+MimeType=text/rust;text/x-rust;text/plain;
+StartupNotify=true
+StartupWMClass=rstx

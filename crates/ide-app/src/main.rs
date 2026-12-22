@@ -386,6 +386,10 @@ struct RustIde {
     status_bar_open: bool,
     minimap_open: bool,
     word_wrap: bool,
+    font_family: String,
+    tab_size: usize,
+    theme: String,
+    config_modified: Option<std::time::SystemTime>,
     save_all_on_build: bool,
     format_on_save: bool,
     inlay_hints_enabled: bool,
@@ -567,6 +571,78 @@ fn save_session_to(path: &Path, session: &SessionData) -> std::io::Result<()> {
 fn load_session_from(path: &Path) -> Option<SessionData> {
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+const DEFAULT_FONT_FAMILY: &str = "DejaVu Sans Mono";
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Config {
+    font_family: String,
+    font_size: f32,
+    tab_size: usize,
+    language: Language,
+    theme: String,
+    format_on_save: bool,
+    show_minimap: bool,
+    word_wrap: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            font_family: DEFAULT_FONT_FAMILY.to_owned(),
+            font_size: default_font_size(),
+            tab_size: 4,
+            language: Language::Es,
+            theme: "one-dark-pro".to_owned(),
+            format_on_save: true,
+            show_minimap: false,
+            word_wrap: false,
+        }
+    }
+}
+
+fn config_file_path() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".config")
+        .join("rstx")
+        .join("config.toml")
+}
+
+fn default_config_text() -> String {
+    let body = toml::to_string_pretty(&Config::default()).unwrap_or_default();
+    format!("# RSTX (Rust Text) configuration\n{body}")
+}
+
+fn load_or_create_config(path: &Path) -> Config {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = ide_editor::write_file_atomic(path, &default_config_text());
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Config::default();
+    };
+    toml::from_str(&text).unwrap_or_default()
+}
+
+fn save_config_to(path: &Path, config: &Config) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body =
+        toml::to_string_pretty(config).map_err(|error| std::io::Error::other(error.to_string()))?;
+    ide_editor::write_file_atomic(path, &format!("# RSTX (Rust Text) configuration\n{body}"))
+}
+
+fn config_file_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
 }
 
 #[derive(Clone, Debug)]
@@ -937,6 +1013,7 @@ const COMMANDS: &[&str] = &[
     "Debug: Step Out",
     "Debug: Stop",
     "Preferences: Open Settings",
+    "Preferences: Open config.toml",
     "Preferences: Format on Save",
     "Preferences: Inlay Hints",
     "Help: Toolchain Status",
@@ -998,10 +1075,14 @@ impl RustIde {
         root: PathBuf,
         toolchain: DataDirectories,
         restore_session: bool,
+        open_file: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Self {
         let recent = load_recent(&toolchain.root);
         let preferences = load_preferences(&toolchain.root);
+        let config_path = config_file_path();
+        let config = load_or_create_config(&config_path);
+        let config_modified = config_file_mtime(&config_path);
         let mut ide = Self {
             focus_handle: cx.focus_handle(),
             selecting: false,
@@ -1076,19 +1157,27 @@ impl RustIde {
             open_submenu: None,
             sidebar_open: true,
             status_bar_open: true,
-            minimap_open: false,
-            word_wrap: false,
+            minimap_open: config.show_minimap,
+            word_wrap: config.word_wrap,
+            font_family: config.font_family.clone(),
+            tab_size: config.tab_size.clamp(1, 16),
+            theme: config.theme.clone(),
+            config_modified,
             save_all_on_build: preferences.save_all_on_build,
-            format_on_save: preferences.format_on_save,
+            format_on_save: config.format_on_save,
             inlay_hints_enabled: preferences.inlay_hints,
-            font_size: preferences.font_size,
-            i18n: I18n::new(preferences.language),
+            font_size: config.font_size.clamp(9.0, 32.0),
+            i18n: I18n::new(config.language),
             recent,
             modal_lines: Vec::new(),
         };
         if restore_session {
             ide.restore_session(cx);
         }
+        if let Some(file) = open_file {
+            ide.open_file(file, cx);
+        }
+        ide.watch_config(cx);
         let toolchain_task = cx.background_spawn(async move {
             let analyzer = install_rust_analyzer(&toolchain);
             let debugger = install_codelldb(&toolchain);
@@ -1331,6 +1420,7 @@ impl RustIde {
         let saved_revision = tab.revision;
         let original = tab.buffer.to_string();
         let format_on_save = self.format_on_save;
+        let tab_size = self.tab_size as u32;
         let lsp_format = format_on_save
             && path.extension().is_some_and(|extension| extension == "rs")
             && tab.lsp_enabled();
@@ -1342,7 +1432,7 @@ impl RustIde {
                 if sender
                     .send(LspCommand::Formatting {
                         path: path.clone(),
-                        tab_size: 4,
+                        tab_size,
                         insert_spaces: true,
                         reply,
                     })
@@ -1413,6 +1503,12 @@ impl RustIde {
                         } else {
                             false
                         };
+                        if path == config_file_path()
+                            && let Ok(config) = toml::from_str::<Config>(&text)
+                        {
+                            ide.config_modified = config_file_mtime(&path);
+                            ide.apply_config(config, cx);
+                        }
                         if path == ide.toolchain.root.join("settings.json")
                             && let Ok(preferences) = serde_json::from_str::<Preferences>(&text)
                         {
@@ -2229,7 +2325,10 @@ impl RustIde {
             }
             "Find: Find in Files" => self.choose_modal(Modal::Search),
             "View: Toggle Sidebar" => self.sidebar_open = !self.sidebar_open,
-            "View: Toggle Minimap" => self.minimap_open = !self.minimap_open,
+            "View: Toggle Minimap" => {
+                self.minimap_open = !self.minimap_open;
+                self.write_config();
+            }
             "View: Toggle Status Bar" => self.status_bar_open = !self.status_bar_open,
             "View: Toggle Output Panel" => self.panel_open = !self.panel_open,
             "View: Show Problems" => {
@@ -2245,6 +2344,7 @@ impl RustIde {
             "View: Toggle Word Wrap" => {
                 if !self.active_safe_mode() {
                     self.word_wrap = !self.word_wrap;
+                    self.write_config();
                 }
             }
             "View: Full Screen" => {
@@ -2280,9 +2380,11 @@ impl RustIde {
                 self.debug_status = "Debugger stopped".to_owned();
             }
             "Preferences: Open Settings" => self.open_settings(cx),
+            "Preferences: Open config.toml" => self.open_config(cx),
             "Preferences: Format on Save" => {
                 self.format_on_save = !self.format_on_save;
                 self.persist_preferences();
+                self.write_config();
             }
             "Preferences: Inlay Hints" => {
                 self.inlay_hints_enabled = !self.inlay_hints_enabled;
@@ -3765,7 +3867,8 @@ impl RustIde {
         } else if key == "enter" {
             self.edit_active("\n", cx);
         } else if key == "tab" {
-            self.edit_active("    ", cx);
+            let indent = " ".repeat(self.tab_size.max(1));
+            self.edit_active(&indent, cx);
         } else if !command
             && !event.keystroke.modifiers.alt
             && let Some(character) = event.keystroke.key_char.as_deref()
@@ -4808,9 +4911,92 @@ impl RustIde {
         self.open_file(path, cx);
     }
 
+    fn config_snapshot(&self) -> Config {
+        Config {
+            font_family: self.font_family.clone(),
+            font_size: self.font_size,
+            tab_size: self.tab_size,
+            language: self.i18n.language(),
+            theme: self.theme.clone(),
+            format_on_save: self.format_on_save,
+            show_minimap: self.minimap_open,
+            word_wrap: self.word_wrap,
+        }
+    }
+
+    fn write_config(&mut self) {
+        let path = config_file_path();
+        if save_config_to(&path, &self.config_snapshot()).is_ok() {
+            self.config_modified = config_file_mtime(&path);
+        }
+    }
+
+    fn apply_config(&mut self, config: Config, cx: &mut Context<Self>) {
+        self.font_family = if config.font_family.trim().is_empty() {
+            DEFAULT_FONT_FAMILY.to_owned()
+        } else {
+            config.font_family
+        };
+        self.font_size = config.font_size.clamp(9.0, 32.0);
+        self.tab_size = config.tab_size.clamp(1, 16);
+        self.theme = config.theme;
+        self.format_on_save = config.format_on_save;
+        self.minimap_open = config.show_minimap;
+        if !self.active_safe_mode() {
+            self.word_wrap = config.word_wrap;
+        }
+        self.i18n.set_language(config.language);
+        self.refresh_hover_translation();
+        self.last_inlay_window = None;
+        self.pending_inlay_window = None;
+        self.inlay_generation = self.inlay_generation.wrapping_add(1);
+        self.line_cache.borrow_mut().clear();
+        self.config_modified = config_file_mtime(&config_file_path());
+        self.status = self.i18n.t("config.reloaded").to_owned();
+        cx.notify();
+    }
+
+    fn open_config(&mut self, cx: &mut Context<Self>) {
+        let path = config_file_path();
+        load_or_create_config(&path);
+        self.open_file(path, cx);
+    }
+
+    fn watch_config(&mut self, cx: &mut Context<Self>) {
+        let path = config_file_path();
+        let mut last = self.config_modified;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(600))
+                    .await;
+                let current = config_file_mtime(&path);
+                if current.is_some() && current != last {
+                    let config = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|text| toml::from_str::<Config>(&text).ok());
+                    last = current;
+                    if let Some(config) = config {
+                        let updated = this
+                            .update(cx, |ide, cx| {
+                                ide.config_modified = current;
+                                ide.apply_config(config, cx);
+                            })
+                            .is_ok();
+                        if !updated {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
     fn change_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
         self.font_size = (self.font_size + delta).clamp(9.0, 32.0);
         self.persist_preferences();
+        self.write_config();
         self.status = format!("Font size {:.0}px", self.font_size);
         cx.notify();
     }
@@ -5031,6 +5217,7 @@ impl RustIde {
             }
             "view.minimap" => {
                 self.minimap_open = !self.minimap_open;
+                self.write_config();
                 cx.notify();
             }
             "view.split" => self.toggle_split(cx),
@@ -5046,6 +5233,7 @@ impl RustIde {
             "view.word_wrap" => {
                 if !self.active_safe_mode() {
                     self.word_wrap = !self.word_wrap;
+                    self.write_config();
                 }
                 cx.notify();
             }
@@ -5083,16 +5271,19 @@ impl RustIde {
             "project.switch" => self.open_folder_dialog(cx),
             "project.refresh" => self.refresh_workspace_entries(cx),
             "prefs.settings" => self.open_settings(cx),
+            "prefs.config" => self.open_config(cx),
             "prefs.font_larger" => self.change_font_size(1.0, cx),
             "prefs.font_smaller" => self.change_font_size(-1.0, cx),
             "prefs.font_reset" => {
                 self.font_size = 13.0;
                 self.persist_preferences();
+                self.write_config();
                 cx.notify();
             }
             "prefs.format_on_save" => {
                 self.format_on_save = !self.format_on_save;
                 self.persist_preferences();
+                self.write_config();
                 cx.notify();
             }
             "prefs.inlay_hints" => {
@@ -5107,12 +5298,14 @@ impl RustIde {
                 self.i18n.set_language(Language::Es);
                 self.refresh_hover_translation();
                 self.persist_preferences();
+                self.write_config();
                 cx.notify();
             }
             "prefs.language.en" => {
                 self.i18n.set_language(Language::En);
                 self.refresh_hover_translation();
                 self.persist_preferences();
+                self.write_config();
                 cx.notify();
             }
             "help.status" => self.show_toolchain_status(cx),
@@ -7313,6 +7506,7 @@ fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
         ],
         MenuId::Preferences => vec![
             menu_entry(t("prefs.settings"), "", "prefs.settings", true, None),
+            menu_entry(t("prefs.config"), "", "prefs.config", true, None),
             MenuEntry::Separator,
             MenuEntry::Submenu {
                 label: t("prefs.font").to_owned(),
@@ -8227,7 +8421,8 @@ fn editor_pane(
                     theme: theme_fingerprint(&theme),
                     annotations: annotation_hasher.finish(),
                 });
-                let font = gpui::font("DejaVu Sans Mono");
+                let font_family = ide.font_family.clone();
+                let font = gpui::font(font_family.clone());
                 let char_advance = {
                     let font_id = window.text_system().resolve_font(&font);
                     window
@@ -8294,7 +8489,7 @@ fn editor_pane(
                         .flex_1()
                         .min_w(px(0.))
                         .whitespace_nowrap()
-                        .font_family("DejaVu Sans Mono")
+                        .font_family(font_family.clone())
                         .text_size(px(font_size))
                         .line_height(px(line_height))
                         .child(
@@ -8874,8 +9069,11 @@ fn status_bar(ide: &RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
         )
         .child(div().flex_1())
         .child(format!(
-            "{}   UTF-8   {}",
-            ide.i18n.t("status.spaces"),
+            "{}{}   UTF-8   {}",
+            ide.i18n
+                .t("status.spaces")
+                .trim_end_matches(|character: char| character.is_ascii_digit()),
+            ide.tab_size,
             language_label
         ))
 }
@@ -8999,7 +9197,65 @@ fn char_to_byte(text: &str, char_index: usize) -> usize {
         .map_or(text.len(), |(byte, _)| byte)
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CliArgs {
+    root: Option<PathBuf>,
+    open_file: Option<PathBuf>,
+    restore_session: bool,
+    version: bool,
+    help: bool,
+}
+
+fn parse_cli_args<I>(args: I) -> CliArgs
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    let mut parsed = CliArgs {
+        root: None,
+        open_file: None,
+        restore_session: true,
+        version: false,
+        help: false,
+    };
+    for arg in args {
+        let text = arg.to_string_lossy();
+        match text.as_ref() {
+            "--version" | "-V" => parsed.version = true,
+            "--help" | "-h" => parsed.help = true,
+            _ if text.starts_with('-') => {}
+            _ => {
+                if parsed.root.is_none() && parsed.open_file.is_none() {
+                    let path = PathBuf::from(&arg);
+                    parsed.restore_session = false;
+                    if path.is_dir() || path.extension().is_none() {
+                        parsed.root = Some(path);
+                    } else {
+                        parsed.open_file = Some(path);
+                    }
+                }
+            }
+        }
+    }
+    parsed
+}
+
+fn cli_help_text() -> String {
+    format!(
+        "RSTX (Rust Text) {}\n\nUso:\n  rstx                 Abre el último workspace restaurando la sesión (Hot Exit)\n  rstx .               Abre el directorio actual como workspace\n  rstx archivo.rs      Abre un archivo en su workspace\n  rstx --version       Muestra la versión\n  rstx --help          Muestra esta ayuda\n\nConfiguración: ~/.config/rstx/config.toml\nSesión:        ~/.local/share/rstx/session.json\n",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 fn main() {
+    let cli = parse_cli_args(std::env::args_os().skip(1));
+    if cli.version {
+        println!("rstx {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if cli.help {
+        println!("{}", cli_help_text());
+        return;
+    }
     let toolchain = match DataDirectories::initialize() {
         Ok(toolchain) => toolchain,
         Err(error) => {
@@ -9007,12 +9263,31 @@ fn main() {
             return;
         }
     };
-    let root = std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."));
-    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let open_file = cli.open_file.map(|file| {
+        if file.is_absolute() {
+            file
+        } else {
+            cwd.join(file)
+        }
+    });
+    let root_candidate = if let Some(root) = cli.root {
+        if root.is_absolute() {
+            root
+        } else {
+            cwd.join(root)
+        }
+    } else if let Some(file) = &open_file {
+        file.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| cwd.clone())
+    } else {
+        cwd.clone()
+    };
+    let root = std::fs::canonicalize(&root_candidate).unwrap_or(root_candidate);
+    let open_file = open_file.map(|file| std::fs::canonicalize(&file).unwrap_or(file));
+    let restore_session = cli.restore_session;
     application()
         .with_assets(ThemeAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
@@ -9030,8 +9305,15 @@ fn main() {
                     ..Default::default()
                 },
                 move |_, cx| {
-                    let restore_session = std::env::args_os().len() <= 1;
-                    cx.new(|cx| RustIde::new(root.clone(), toolchain.clone(), restore_session, cx))
+                    cx.new(|cx| {
+                        RustIde::new(
+                            root.clone(),
+                            toolchain.clone(),
+                            restore_session,
+                            open_file.clone(),
+                            cx,
+                        )
+                    })
                 },
             )
             .detach_and_log_err(cx);
@@ -9042,14 +9324,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        COMMANDS, HoverBlock, HoverInline, HoverPopupGeometry, HoverPopupVertical, SessionData,
-        SessionTab, SymbolItem, apply_disk_text_edits, apply_text_edits, byte_offset_position,
-        char_slice, command_shortcut, complete_project_paths, dependency_is_current, fuzzy_match,
-        hover_popup_placement, load_session_from, lsp_position_to_char, palette_matches,
-        parse_hover_inline, parse_hover_markdown, save_session_to, scan_workspace,
-        search_workspace, selected_bin, split_hover_tokens, string_path_prefix, strip_ansi,
-        symbol_matches,
+        COMMANDS, CliArgs, Config, HoverBlock, HoverInline, HoverPopupGeometry, HoverPopupVertical,
+        Language, SessionData, SessionTab, SymbolItem, apply_disk_text_edits, apply_text_edits,
+        byte_offset_position, char_slice, cli_help_text, command_shortcut, complete_project_paths,
+        config_file_path, default_config_text, dependency_is_current, fuzzy_match,
+        hover_popup_placement, load_or_create_config, load_session_from, lsp_position_to_char,
+        palette_matches, parse_cli_args, parse_hover_inline, parse_hover_markdown, save_config_to,
+        save_session_to, scan_workspace, search_workspace, selected_bin, split_hover_tokens,
+        string_path_prefix, strip_ansi, symbol_matches,
     };
+    use std::ffi::OsString;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, atomic::AtomicBool};
 
@@ -9370,6 +9654,82 @@ mod tests {
             "red\nnextok"
         );
         assert_eq!(strip_ansi("\x1b(Bplain"), "plain");
+    }
+
+    #[test]
+    fn config_default_is_created_and_round_trips() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is after Unix epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("rstx-config-{}-{nonce}", std::process::id()));
+        let path = dir.join("nested").join("config.toml");
+        let created = load_or_create_config(&path);
+        assert!(path.exists());
+        assert_eq!(created, Config::default());
+        assert_eq!(created.font_family, "DejaVu Sans Mono");
+        assert_eq!(created.font_size, 13.0);
+        assert_eq!(created.tab_size, 4);
+        assert!(created.format_on_save);
+        assert!(!created.show_minimap);
+        assert!(!created.word_wrap);
+        let text = std::fs::read_to_string(&path).expect("read default config");
+        assert!(text.contains("font_family = \"DejaVu Sans Mono\""));
+        let updated = Config {
+            font_family: "Fira Code".to_owned(),
+            font_size: 16.0,
+            tab_size: 2,
+            language: Language::En,
+            theme: "one-dark-pro".to_owned(),
+            format_on_save: false,
+            show_minimap: true,
+            word_wrap: true,
+        };
+        save_config_to(&path, &updated).expect("save config");
+        assert_eq!(load_or_create_config(&path), updated);
+        let partial: Config = toml::from_str("font_size = 18.0\nword_wrap = true\n")
+            .expect("partial config uses defaults");
+        assert_eq!(partial.font_size, 18.0);
+        assert!(partial.word_wrap);
+        assert_eq!(partial.tab_size, 4);
+        assert_eq!(partial.language, Language::Es);
+        assert!(default_config_text().contains("tab_size = 4"));
+        assert!(config_file_path().ends_with(".config/rstx/config.toml"));
+        let invalid = dir.join("invalid.toml");
+        std::fs::write(&invalid, "font_size = [broken").expect("write invalid config");
+        assert_eq!(load_or_create_config(&invalid), Config::default());
+        std::fs::remove_dir_all(&dir).expect("remove config dir");
+    }
+
+    #[test]
+    fn cli_arguments_parse_workspace_file_version_and_help() {
+        let empty = parse_cli_args(Vec::<OsString>::new());
+        assert_eq!(
+            empty,
+            CliArgs {
+                root: None,
+                open_file: None,
+                restore_session: true,
+                version: false,
+                help: false,
+            }
+        );
+        let workspace = parse_cli_args([OsString::from(".")]);
+        assert_eq!(workspace.root, Some(PathBuf::from(".")));
+        assert!(workspace.open_file.is_none());
+        assert!(!workspace.restore_session);
+        let file = parse_cli_args([OsString::from("archivo.rs")]);
+        assert_eq!(file.open_file, Some(PathBuf::from("archivo.rs")));
+        assert!(file.root.is_none());
+        assert!(!file.restore_session);
+        let version = parse_cli_args([OsString::from("--version")]);
+        assert!(version.version && !version.help && version.restore_session);
+        let help = parse_cli_args([OsString::from("--help")]);
+        assert!(help.help && !help.version);
+        let text = cli_help_text();
+        assert!(text.contains("rstx archivo.rs"));
+        assert!(text.contains("~/.config/rstx/config.toml"));
+        assert!(text.contains(env!("CARGO_PKG_VERSION")));
     }
 
     #[test]
