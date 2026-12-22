@@ -3128,7 +3128,7 @@ impl RustIde {
 
     fn show_about(&mut self, cx: &mut Context<Self>) {
         self.modal_lines = vec![
-            format!("RSTX (RustlangIDE) {}", env!("CARGO_PKG_VERSION")),
+            format!("RSTX (Rust Text) {}", env!("CARGO_PKG_VERSION")),
             self.i18n.t("about.line1").to_owned(),
             self.i18n.t("about.line2").to_owned(),
             self.i18n.t("about.line3").to_owned(),

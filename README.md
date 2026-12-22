@@ -1,6 +1,6 @@
-# RustlangIDE (RSTX) 1.0.0
+# RSTX *(Rust Text)* 1.0.0
 
-RustlangIDE (RSTX) es un editor nativo de Rust construido con GPUI. Tiene un directorio de datos propio y no lee carpetas de extensiones de VS Code.
+**RSTX** *(Rust Text)* es un IDE nativo y ligero para Rust construido con GPUI. Tiene un directorio de datos propio y no lee carpetas de extensiones de VS Code.
 
 ## Funcionalidades implementadas
 
@@ -104,6 +104,17 @@ RUST_ANALYZER_PATH="$HOME/.local/share/rustlangide/bin/rust-analyzer" cargo test
 ```
 
 Los recursos SVG de Material Icon Theme conservan su licencia MIT en `crates/ide-theme/assets/icons/LICENSE-MATERIAL-ICON-THEME.txt`.
+
+## Licencia
+
+**RSTX** *(Rust Text)* se distribuye bajo la licencia **GNU General Public License v3.0 o posterior (`GPL-3.0-or-later`)**. Consulta el texto completo en [LICENSE](LICENSE).
+
+- **Uso personal y comercial en el trabajo:** gratuito bajo los términos de GNU GPL-3.0-or-later.
+- **Licencia comercial / propietarios:** si deseas integrar, redistribuir o empaquetar RSTX dentro de productos cerrados o propietarios sin las obligaciones de copyleft de la GPLv3, contacta con el mantenedor (`Grabiel-z`) para obtener una licencia comercial.
+
+## Contribuciones
+
+Las contribuciones son bienvenidas. Antes de abrir un Pull Request, revisa la guía en [CONTRIBUTING.md](CONTRIBUTING.md) y el acuerdo de licencia para contribuidores en [CLA.md](CLA.md).
 
 ## Pendientes conocidos
 

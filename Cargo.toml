@@ -15,7 +15,9 @@ members = [
 [workspace.package]
 version = "1.0.0"
 edition = "2024"
-license = "Apache-2.0"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Grabiel-z/RSTX"
+description = "RSTX (Rust Text) — Native, lightweight IDE for Rust built with GPUI"
 
 [workspace.dependencies]
 anyhow = "1.0"

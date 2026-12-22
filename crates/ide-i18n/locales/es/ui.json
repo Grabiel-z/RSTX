@@ -133,8 +133,8 @@
   "toolchain.unavailable": "no disponible",
   "toolchain.data_dir": "dir. de datos",
 
-  "about.line1": "Editor nativo en Rust hecho con GPUI.",
-  "about.line2": "Código abierto bajo licencia Apache-2.0.",
+  "about.line1": "IDE nativo y ligero para Rust hecho con GPUI.",
+  "about.line2": "Código abierto bajo licencia GPL-3.0-or-later (licencia comercial disponible).",
   "about.line3": "Incluye recursos de Material Icon Theme (MIT).",
   "about.line4": "Los crates de terceros conservan sus propias licencias.",
 

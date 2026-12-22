@@ -133,8 +133,8 @@
   "toolchain.unavailable": "unavailable",
   "toolchain.data_dir": "data_dir",
 
-  "about.line1": "Native Rust editor built with GPUI.",
-  "about.line2": "Open source under Apache-2.0.",
+  "about.line1": "Native, lightweight IDE for Rust built with GPUI.",
+  "about.line2": "Open source under GPL-3.0-or-later (commercial license available).",
   "about.line3": "Includes Material Icon Theme assets (MIT).",
   "about.line4": "Third-party crates retain their own licenses.",
 
