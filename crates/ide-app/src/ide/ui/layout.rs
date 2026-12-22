@@ -1,0 +1,64 @@
+use super::*;
+
+pub(crate) const MENU_BAR_HEIGHT: f32 = 27.0;
+pub(crate) const TOP_BAR_HEIGHT: f32 = 33.0;
+pub(crate) const BOTTOM_PANEL_HEIGHT: f32 = 150.0;
+pub(crate) const STATUS_BAR_HEIGHT: f32 = 22.0;
+pub(crate) const EXPLORER_WIDTH: f32 = 220.0;
+pub(crate) const EDITOR_TAB_STRIP_HEIGHT: f32 = 1.0;
+pub(crate) const HOVER_GAP: f32 = 6.0;
+pub(crate) const HOVER_EDGE_MARGIN: f32 = 8.0;
+pub(crate) const HOVER_POPUP_WIDTH: f32 = 520.0;
+pub(crate) const HOVER_POPUP_MAX_HEIGHT: f32 = 340.0;
+
+pub(crate) fn editor_left_inset(sidebar_open: bool) -> f32 {
+    if sidebar_open { EXPLORER_WIDTH } else { 0.0 }
+}
+
+impl Render for RustIde {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = ide_theme::one_dark_pro();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme.background))
+            .text_color(rgb(theme.foreground))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ide, _, _, cx| {
+                    if ide.ui.open_menu.is_some() {
+                        ide.ui.open_menu = None;
+                        ide.ui.open_submenu = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(main_area(self, window, cx))
+            .child(completion_popup(self, cx))
+            .child(path_completion_popup(self, cx))
+            .child(quick_fixes_popup(self, cx))
+            .child(rename_popup(self, cx))
+            .child(menu_overlay(self, cx))
+    }
+}
+
+pub(crate) fn main_area(
+    ide: &mut RustIde,
+    window: &mut Window,
+    cx: &mut Context<RustIde>,
+) -> impl IntoElement {
+    let mut layout = div().flex_1().flex().flex_col().overflow_hidden();
+    layout = layout.child(menu_bar(ide, cx));
+    layout = layout.child(top_bar(ide, cx));
+    let mut body = div().flex_1().flex().overflow_hidden();
+    if ide.ui.sidebar_open {
+        body = body.child(explorer(ide, cx));
+    }
+    layout = layout.child(body.child(editor_area(ide, window, cx)));
+    layout = layout.child(bottom_panel(ide, window, cx));
+    if ide.ui.status_bar_open {
+        layout = layout.child(status_bar(ide, cx));
+    }
+    layout.child(modal_overlay(ide, cx))
+}

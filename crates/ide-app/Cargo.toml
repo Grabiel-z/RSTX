@@ -34,4 +34,5 @@ rfd.workspace = true
 ropey = "1.6"
 semver = "1.0"
 portable-pty = "0.9"
+vt100 = "0.18"
 toml = "0.8"

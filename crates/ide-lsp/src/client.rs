@@ -1,0 +1,567 @@
+use super::*;
+
+pub struct LspClient {
+    child: Child,
+    handle: LspHandle,
+    messages: tokio::sync::mpsc::UnboundedReceiver<Result<Value, String>>,
+    workspace_uri: Uri,
+    diagnostics: Vec<(Uri, Vec<Diagnostic>)>,
+    notifications: Vec<Value>,
+    open_documents: HashMap<Uri, String>,
+    workspace_updates: Vec<(Uri, String)>,
+    workspace_resource_updates: Vec<WorkspaceResourceUpdate>,
+    incremental_sync: bool,
+}
+
+#[derive(Clone)]
+pub struct LspHandle {
+    input: Arc<AsyncMutex<ChildStdin>>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl LspHandle {
+    pub fn allocate_request_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub async fn cancel_request(&self, id: u64) -> Result<()> {
+        self.write_message(&cancel_request_notification(id)).await
+    }
+
+    async fn write_message(&self, message: &Value) -> Result<()> {
+        let framed = encode_framed_message(message)?;
+        let mut input = self.input.lock().await;
+        input
+            .write_all(&framed)
+            .await
+            .context("could not write LSP message")?;
+        input.flush().await.context("could not flush LSP message")
+    }
+}
+
+impl LspClient {
+    pub async fn restart(&mut self, server: &Path, workspace: &Path) -> Result<()> {
+        let replacement = Self::spawn(server, workspace).await?;
+        let previous = std::mem::replace(self, replacement);
+        let _ = previous.shutdown().await;
+        Ok(())
+    }
+
+    pub async fn spawn(server: &Path, workspace: &Path) -> Result<Self> {
+        Self::spawn_command(Command::new(server), workspace).await
+    }
+
+    pub async fn spawn_command(mut command: Command, workspace: &Path) -> Result<Self> {
+        let mut child = command
+            .current_dir(workspace)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("could not start language server")?;
+        let input = child
+            .stdin
+            .take()
+            .context("LSP process has no stdin pipe")?;
+        let output = child
+            .stdout
+            .take()
+            .context("LSP process has no stdout pipe")?;
+        let (message_sender, messages) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut output = BufReader::new(output);
+            loop {
+                let result = read_framed_message(&mut output)
+                    .await
+                    .map_err(|error| error.to_string());
+                let ended = result.is_err();
+                if message_sender.send(result).is_err() || ended {
+                    break;
+                }
+            }
+        });
+        let root_uri = url::Url::from_directory_path(workspace)
+            .map_err(|_| anyhow::anyhow!("workspace path cannot be converted to an LSP URI"))?;
+        let workspace_uri =
+            Uri::from_str(root_uri.as_str()).context("invalid workspace LSP URI")?;
+        let handle = LspHandle {
+            input: Arc::new(AsyncMutex::new(input)),
+            next_id: Arc::new(AtomicU64::new(1)),
+        };
+        let mut client = Self {
+            child,
+            handle,
+            messages,
+            workspace_uri: workspace_uri.clone(),
+            diagnostics: Vec::new(),
+            notifications: Vec::new(),
+            open_documents: HashMap::new(),
+            workspace_updates: Vec::new(),
+            workspace_resource_updates: Vec::new(),
+            incremental_sync: false,
+        };
+        let root_uri = workspace_uri;
+        let initialize: Value = client
+            .request(
+                "initialize",
+                json!({
+                    "processId": std::process::id(),
+                    "rootUri": root_uri,
+                    "initializationOptions": {
+                        "lru": { "capacity": 64 }
+                    },
+                    "capabilities": {
+                        "textDocument": {
+                            "completion": { "completionItem": { "snippetSupport": true } },
+                            "hover": { "contentFormat": ["markdown", "plaintext"] },
+                            "definition": {},
+                            "publishDiagnostics": { "relatedInformation": true },
+                            "inlayHint": { "dynamicRegistration": false },
+                            "rename": { "prepareSupport": true },
+                            "formatting": { "dynamicRegistration": false },
+                            "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+                            "codeAction": { "codeActionLiteralSupport": { "codeActionKind": { "valueSet": ["quickfix", "refactor", "source.fixAll"] } } }
+                        },
+                        "workspace": { "applyEdit": true, "workspaceFolders": true }
+                    },
+                    "workspaceFolders": [{ "uri": root_uri, "name": "workspace" }]
+                }),
+            )
+            .await?;
+        client.incremental_sync = server_supports_incremental_sync(&initialize);
+        client.notify("initialized", json!({})).await?;
+        Ok(client)
+    }
+
+    pub fn handle(&self) -> LspHandle {
+        self.handle.clone()
+    }
+
+    pub fn supports_incremental_sync(&self) -> bool {
+        self.incremental_sync
+    }
+
+    pub async fn cancel_request(&mut self, id: u64) -> Result<()> {
+        self.handle.cancel_request(id).await
+    }
+
+    pub async fn completion(
+        &mut self,
+        uri: &Uri,
+        position: Position,
+    ) -> Result<Option<CompletionResponse>> {
+        self.completion_with_id(None, uri, position).await
+    }
+
+    pub async fn completion_with_id(
+        &mut self,
+        request_id: Option<u64>,
+        uri: &Uri,
+        position: Position,
+    ) -> Result<Option<CompletionResponse>> {
+        self.request_with_id(
+            request_id,
+            "textDocument/completion",
+            text_position(uri, position),
+        )
+        .await
+    }
+
+    pub async fn did_open(
+        &mut self,
+        uri: &Uri,
+        language_id: &str,
+        version: i32,
+        text: &str,
+    ) -> Result<()> {
+        self.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": language_id, "version": version, "text": text}})).await?;
+        self.open_documents.insert(uri.clone(), text.to_owned());
+        Ok(())
+    }
+
+    pub async fn did_change(&mut self, uri: &Uri, version: i32, text: &str) -> Result<()> {
+        self.notify(
+            "textDocument/didChange",
+            did_change_full_params(uri, version, text),
+        )
+        .await?;
+        if let Some(document) = self.open_documents.get_mut(uri) {
+            *document = text.to_owned();
+        }
+        Ok(())
+    }
+
+    pub async fn did_change_incremental(
+        &mut self,
+        uri: &Uri,
+        version: i32,
+        range: Option<Range>,
+        text: &str,
+    ) -> Result<()> {
+        let Some(range) = range else {
+            return self.did_change(uri, version, text).await;
+        };
+        if !self.incremental_sync {
+            let Some(document) = self.open_documents.get(uri) else {
+                bail!("cannot rebuild full document for incremental change: document is not open")
+            };
+            let updated = apply_lsp_text_edits(
+                document,
+                &[TextEdit {
+                    range,
+                    new_text: text.to_owned(),
+                }],
+            );
+            return self.did_change(uri, version, &updated).await;
+        }
+        self.write_message(&did_change_incremental_notification(
+            uri, version, range, text,
+        ))
+        .await?;
+        if let Some(document) = self.open_documents.get_mut(uri) {
+            *document = apply_lsp_text_edits(
+                document,
+                &[TextEdit {
+                    range,
+                    new_text: text.to_owned(),
+                }],
+            );
+        }
+        Ok(())
+    }
+
+    pub async fn did_save(&mut self, uri: &Uri, text: Option<&str>) -> Result<()> {
+        self.notify(
+            "textDocument/didSave",
+            json!({"textDocument": {"uri": uri}, "text": text}),
+        )
+        .await
+    }
+
+    pub async fn did_close(&mut self, uri: &Uri) -> Result<()> {
+        self.notify(
+            "textDocument/didClose",
+            json!({"textDocument": {"uri": uri}}),
+        )
+        .await?;
+        self.open_documents.remove(uri);
+        self.diagnostics
+            .retain(|(diagnostic_uri, _)| diagnostic_uri != uri);
+        Ok(())
+    }
+
+    pub async fn hover(&mut self, uri: &Uri, position: Position) -> Result<Option<Hover>> {
+        self.hover_with_id(None, uri, position).await
+    }
+
+    pub async fn hover_with_id(
+        &mut self,
+        request_id: Option<u64>,
+        uri: &Uri,
+        position: Position,
+    ) -> Result<Option<Hover>> {
+        self.request_with_id(
+            request_id,
+            "textDocument/hover",
+            text_position(uri, position),
+        )
+        .await
+    }
+
+    pub async fn definition(
+        &mut self,
+        uri: &Uri,
+        position: Position,
+    ) -> Result<Option<GotoDefinitionResponse>> {
+        self.request("textDocument/definition", text_position(uri, position))
+            .await
+    }
+
+    pub async fn references(
+        &mut self,
+        uri: &Uri,
+        position: Position,
+        include_declaration: bool,
+    ) -> Result<Option<Vec<lsp_types::Location>>> {
+        self.request(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": position,
+                "context": { "includeDeclaration": include_declaration }
+            }),
+        )
+        .await
+    }
+
+    pub async fn inlay_hints(
+        &mut self,
+        uri: &Uri,
+        start: Position,
+        end: Position,
+    ) -> Result<Vec<lsp_types::InlayHint>> {
+        self.inlay_hints_with_id(None, uri, start, end).await
+    }
+
+    pub async fn inlay_hints_with_id(
+        &mut self,
+        request_id: Option<u64>,
+        uri: &Uri,
+        start: Position,
+        end: Position,
+    ) -> Result<Vec<lsp_types::InlayHint>> {
+        self.request_with_id(
+            request_id,
+            "textDocument/inlayHint",
+            json!({ "textDocument": { "uri": uri }, "range": { "start": start, "end": end } }),
+        )
+        .await
+    }
+
+    pub async fn code_actions(
+        &mut self,
+        uri: &Uri,
+        start: Position,
+        end: Position,
+        diagnostics: Vec<Diagnostic>,
+    ) -> Result<Option<Vec<lsp_types::CodeActionOrCommand>>> {
+        self.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": uri },
+                "range": { "start": start, "end": end },
+                "context": { "diagnostics": diagnostics, "only": ["quickfix", "refactor"] }
+            }),
+        )
+        .await
+    }
+
+    pub async fn prepare_rename(
+        &mut self,
+        uri: &Uri,
+        position: Position,
+    ) -> Result<Option<String>> {
+        let value: Value = self
+            .request("textDocument/prepareRename", text_position(uri, position))
+            .await?;
+        Ok(prepare_rename_placeholder(&value))
+    }
+
+    pub async fn rename(
+        &mut self,
+        uri: &Uri,
+        position: Position,
+        new_name: &str,
+    ) -> Result<Option<WorkspaceEdit>> {
+        self.request(
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": position,
+                "newName": new_name
+            }),
+        )
+        .await
+    }
+
+    pub async fn document_symbols(&mut self, uri: &Uri) -> Result<Vec<SymbolEntry>> {
+        let value: Value = self
+            .request(
+                "textDocument/documentSymbol",
+                json!({ "textDocument": { "uri": uri } }),
+            )
+            .await?;
+        Ok(document_symbols_from_value(&value))
+    }
+
+    pub async fn formatting(
+        &mut self,
+        uri: &Uri,
+        tab_size: u32,
+        insert_spaces: bool,
+    ) -> Result<Vec<TextEdit>> {
+        let edits: Option<Vec<TextEdit>> = self
+            .request(
+                "textDocument/formatting",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "options": { "tabSize": tab_size, "insertSpaces": insert_spaces }
+                }),
+            )
+            .await?;
+        Ok(edits.unwrap_or_default())
+    }
+
+    pub fn take_diagnostics(&mut self) -> Vec<(Uri, Vec<Diagnostic>)> {
+        std::mem::take(&mut self.diagnostics)
+    }
+
+    pub fn take_notifications(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.notifications)
+    }
+
+    pub fn take_workspace_updates(&mut self) -> Vec<(Uri, String)> {
+        std::mem::take(&mut self.workspace_updates)
+    }
+
+    pub fn take_workspace_resource_updates(&mut self) -> Vec<WorkspaceResourceUpdate> {
+        std::mem::take(&mut self.workspace_resource_updates)
+    }
+
+    pub async fn poll_notification(&mut self) -> Result<()> {
+        let message = self
+            .messages
+            .recv()
+            .await
+            .context("language server message reader stopped")?
+            .map_err(|error| anyhow::anyhow!(error))?;
+        self.process_message(message).await?;
+        Ok(())
+    }
+
+    async fn process_message(&mut self, message: Value) -> Result<()> {
+        if message.get("method").is_some() && message.get("id").is_some() {
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+            if method == "workspace/applyEdit" {
+                let result = message
+                    .get("params")
+                    .and_then(|params| params.get("edit"))
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("workspace/applyEdit omitted edit"))
+                    .and_then(|edit| {
+                        serde_json::from_value::<WorkspaceEdit>(edit)
+                            .context("invalid workspace/applyEdit payload")
+                    })
+                    .and_then(|edit| self.apply_workspace_text_edit(edit));
+                let response = match result {
+                    Ok(()) => json!({"applied": true}),
+                    Err(error) => json!({"applied": false, "failureReason": error.to_string()}),
+                };
+                return self
+                    .write_message(&json!({"jsonrpc":"2.0", "id":id, "result":response}))
+                    .await;
+            }
+            let result = server_request_result(
+                method,
+                message.get("params").unwrap_or(&Value::Null),
+                &self.workspace_uri,
+            );
+            return self
+                .write_message(&json!({"jsonrpc":"2.0", "id":id, "result":result}))
+                .await;
+        }
+        if !process_diagnostics(&message, &mut self.diagnostics) {
+            self.notifications.push(message);
+        }
+        Ok(())
+    }
+
+    fn apply_workspace_text_edit(&mut self, edit: WorkspaceEdit) -> Result<()> {
+        let root = uri_path(&self.workspace_uri).context("invalid workspace root URI")?;
+        let open_documents = self
+            .open_documents
+            .iter()
+            .filter_map(|(uri, text)| uri_path(uri).map(|path| (path, text.clone())))
+            .collect::<HashMap<_, _>>();
+        let outcome = apply_workspace_edit(&root, &edit, &open_documents)?;
+        // Resource operations run first so followed text edits address the
+        // renamed/created paths, then open-buffer contents are delivered.
+        for update in outcome.resource_updates {
+            match &update {
+                WorkspaceResourceUpdate::Created(_) => {}
+                WorkspaceResourceUpdate::Renamed { old_uri, new_uri } => {
+                    if let Some(text) = self.open_documents.remove(old_uri) {
+                        self.open_documents.insert(new_uri.clone(), text);
+                    }
+                }
+                WorkspaceResourceUpdate::Deleted(uri) => {
+                    self.open_documents.remove(uri);
+                }
+            }
+            self.workspace_resource_updates.push(update);
+        }
+        for (path, text) in outcome.open_updates {
+            let uri = file_uri(&path)?;
+            self.open_documents.insert(uri.clone(), text.clone());
+            self.workspace_updates.push((uri, text));
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown(mut self) -> Result<()> {
+        let _: Value = self.request("shutdown", Value::Null).await?;
+        self.notify("exit", Value::Null).await?;
+        let status = self
+            .child
+            .wait()
+            .await
+            .context("could not wait for LSP shutdown")?;
+        if status.success() {
+            Ok(())
+        } else {
+            bail!("language server exited with {status}")
+        }
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) -> Result<()> {
+        self.write_message(&json_rpc_notification(method, params))
+            .await
+    }
+
+    async fn request<T: DeserializeOwned>(&mut self, method: &str, params: Value) -> Result<T> {
+        self.request_with_id(None, method, params).await
+    }
+
+    async fn request_with_id<T: DeserializeOwned>(
+        &mut self,
+        request_id: Option<u64>,
+        method: &str,
+        params: Value,
+    ) -> Result<T> {
+        let id = request_id.unwrap_or_else(|| self.handle.allocate_request_id());
+        self.write_message(
+            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+        )
+        .await?;
+        loop {
+            let message = self
+                .messages
+                .recv()
+                .await
+                .context("language server message reader stopped")?
+                .map_err(|error| anyhow::anyhow!(error))?;
+            if message.get("method").and_then(Value::as_str)
+                == Some("textDocument/publishDiagnostics")
+            {
+                if let Ok(diagnostics) = serde_json::from_value::<lsp_types::PublishDiagnosticsParams>(
+                    message.get("params").cloned().unwrap_or(Value::Null),
+                ) {
+                    self.diagnostics
+                        .push((diagnostics.uri, diagnostics.diagnostics));
+                }
+                continue;
+            }
+            if message.get("method").is_some() && message.get("id").is_some() {
+                self.process_message(message).await?;
+                continue;
+            }
+            if message.get("method").is_some() && message.get("id").is_none() {
+                self.notifications.push(message);
+                continue;
+            }
+            if message.get("id").and_then(Value::as_u64) != Some(id) {
+                continue;
+            }
+            if let Some(error) = message.get("error") {
+                bail!("LSP request {method} failed: {error}");
+            }
+            return serde_json::from_value(message.get("result").cloned().unwrap_or(Value::Null))
+                .with_context(|| format!("invalid response for LSP request {method}"));
+        }
+    }
+
+    async fn write_message(&mut self, message: &Value) -> Result<()> {
+        self.handle.write_message(message).await
+    }
+}

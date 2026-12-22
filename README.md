@@ -1,311 +1,279 @@
 # RSTX *(Rust Text)* 1.0.0
 
-**RSTX** *(Rust Text)* es un IDE nativo y ligero para Rust construido con GPUI. Tiene un directorio de datos propio y no lee carpetas de extensiones de VS Code.
+**RSTX** es un IDE nativo y ligero para Rust construido con GPUI. Usa su propio directorio de datos y configuración; no lee carpetas de extensiones de VS Code.
 
-## Funcionalidades implementadas
+## Índice
 
-- Barra de menús nativa estilo Sublime Text construida solo con elementos `div()` de GPUI: **Archivo**, **Edición**, **Selección**, **Buscar**, **Ver**, **Ir**, **Herramientas**, **Proyecto**, **Preferencias** y **Ayuda**. La barra tiene una zona de arrastre `WindowControlArea::Drag`, controles propios para minimizar, maximizar y cerrar con propagación detenida, menús desplegables con etiquetas a la izquierda y atajos en gris alineados a la derecha, separadores finos, marcas de verificación, submenús «Abrir reciente» y «Fuente», y se cierran con un clic fuera o con `Esc`.
-- Cada entrada del menú ejecuta una acción real: diálogos nativos `rfd` para abrir archivos o carpetas y Guardar como, hasta 12 archivos o carpetas recientes guardados en `<data_dir>/recent.json` con opción de borrar elementos, Guardar/Guardar todo/Cerrar/Revertir/Salir, deshacer/rehacer/portapapeles/comentar/formatear/autocompletado, selección, buscar/reemplazar/buscar en archivos, alternar vistas y pantalla completa, Ir a cualquier cosa/Definición/Referencia/Línea/llave coincidente, Cargo Ejecutar/Verificar/Probar/Clippy, Iniciar depuración y Guardar todo al compilar, cambio de proyecto y actualización de carpeta, tamaño de fuente y preferencias, y ventanas de ayuda para estado de la cadena de herramientas/indexación, atajos de teclado y Acerca de RSTX.
-- Preferencias guardadas en `<data_dir>/settings.json` (tamaño de fuente, formatear al guardar, sugerencias en línea y guardar todo al compilar); al guardar `settings.json` en el editor se recargan esos valores en vivo. El formato al guardar usa el LSP de Rust con respaldo a `rustfmt` cuando está activado, y **Preferencias → Fuente** permite aumentar, reducir y restablecer el tamaño (`Ctrl+=`, `Ctrl+-`, `Ctrl+0`). La configuración principal vive además en `~/.config/rstx/config.toml` con recarga en vivo (ver más abajo).
-- Explorador de carpetas raíz en la ruta de la línea de comandos o el directorio actual. Respeta `.gitignore`, omite `target/`, ordena las rutas de forma natural (`ejercicio_1.rs` … `ejercicio_10.rs`) y se puede ocultar o mostrar con el discreto botón `☰` de la barra de estado o con `Ctrl+B`.
-- Editor con pestañas, búferes Ropey, análisis sintáctico con Tree-sitter para Rust y TOML, actualizaciones sintácticas incrementales, colores de Better Comments, números de línea, selección con el ratón, portapapeles, deshacer/rehacer y guardado. Un botón `+` junto a las pestañas crea un documento nuevo sin título.
-- Detección al abrir archivos: los archivos binarios (bytes nulos o UTF-8 inválido en los primeros 8 KB o en el contenido completo) se muestran en una pestaña ligera con el aviso traducido «Archivo binario — vista previa no disponible»; los archivos de más de 5 MiB o con alguna línea de más de 10.000 caracteres se abren en **Modo Archivo Grande**, que desactiva Tree-sitter, ajuste de línea, sugerencias en línea, consulta al pasar el puntero y envío a rust-analyzer para esa pestaña, mantiene edición Ropey, desplazamiento con `uniform_list`, búsqueda y guardado, y muestra el indicador «Archivo grande» en la barra de estado.
-- Paleta One Dark Pro y recursos SVG de Material Icon Theme embebidos en tiempo de compilación.
-- Datos de la app en la ubicación `ProjectDirs` del sistema operativo, con subdirectorios `bin/`, `cache/` y `themes/`.
-- Instalación en segundo plano de versiones oficiales de rust-analyzer y CodeLLDB, preparación con `.part`, permisos ejecutables en Unix, extracción selectiva de VSIX y acción de reintento cuando falta alguna herramienta.
-- Acciones de Cargo Ejecutar, Probar, Verificar, Clippy y Formatear con panel inferior de salida y problemas, y salida en vivo línea por línea.
-- rust-analyzer inicia directamente en modo stdio (sin el argumento no compatible `--stdio`), recibe URI de archivo reales y raíces de espacio de trabajo, y procesa notificaciones de apertura, cambio y guardado de documentos. El autocompletado se activa con caracteres de identificador, `.`, `:` y `Ctrl+Space`; su ventana aparece junto al cursor y muestra tipos y detalles de cada elemento. Los marcadores de posición de fragmentos se seleccionan y recorren con `Tab` / `Shift+Tab`. La consulta al pasar el puntero se pide al mover el ratón, F12 navega a definiciones, Shift+F12 (o Ir → Ir a referencia) consulta `textDocument/references`, Ctrl+. pide correcciones rápidas y los diagnósticos publicados se muestran en línea. Las sugerencias en línea aparecen en su columna LSP exacta (por ejemplo `let resultado: i32 = ...`) en lugar del final de la línea y se pueden activar o desactivar desde Preferencias. Una prueba de integración con servidor real se ejecuta contra `/home/grabiel/rust-learning/intro_lab` cuando `RUST_ANALYZER_PATH` apunta a un binario rust-analyzer funcional (si no, lo busca en `PATH` y se omite si no hay ninguno usable).
-- Los ayudantes de transporte JSON-RPC por stdio de LSP también cubren referencias, consulta al pasar el puntero, definición, sugerencias en línea, correcciones rápidas y apagado.
-- Selección de versiones VSIX de CodeLLDB y extracción selectiva para la plataforma anfitriona compatible. La app puede compilar e iniciar bajo DAP, alternar puntos de interrupción en el margen, continuar, avanzar paso a paso, entrar, salir y detener.
-- Atribución de líneas de Git en la línea pulsada, apertura rápida difusa (`Ctrl+P`), búsqueda de texto en el espacio de trabajo (`Ctrl+Shift+F`, limitada a 3000 resultados y omitiendo archivos de más de 2 MiB) y autocompletado de rutas relativas del proyecto dentro de cadenas Rust entre comillas, que respeta `.gitignore` y omite `target/`.
-- Ejecutar y Probar apuntan automáticamente al `src/bin/<nombre>.rs` activo; Depurar compila ese binario en concreto. La barra de herramientas y las acciones de ventana usan iconos SVG compactos embebidos.
-- Consulta de la última versión estable en crates.io al abrir Cargo.toml, con caché local de metadatos e indicadores de estado por dependencia.
-- Validación sintáctica con Taplo embebido y formato TOML al guardar. La consulta de versiones de dependencias cubre tablas normales, de desarrollo, de compilación, del espacio de trabajo y específicas por objetivo, con caché de un día y respaldo sin conexión cuando la caché está obsoleta.
+- [Arquitectura general](#arquitectura-general)
+- [Responsabilidades de los crates](#responsabilidades-de-los-crates)
+- [Estructura de directorios](#estructura-de-directorios)
+- [Módulos importantes de `ide-app`](#módulos-importantes-de-ide-app)
+- [Flujo de comandos](#flujo-de-comandos)
+- [Gestión de estado](#gestión-de-estado)
+- [Integración LSP y DAP](#integración-lsp-y-dap)
+- [Aplicación transaccional de WorkspaceEdit](#aplicación-transaccional-de-workspaceedit)
+- [Terminal PTY y emulador VT](#terminal-pty-y-emulador-vt)
+- [Configuración y persistencia](#configuración-y-persistencia)
+- [Instalación y ejecución en Linux](#instalación-y-ejecución-en-linux)
+- [Desarrollo, pruebas y compilación](#desarrollo-pruebas-y-compilación)
+- [CI y validaciones](#ci-y-validaciones)
+- [Atajos de teclado](#atajos-de-teclado)
+- [Limitaciones reales conocidas](#limitaciones-reales-conocidas)
+- [Contribuir y mantener](#contribuir-y-mantener)
+- [Licencia](#licencia)
 
-### Edición avanzada estilo Sublime Text
+## Arquitectura general
 
-- **Multi-cursor real** en `ide-editor` con fusión de cursores superpuestos: `Ctrl+D` selecciona la palabra bajo el cursor o agrega la siguiente coincidencia, `Alt+Click` agrega o quita un cursor y `Esc` vuelve a un solo cursor. Escribir, borrar, pegar y copiar/pegar afectan a todos los cursores y los cambios se sincronizan con el LSP mediante `didChange` incremental.
-- **Code Folding con Tree-sitter**: pliega funciones, `impl`, `struct`, `enum`, `match`, bloques `use` y bloques multilínea. Los controles `▾` / `▸` del gutter pliegan y despliegan directamente en la lista virtualizada `uniform_list`.
-- **Auto-pares** para `()`, `{}`, `[]`, `""` y `''` con salto sobre el cierre existente y envoltorio cuando hay selección activa. Incluye `Alt+↑` / `Alt+↓` para mover líneas, `Ctrl+Shift+D` para duplicar línea o selección y `Ctrl+/` para comentar o descomentar con `//`.
-- **Minimap lateral opcional** a la derecha del editor que refleja el documento y el viewport actual, con navegación por clic y arrastre. Se activa o desactiva en **Ver → Minimap** o en `config.toml`.
+RSTX separa la interfaz GPUI de los motores de edición, protocolos y herramientas. Los motores no dependen de GPUI y se pueden probar por separado.
 
-### Productividad LSP y Git
+```text
+rstx (ide-app)
+  ├─ app.rs / main.rs        ventana GPUI, recursos y arranque
+  └─ ide/
+       ├─ commands/          IdeCommand, dispatcher único y teclado
+       ├─ editor/            búfer, entrada, vista, overlays y folding
+       ├─ workspace/         sesión, pestañas, explorador y archivos
+       ├─ integrations/      LSP, DAP, Cargo y Git
+       ├─ terminal/          PTY, sesión y emulador VT100
+       ├─ config/            config.toml, migración y persistencia
+       └─ ui/                menús, modales, panel inferior y estado visual
+  │
+  ├─ ide-editor     Ropey, Tree-sitter, multi-cursor, folding, archivos binarios/grandes
+  ├─ ide-lsp        cliente JSON-RPC stdio, diagnósticos, WorkspaceEdit y símbolos
+  ├─ ide-dap        cliente DAP y adaptador de depuración
+  ├─ ide-cargo      ejecución de Cargo, parseo de salida y selección de binarios
+  ├─ ide-git        Git Gutter, blame y parseo de hunks
+  ├─ ide-theme      tema One Dark Pro e iconos SVG embebidos
+  ├─ ide-i18n       textos en español e inglés
+  └─ ide-toolchain  descarga y verificación de rust-analyzer y CodeLLDB
+```
 
-- **Code Actions / Quick Fixes** (`Ctrl+.`): consulta `textDocument/codeAction`, muestra un menú flotante anclado al cursor y aplica el `WorkspaceEdit` real (auto-import, rellenar `match`, correcciones de Clippy).
-- **Rename Symbol** (`F2`): usa `textDocument/prepareRename` y `textDocument/rename` con un campo flotante, y aplica el `WorkspaceEdit` de forma atómica en los búferes abiertos y en disco (con reversión si falla algún archivo).
-- **Format on Save** para archivos `.rs`: usa `textDocument/formatting` del LSP con respaldo a `rustfmt`, controlado por `format_on_save` (activado por defecto) en `config.toml` y en **Preferencias**.
-- **Git Gutter** calculado en segundo plano contra `HEAD` al abrir y guardar: indicadores discretos junto al número de línea (verde añadido, azul modificado, rojo eliminado) con `git2::Repository::diff_blobs` y parseo de hunks.
+El estado de la aplicación vive en `RustIde` (`ide-app`) y se agrupa por dominios (`editor`, `workspace`, `terminal`, `lsp`, `dap`, `cargo`, `git`, `ui`, `preferences`). Los motores devuelven datos y resultados; la capa `ide/` coordina la interfaz y las tareas asíncronas.
 
-### Navegación, paneles y terminal integrada
+## Responsabilidades de los crates
 
-- **Split View** (`Ctrl+\` o **Ver → Dividir editor**): divide el editor en dos paneles lado a lado con pestañas, foco visible y scroll independiente. El panel enfocado se intercambia con un clic.
-- **Terminal integrada** colapsable en el panel inferior (``Ctrl+` `` o **Ver → Terminal integrada**) usando `portable-pty` con el shell del usuario (`$SHELL`), iniciada en el directorio del workspace. Admite entrada de teclado, scrollback, limpieza básica de secuencias ANSI y redimensionado al cambiar el tamaño de la ventana.
-- **Command Palette** (`Ctrl+Shift+P`) con búsqueda fuzzy sobre todas las acciones del IDE y sus atajos (`command_shortcut`), incluidas las nuevas acciones de vistas, LSP, preferencias y configuración.
-- **Goto Symbol** (`Ctrl+R`) mediante `textDocument/documentSymbol` de rust-analyzer, con respaldo de símbolos Tree-sitter (`outline_symbols` en `ide-editor`) cuando el LSP no está disponible.
-- **Hot Exit**: al cerrar RSTX guarda en `~/.local/share/rstx/session.json` las pestañas abiertas, el estado del split, los cursores con su cursor principal, las posiciones de scroll y los borradores sin guardar. Al abrir `rstx` sin argumentos restaura todo automáticamente.
+| Crate | Responsabilidad |
+| --- | --- |
+| `ide-app` | Binario `rstx`, ventana GPUI, estado de la aplicación, comandos, UI, sesión, configuración y coordinación de integraciones. |
+| `ide-editor` | Búfer Ropey, edición multi-cursor, auto-pares, selección, deshacer/rehacer, archivos binarios y Modo Archivo Grande, sintaxis Tree-sitter para Rust y TOML, folding y detección de archivos. |
+| `ide-lsp` | Transporte JSON-RPC por stdio, cliente LSP, conversión de posiciones UTF-16, diagnósticos, completado, hover, definición, referencias, símbolos, correcciones rápidas, rename y aplicación transaccional de `WorkspaceEdit`. |
+| `ide-dap` | Protocolo DAP, framing de mensajes, peticiones de depuración y adaptador de prueba. |
+| `ide-cargo` | Ejecución de Cargo (ejecutar, probar, verificar, clippy, check), argumentos, parseo de diagnósticos y selección de binarios. |
+| `ide-git` | Parseo de estado, diffs y hunks para Git Gutter y atribución de líneas (blame). |
+| `ide-theme` | Tema oscuro, paleta y recursos SVG de iconos embebidos. |
+| `ide-i18n` | Catálogos de textos `es`/`en` con las mismas claves. |
+| `ide-toolchain` | Localización, descarga, extracción y verificación de herramientas externas (rust-analyzer y CodeLLDB). |
 
-### Configuración en vivo, CLI y empaquetado Linux
+## Estructura de directorios
 
-- **`~/.config/rstx/config.toml`**: se crea con valores por defecto al primer arranque y se recarga en vivo sin reiniciar (vigilancia por `mtime` cada 600 ms y recarga inmediata al guardar el archivo desde RSTX). Campos: `font_family`, `font_size`, `tab_size`, `language`, `theme`, `format_on_save`, `show_minimap` y `word_wrap`. La acción **Preferencias → Abrir config.toml** (también en la Command Palette) lo abre en el editor.
-- **Binario `rstx`** con CLI: `rstx` (restaura la sesión), `rstx .` (abre el directorio actual), `rstx archivo.rs` (abre el archivo en su workspace), `rstx --version` y `rstx --help`.
-- **Empaquetado Linux** en `packaging/linux/`: lanzador `rstx.desktop`, icono vectorial `rstx.svg` y scripts `install.sh` / `uninstall.sh`. `install.sh` compila en `--release` e instala el binario en `~/.local/bin/rstx`, el icono y el lanzador; con `--system` instala en `/usr/local/bin/rstx`. `uninstall.sh` elimina esos archivos.
+```text
+.
+├── Cargo.toml, Cargo.lock, rust-toolchain.toml
+├── crates/
+│   ├── ide-app/
+│   │   └── src/
+│   │       ├── main.rs, lib.rs, app.rs
+│   │       └── ide/
+│   │           ├── commands/{command,dispatcher,keyboard}.rs
+│   │           ├── config/{mod,persistence}.rs
+│   │           ├── editor/{mod,input,view,overlays,folding}.rs
+│   │           ├── integrations/{lsp,debug,cargo,git,cargo_output}.rs
+│   │           ├── terminal/{mod,session,emulator}.rs
+│   │           ├── ui/ (menú, modales, paneles, estado visual)
+│   │           ├── workspace/{mod,modales,archivos}.rs
+│   │           ├── workspace_edit.rs (envoltorio de aplicación)
+│   │           └── tests.rs
+│   ├── ide-editor/ (buffer, files, syntax, toml, tests)
+│   ├── ide-lsp/ (client, completion, conversion, diagnostics, protocol, transport, workspace_edit, tests)
+│   ├── ide-dap/, ide-cargo/, ide-git/, ide-theme/, ide-i18n/, ide-toolchain/
+├── packaging/linux/{install.sh,uninstall.sh,rstx.desktop,rstx.svg}
+├── .github/workflows/{ci.yml,cla.yml}
+├── CONTRIBUTING.md, CLA.md, LICENSE
+└── README.md
+```
 
-## Últimos cuatro cambios implementados
+## Módulos importantes de `ide-app`
 
-1. **Sincronización LSP incremental y cancelación de peticiones** (`8a1c56c`): en `initialize` se comprueba `capabilities.textDocumentSync`; si el servidor admite cambios incrementales (`change = 2`), `textDocument/didChange` envía solo el rango y el texto nuevos con posiciones UTF-16 calculadas desde `BufferChange`, y si no los admite o el cambio no tiene rango se envía el texto completo como respaldo. El `id` de la consulta al pasar el puntero, el autocompletado y las sugerencias en línea se guarda en vuelo para enviar `$/cancelRequest` antes de lanzar otra solicitud del mismo tipo o cuando cambia el documento o la posición. Las pruebas de `ide-lsp` verifican el payload JSON-RPC incremental y la cancelación.
-2. **Renderizado de líneas con `StyledText` y caché de líneas** (`9a2f5b0`): cada línea visible se dibuja con un único `gpui::StyledText` y un `Vec<TextRun>` por línea, en lugar de un `div()` por token. Los colores de Tree-sitter, Better Comments, la selección, las sugerencias en línea en su columna exacta, los diagnósticos y Git Blame se aplican en los tramos de texto. El cursor se dibuja como una superposición. Una caché acotada de 256 líneas guarda `SharedString` y `Vec<TextRun>` por `(buffer_version, line_index)` y se invalida al cambiar el búfer, el tema, el tamaño de fuente, la selección o las anotaciones.
-3. **Trabajo pesado fuera del hilo de interfaz y guardado atómico** (`9f9cbc4`): los archivos de más de 2.000 líneas o más de 100 KB reparsean Tree-sitter de forma incremental en segundo plano con una instantánea `Rope::clone()` O(1) y una versión del búfer; el `Arc<Tree>` solo se intercambia si la versión sigue vigente y los resultados viejos se descartan. La búsqueda global `Ctrl+Shift+F` usa `ignore::WalkParallel`, respeta `.gitignore`, omite `target/`, `.git/` y archivos de más de 2 MiB, se cancela con un `Arc<AtomicBool>` al cambiar la consulta o cerrar el modal y limita los resultados a 3000. `Save`, `Save As` y `Save All` escriben en `.nombre.rstx.tmp` en el mismo directorio, llaman a `sync_all()` y renombran con `std::fs::rename`; la conversión a texto, Taplo y `rustfmt` se ejecutan fuera del hilo de interfaz.
-4. **Detección de archivos binarios y Modo Archivo Grande** (`1aab269`): antes de cargar se inspecciona el tamaño y los primeros 8 KB con `ide_editor::inspect_file`. Los archivos con bytes nulos o UTF-8 inválido devuelven `InspectedFile::Binary` y se muestran en una pestaña ligera con el texto traducido de `binary.preview_unavailable`; no se permite editarlos ni sobrescribirlos al guardar. Los archivos de más de 5 MiB o con una línea de más de 10.000 caracteres se abren con `large_file_mode: true`, sin árbol de Tree-sitter, sin ajuste de línea, sin sugerencias en línea, sin consulta al pasar el puntero y sin `didOpen`/`didChange` hacia rust-analyzer, conservando edición con Ropey, desplazamiento con `uniform_list`, búsqueda y guardado. La barra de estado muestra el indicador traducido `editor.large_file` («Archivo grande» / «Large File»). `crates/ide-editor` incluye pruebas de binarios, archivos de más de 5 MiB y líneas minificadas; `ide-i18n` verifica que `en/ui.json` y `es/ui.json` tengan exactamente las mismas claves.
+- `app.rs` / `main.rs`: punto de entrada CLI (`rstx`, `rstx .`, `rstx archivo.rs`, `--version`, `--help`), creación de la ventana GPUI, carga de recursos, arranque de toolchain, LSP y escaneo inicial. Al cerrar, `Drop` cierra la terminal y guarda la sesión.
+- `ide/commands/`: `IdeCommand` define las acciones; `dispatcher.rs` es el único punto que las ejecuta; `keyboard.rs` mantiene la lista de atajos. Las entradas de menú y la Command Palette resuelven el mismo ID de comando.
+- `ide/editor/`: entrada de teclado y ratón, edición, selección, cursores múltiples, autocompletado, hover, diagnósticos, folding, vista de pestañas y Split View.
+- `ide/workspace/`: apertura de archivos, explorador, pestañas, restauración de sesión, apertura rápida, búsqueda global y cambios de recursos en pestañas abiertas.
+- `ide/integrations/`: actores y tareas de LSP, DAP, Cargo y Git. Las tareas dejan de enviarse o se cancelan cuando cambia el documento o la consulta.
+- `ide/terminal/`: crea el PTY de forma perezosa, reenvía bytes al emulador VT100 y garantiza el cierre y reaping del proceso hijo.
+- `ide/config/`: valores por defecto, lectura/escritura de `config.toml`, migración desde `settings.json` y recarga en vivo por sondeo de mtime.
+- `ide/ui/`: barra de menús nativa, modales, Command Palette, Goto Symbol, paneles y barra de estado.
 
-## Límites actuales de integración
+## Flujo de comandos
 
-El autocompletado LSP, la consulta al pasar el puntero, la navegación a definiciones con F12, las referencias con Shift+F12, el `workspace/applyEdit` de texto para archivos abiertos y cerrados del espacio de trabajo, las ediciones de texto de correcciones rápidas, los diagnósticos asíncronos en línea y el dibujo de sugerencias en línea en su columna exacta están conectados. Las ediciones de texto y las operaciones de recursos de archivo (crear, renombrar y borrar) se preparan dentro del espacio de trabajo; un lote fallido revierte los cambios previos en disco antes de actualizar los búferes abiertos. Los cambios de recursos actualizan el explorador y actualizan o cierran las pestañas afectadas. El inicio y la compilación DAP, los puntos de interrupción en el margen, los controles de ejecución, el resaltado del marco detenido, la pila de llamadas y las variables locales están conectados. CodeLLDB y rust-analyzer se instalan en segundo plano. La búsqueda global se ejecuta en una tarea en segundo plano con recorrido paralelo cancelable y al pulsar un resultado se abre la línea exacta. El panel de salida tiene vistas de Salida, Problemas y Depuración. Los archivos binarios no se cargan como texto corrupto y los archivos grandes usan el Modo Archivo Grande con funciones pesadas desactivadas. Taplo valida y formatea TOML; el autocompletado semántico y las acciones de código de TOML siguen pendientes. La barra de menús nativa controla las funciones del editor mediante un único despachador de acciones, y los proyectos recientes y las preferencias del usuario viven solo en el directorio de datos propio de la app.
+1. La entrada de teclado o un clic en un menú produce un `IdeCommand` o su ID.
+2. El dispatcher único busca el comando y lo ejecuta sobre `RustIde`.
+3. El comando modifica el estado del dominio correspondiente o lanza una tarea asíncrona (LSP, Git, Cargo, DAP, búsqueda, disco).
+4. Los resultados vuelven al hilo de interfaz mediante notificaciones/estado y se solicita repintado.
+5. La Command Palette y los menús consultan la misma definición de comandos y atajos.
 
-## Atajos
+## Gestión de estado
 
-- `Ctrl/Cmd+N`: archivo nuevo sin título
-- `Ctrl/Cmd+O`: diálogo para abrir archivo
-- `Ctrl/Cmd+S`: guardar
-- `Ctrl/Cmd+Shift+S`: guardar como
-- `Ctrl/Cmd+W`: cerrar archivo activo
-- `Ctrl/Cmd+Q`: salir
-- `Ctrl/Cmd+Z`: deshacer
-- `Ctrl/Cmd+Shift+Z` / `Ctrl/Cmd+Y`: rehacer
-- `Ctrl/Cmd+C`, `X`, `V`, `A`: portapapeles y seleccionar todo
-- `Ctrl/Cmd+/`: alternar comentario de línea
-- `Ctrl/Cmd+Shift+I`: formatear documento
-- `Ctrl/Cmd+L`: ampliar selección a la línea
-- `Ctrl/Cmd+D`: seleccionar la palabra o agregar la siguiente coincidencia (multi-cursor); `Esc` vuelve a un solo cursor; `Alt+Click` agrega o quita un cursor
-- `Ctrl/Cmd+B`: mostrar u ocultar barra lateral
-- `Ctrl/Cmd+J`: mostrar u ocultar panel inferior; ``Ctrl+` ``: abrir o cerrar la terminal integrada
-- `Ctrl/Cmd+\`: dividir el editor en dos paneles (Split View)
-- `F11`: alternar pantalla completa
-- `Ctrl/Cmd+F`: buscar; `Ctrl/Cmd+H`: reemplazar; `F3` / `Shift+F3`: buscar siguiente/anterior
-- `Ctrl/Cmd+P`: apertura rápida difusa
-- `Ctrl/Cmd+Shift+F`: búsqueda de texto en el espacio de trabajo
-- `Ctrl/Cmd+Shift+P`: paleta de comandos con búsqueda fuzzy sobre todas las acciones y atajos
-- `Ctrl/Cmd+R`: ir al símbolo (Goto Symbol vía LSP con respaldo Tree-sitter)
-- `Ctrl/Cmd+G`: ir a la línea; `Ctrl/Cmd+M`: saltar a la llave coincidente
-- `Ctrl/Cmd+Alt+P`: cambiar de proyecto / abrir carpeta
-- `Ctrl/Cmd+=` / `+`, `Ctrl/Cmd+-`, `Ctrl/Cmd+0`: aumentar, reducir y restablecer el tamaño de fuente
-- `Ctrl/Cmd+.`: pedir correcciones rápidas
-- `F2`: renombrar símbolo; `Ctrl/Cmd+.`: correcciones rápidas
-- `Alt+↑` / `Alt+↓`: mover la línea o selección arriba/abajo
-- `Ctrl/Cmd+Shift+D`: duplicar la línea o la selección
-- `Ctrl/Cmd+/`: comentar o descomentar con `//`
-- `F12`: ir a definición; `Shift+F12`: ir a referencia
-- Auto-pares: `(`, `{`, `[`, `"` y `'` insertan el par, saltan el cierre existente o envuelven la selección
-- En la terminal enfocada: escribe y pulsa `Esc` para liberar el foco; `Ctrl+J` alterna el panel
-- `Enter` / `Tab` / `Esc` y flechas: navegación de autocompletado y ventanas modales
-- Flechas, Inicio/Fin, selección con Shift, clic y arrastre: cursor y selección
-- `Ayuda → Atajos de teclado` en la barra de menús abre la referencia completa de atajos (incluidas las etiquetas estilo captura de pantalla que aparecen en cada menú).
+- `RustIde` es el propietario del estado. Los submódulos de dominio agrupan los campos y operaciones; no hay estado global mutable de la interfaz.
+- Los búferes abiertos, pestañas, cursores, borradores, scroll, Split View y diagnóstico viven en el estado del editor/workspace.
+- La terminal mantiene su sesión PTY y su emulador independientes del búfer del editor.
+- Las tareas pesadas se ejecutan fuera del hilo de UI. La sintaxis de archivos grandes se actualiza de forma incremental y solo se intercambia si la versión del búfer sigue vigente.
+- Al cerrar una pestaña se liberan búfer, árbol sintáctico, diagnósticos y cachés asociadas.
 
-## Requisitos y ejecución
+## Integración LSP y DAP
 
-Instala las bibliotecas del sistema indicadas en la [guía de instalación de GPUI](https://gpui.rs/docs/installation/). Rust/Cargo debe estar instalado para las acciones de Cargo. Se necesita acceso a la red para instalar rust-analyzer y consultar crates.io; el editor sigue disponible sin conexión. Si falla la instalación inicial, usa **Reintentar descarga** en la barra de estado. El actor LSP reintenta el inicio hasta que rust-analyzer está instalado; el reintento también inicia o actualiza el actor DAP después de descargar CodeLLDB.
+- **LSP:** `ide-lsp` habla JSON-RPC por stdio y soporta inicialización, apertura/cambio/cierre de documentos, sincronización incremental cuando el servidor la admite, completado, hover, definición, referencias, símbolos, sugerencias en línea, diagnósticos, correcciones rápidas, `prepareRename`/rename y `workspace/applyEdit`. Las peticiones obsoletas se cancelan con `$/cancelRequest`.
+- **rust-analyzer:** se localiza o descarga en segundo plano en el directorio de datos de la aplicación y se inicia en modo stdio. La app lo arranca, lo reinicia si es necesario y lo apaga al cerrar.
+- **DAP:** `ide-dap` implementa el framing y las peticiones del protocolo; `ide/integrations/debug.rs` coordina el inicio de la compilación, los puntos de interrupción, continuar, avanzar, entrar, salir, detener, pila de llamadas y variables. CodeLLDB se descarga en segundo plano para la plataforma compatible.
+- **Errores y recursos:** los fallos de servidor o adaptador se notifican en la interfaz; al salir se cierran los procesos hijos.
 
-El binario principal se llama `rstx`:
+## Aplicación transaccional de WorkspaceEdit
+
+`ide_lsp::apply_workspace_edit` aplica un `WorkspaceEdit` en orden:
+
+1. Valida que las rutas de recursos estén dentro de la raíz del workspace.
+2. Prepara los cambios de disco en archivos temporales y guarda copias de respaldo.
+3. Ejecuta la secuencia ordenada: creación de archivos, edición de archivos abiertos o cerrados, cadenas de renombrado y ediciones posteriores al renombrado.
+4. Mantiene sincronizados los búferes abiertos: un renombrado mueve el contenido sin dejar actualizaciones obsoletas; las ediciones siguientes se aplican al búfer renombrado.
+5. Si cualquier paso falla, revierte los cambios ya aplicados y restaura los archivos anteriores.
+6. Devuelve actualizaciones de texto para búferes abiertos y operaciones de recursos para que la app actualice pestañas y explorador.
+
+La app aplica primero las actualizaciones de recursos y después las de texto para evitar rutas obsoletas. Las pruebas cubren secuencias crear→editar, cadenas de renombrado, renombrado con edición posterior, rollback y orden de inserciones en la misma posición.
+
+## Terminal PTY y emulador VT
+
+- La terminal se abre de forma perezosa al mostrar el panel y usa `portable-pty`.
+- Un hilo lector reenvía la salida del PTY al emulador `vt100` y despierta la interfaz.
+- La entrada de teclado se envía a la sesión cuando la terminal tiene el foco; `Esc` libera el foco y `Ctrl+`` alterna el panel.
+- El emulador procesa colores ANSI, movimiento de cursor, borrado de pantalla, scroll y redimensionado.
+- Al cerrar la pestaña, la app o el proceso, `TerminalSession` termina el hijo y espera su reaping (incluido el caso de procesos que ignoran el cierre). Las pruebas verifican streaming de bytes y reaping del hijo.
+
+## Configuración y persistencia
+
+- **Configuración principal:** `~/.config/rstx/config.toml`. Se crea con valores por defecto y se recarga en vivo cuando cambia el archivo. Incluye tamaño de fuente, preferencias del editor, etc.
+- **Migración:** si existe el antiguo `settings.json` en el directorio de datos de la app, se migran una sola vez las claves nuevas sin sobrescribir valores ya presentes en `config.toml`. Un archivo corrupto no se destruye: se usa el respaldo en memoria.
+- **Sesión / Hot Exit:** `~/.local/share/rstx/session.json` guarda pestañas abiertas, borradores sin guardar, cursores, pestaña activa, Split View y posiciones de scroll. Al arrancar se restauran los borradores y cursores. El Split View se restaura solo si hay al menos dos pestañas (necesita un segundo panel).
+- **Recientes:** hasta 12 archivos o carpetas recientes en el directorio de datos de la app.
+- **Guardado:** escritura atómica con archivo temporal en el mismo directorio, `sync_all()` y `rename`. Los archivos binarios no se sobrescriben como texto.
+
+## Instalación y ejecución en Linux
+
+Requisitos de compilación en Debian/Ubuntu (los mismos que usa CI):
 
 ```sh
-cargo run --release --bin rstx -- /ruta/al/espacio_de_trabajo
-cargo run --release --bin rstx -- .
-cargo run --release --bin rstx -- src/main.rs
+sudo apt-get install -y --no-install-recommends \
+  build-essential pkg-config libwebkit2gtk-4.1-dev libxkbcommon-dev \
+  libxkbcommon-x11-dev libx11-dev libxcb1-dev libxcb-render0-dev \
+  libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libvulkan1 \
+  mesa-vulkan-drivers libssl-dev libfontconfig1-dev libfreetype-dev \
+  libasound2-dev clang python3
+```
+
+Compilar y ejecutar:
+
+```sh
+cargo build --release --bin rstx
+./target/release/rstx                 # restaura la última sesión
+./target/release/rstx .               # abre el directorio actual
+./target/release/rstx ruta/archivo.rs # abre un archivo en su workspace
+./target/release/rstx --version
+./target/release/rstx --help
+```
+
+Instalación local de usuario (sin root):
+
+```sh
+packaging/linux/install.sh
+# instala ~/.local/bin/rstx, lanzador .desktop e icono SVG
+packaging/linux/uninstall.sh
+```
+
+Instalación en el sistema (usa `sudo` para escribir en `/usr/local`):
+
+```sh
+packaging/linux/install.sh --system
+packaging/linux/uninstall.sh --system
+```
+
+Nota de compilación X11: si el sistema tiene `libxkbcommon-x11.so.0` pero falta el enlace de desarrollo `libxkbcommon-x11.so`, instala `libxkbcommon-x11-dev` o compila con la feature `x11`. Wayland es la plataforma prioritaria; la feature `x11` se usa para probar en X11/XWayland.
+
+## Desarrollo, pruebas y compilación
+
+```sh
+cargo fmt --all -- --check
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --release --bin rstx
 cargo run --release --bin rstx -- --version
 cargo run --release --bin rstx -- --help
 ```
 
-Uso del binario ya compilado (`target/release/rstx`):
+Prueba de integración con rust-analyzer real: crea un proyecto Cargo temporal, abre un documento, pide completado y hover, reinicia el servidor y lo apaga limpiamente. Se omite si no hay servidor:
 
 ```sh
-rstx                 # restaura la última sesión (Hot Exit)
-rstx .               # abre el directorio actual como workspace
-rstx archivo.rs      # abre el archivo en su workspace
-rstx --version       # muestra la versión
-rstx --help          # muestra la ayuda de la CLI
+RUST_ANALYZER_PATH="$HOME/.local/share/rustlangide/bin/rust-analyzer" \
+  cargo test -p ide-lsp --test real_rust_analyzer
 ```
 
-En Linux, Wayland está activado por defecto. Para X11, instala los archivos de desarrollo de `xkbcommon-x11` y ejecuta:
+La cobertura de pruebas del workspace incluye:
 
-```sh
-cargo run --release --bin rstx --features ide-app/x11 -- /ruta/al/espacio_de_trabajo
-```
+- `ide-app`: CLI, comandos/menús/atajos, round-trip de configuración, migración, sesión, búsqueda global cancelable, explorador, Command Palette, Goto Symbol, emulador de terminal, streaming y reaping del PTY, y edición de workspace.
+- `ide-editor`: Ropey y Unicode, multi-cursor y undo conjunto, auto-pares, acciones de línea, guardado atómico, archivos binarios/grandes, sintaxis incremental, folding, selección TOML.
+- `ide-lsp`: WorkspaceEdit ordenado y rollback, rename de búfer abierto, `prepareRename`, símbolos, inserción en la misma posición, protocolo falso de extremo a extremo, cierre inesperado del servidor y rust-analyzer real.
+- `ide-dap`, `ide-cargo`, `ide-git`, `ide-i18n`: framing y adaptador falso, argumentos/parseo de Cargo, hunks de Git y paridad de claves de idioma.
 
-## Configuración en vivo
+## CI y validaciones
 
-RSTX crea `~/.config/rstx/config.toml` al primer arranque y lo recarga solo al detectar cambios, sin reiniciar. También puedes abrirlo desde **Preferencias → Abrir config.toml** o desde la Command Palette; al guardarlo en RSTX se aplica de inmediato.
+`.github/workflows/ci.yml` se ejecuta en `push` a `main` y en Pull Requests:
 
-```toml
-# RSTX (Rust Text) configuration
-font_family = "DejaVu Sans Mono"
-font_size = 13.0
-tab_size = 4
-language = "es"
-theme = "one-dark-pro"
-format_on_save = true
-show_minimap = false
-word_wrap = false
-```
+1. Instala dependencias Linux (incluye `libxkbcommon-x11-dev`).
+2. Instala Rust estable con `rustfmt` y `clippy`.
+3. Ejecuta `cargo fmt --all -- --check`.
+4. Ejecuta `cargo test --workspace`.
+5. Ejecuta `cargo clippy --workspace --all-targets -- -D warnings`.
+6. Ejecuta `cargo build --release --bin rstx`.
 
-Campos admitidos:
+El workflow `.github/workflows/cla.yml` gestiona la firma del CLA en Pull Requests.
 
-- `font_family`: familia tipográfica del editor (por defecto la fuente monoespaciada embebida `DejaVu Sans Mono`).
-- `font_size`: tamaño de fuente en píxeles (9.0–32.0).
-- `tab_size`: número de espacios por tabulación (1–16); se usa al pulsar `Tab`, al formatear con LSP y en la barra de estado.
-- `language`: idioma de la interfaz, `"es"` o `"en"`.
-- `theme`: tema de la interfaz (actualmente `one-dark-pro`).
-- `format_on_save`: formatea automáticamente los `.rs` con LSP/`rustfmt` al guardar.
-- `show_minimap`: muestra u oculta el minimap lateral derecho.
-- `word_wrap`: activa o desactiva el ajuste de línea.
+## Atajos de teclado
 
-Los campos ausentes usan sus valores por defecto y un TOML inválido no bloquea el arranque. Los cambios hechos desde los menús o la Command Palette (minimap, ajuste de línea, formatear al guardar, idioma, tamaño de fuente) se escriben de vuelta en `config.toml`.
+- `Ctrl/Cmd+N`, `Ctrl/Cmd+O`, `Ctrl/Cmd+S`, `Ctrl/Cmd+Shift+S`, `Ctrl/Cmd+W`, `Ctrl/Cmd+Q`: archivo nuevo, abrir, guardar, guardar como, cerrar y salir.
+- `Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z` / `Ctrl/Cmd+Y`, `Ctrl/Cmd+C/X/V/A`: deshacer, rehacer, portapapeles y seleccionar todo.
+- `Ctrl/Cmd+/`: comentar o descomentar; `Ctrl/Cmd+Shift+I`: formatear documento.
+- `Ctrl/Cmd+D`: seleccionar siguiente coincidencia (multi-cursor); `Alt+Click`: añadir o quitar cursor; `Esc`: volver a un cursor.
+- `Ctrl/Cmd+B`, `Ctrl/Cmd+J`, ``Ctrl+` ``: barra lateral, panel inferior y terminal integrada.
+- `Ctrl/Cmd+\`: Split View.
+- `F11`: pantalla completa.
+- `Ctrl/Cmd+F`, `Ctrl/Cmd+H`, `F3` / `Shift+F3`: buscar, reemplazar, siguiente/anterior.
+- `Ctrl/Cmd+P`: apertura rápida; `Ctrl/Cmd+Shift+F`: buscar en archivos; `Ctrl/Cmd+Shift+P`: Command Palette.
+- `Ctrl/Cmd+R`: Goto Symbol; `Ctrl/Cmd+G`: ir a línea; `Ctrl/Cmd+M`: llave coincidente.
+- `Ctrl/Cmd+Alt+P`: cambiar de proyecto; `Ctrl/Cmd+=`, `Ctrl/Cmd+-`, `Ctrl/Cmd+0`: tamaño de fuente.
+- `Ctrl/Cmd+.`: correcciones rápidas; `F2`: renombrar símbolo.
+- `Alt+↑/↓`: mover línea o selección; `Ctrl/Cmd+Shift+D`: duplicar línea o selección.
+- `F12`: ir a definición; `Shift+F12`: ir a referencia.
+- `Enter`, `Tab`, `Esc` y flechas: navegación de autocompletado y modales. En la terminal enfocada, `Esc` libera el foco.
+- `Ayuda → Atajos de teclado` muestra la referencia completa en la app.
 
-## Instalación y empaquetado Linux
+## Limitaciones reales conocidas
 
-El directorio `packaging/linux/` contiene `rstx.desktop`, el icono `rstx.svg` y los scripts de instalación y desinstalación.
+- **Verificación gráfica en Wayland:** en esta máquina Debian GNOME Wayland la app arranca y crea sus procesos hijos (rust-analyzer, proc-macro-srv), pero la captura de pantalla del compositor fue denegada para el proceso de prueba, el portal de captura requiere confirmación interactiva y no hay herramientas Wayland de captura/entrada instaladas. La verificación visual e interactiva se realizó en X11 mediante XWayland.
+- **Entrada sintética X11/XIM:** con el servidor de entrada XIM/ibus de esta sesión, la automatización XTest duplicó eventos de teclado (texto y atajos repetidos). Es un artefacto del entorno de automatización; no se verificó con teclado físico real. Los flujos verificados con ratón/menús o con la entrada esperada se indican en el informe de la fase.
+- **Compilación X11 local:** requiere `libxkbcommon-x11-dev`; en un Debian sin el enlace de desarrollo se compiló usando un enlace temporal en `LIBRARY_PATH`. CI instala el paquete de desarrollo.
+- **TOML:** incluye validación y formato con Taplo; no hay autocompletado semántico ni acciones de código LSP para TOML.
+- **DAP:** la depuración real requiere CodeLLDB descargado (red) y un binario compilado; la automatización gráfica de todos los flujos de depuración no se ejecutó en esta fase. El protocolo y el adaptador falso están cubiertos por pruebas.
+- **Git Gutter:** el parseo de hunks/marcadores y el blame están implementados y probados; no se verificó visualmente cada marcador de margen en esta fase.
+- **Rendimiento y memoria:** no se midió RAM en repositorios grandes ni estrés de larga duración.
+- **Lenguajes:** el análisis sintáctico integrado y el LSP están orientados a Rust (más Tree-sitter/Taplo para TOML); otros lenguajes se abren como texto plano.
 
-Instalación para el usuario actual (sin permisos de administrador):
+## Contribuir y mantener
 
-```sh
-packaging/linux/install.sh
-```
-
-Esto compila `cargo build --release --bin rstx` e instala:
-
-- `~/.local/bin/rstx`
-- `~/.local/share/applications/rstx.desktop`
-- `~/.local/share/icons/hicolor/scalable/apps/rstx.svg`
-
-Asegúrate de tener `~/.local/bin` en `PATH` para ejecutar `rstx` desde cualquier terminal; el lanzador también aparece en el menú de aplicaciones del escritorio como **RSTX**.
-
-Instalación global en `/usr/local` (pide permisos de administrador si hace falta):
-
-```sh
-packaging/linux/install.sh --system
-```
-
-Instala en `/usr/local/bin/rstx`, `/usr/local/share/applications/rstx.desktop` y `/usr/local/share/icons/hicolor/scalable/apps/rstx.svg`.
-
-Desinstalación:
-
-```sh
-packaging/linux/uninstall.sh            # elimina ~/.local/...
-packaging/linux/uninstall.sh --system   # elimina /usr/local/...
-```
-
-
-## Rendimiento y memoria
-
-Optimizaciones aplicadas en `ide-app`, `ide-editor`, `ide-lsp` y el perfil de compilación de versión final:
-
-- **Resaltado por rango visible:** `SyntaxDocument` conserva el árbol completo de Tree-sitter actualizado de forma incremental. `highlight_byte_range` y `highlight_line_range` usan `QueryCursor::set_byte_range` y recortan los spans al rango pedido. El documento no almacena spans de todo el archivo. Los comentarios de bloque, las cadenas literales sin procesar y Better Comments se colorean correctamente aunque crucen el inicio o el fin del área visible.
-- **Reparseo de Tree-sitter en segundo plano:** los archivos de más de 2.000 líneas o más de 100 KB se parsean con Tree-sitter en una tarea en segundo plano. El trabajo pesado usa una instantánea `Rope::clone()` (O(1) en Ropey) y una versión del búfer; al terminar, el `Arc<Tree>` se intercambia en el documento solo si esa versión sigue vigente y se descartan los resultados obsoletos. Los archivos pequeños se actualizan de forma síncrona y la lectura inicial también parsea fuera del hilo de interfaz.
-- **Búsqueda global paralela y cancelable:** `Ctrl+Shift+F` recorre el espacio de trabajo con `ignore::WalkParallel`, respeta `.gitignore` y omite `target/`, `.git/` y archivos de más de 2 MiB. Un `Arc<AtomicBool>` cancela la búsqueda anterior al cambiar el texto o cerrar el modal antes de lanzar la nueva, y la búsqueda se detiene al alcanzar 3000 resultados.
-- **Guardado atómico en disco:** `Save`, `Save As` y `Save All` escriben primero en un archivo temporal `.nombre.rstx.tmp` del mismo directorio, llaman a `sync_all()` y renombran sobre el destino final con `std::fs::rename`. La conversión del búfer a texto, el formato Taplo y `rustfmt` se ejecutan fuera del hilo de interfaz, y los archivos temporales se eliminan si ocurre un error.
-- **Modo seguro para archivos grandes o binarios:** `inspect_file` lee el tamaño y los primeros 8 KB antes de cargar. Los binarios (bytes nulos o UTF-8 inválido) usan una pestaña ligera traducida y no se editan ni se guardan. Los archivos de más de 5 MiB o con líneas de más de 10.000 caracteres activan `large_file_mode`: se omite el árbol de Tree-sitter, se desactivan ajuste de línea, sugerencias en línea, hover, Git Blame y `didOpen`/`didChange`, se limpian diagnósticos y anotaciones de esa pestaña y se conserva el búfer Ropey con edición, desplazamiento `uniform_list`, búsqueda y guardado. La barra de estado muestra el indicador traducido `editor.large_file`.
-- **Renderizado de líneas con `StyledText`:** cada línea visible se dibuja con un único `StyledText` y un `Vec<TextRun>` que aplica los colores de Tree-sitter, Better Comments, selección, sugerencias en línea, diagnósticos y Git Blame, en lugar de crear un `div()` por cada token. Las sugerencias en línea se insertan en su columna exacta y el cursor se dibuja como una superposición. Una caché acotada de 256 líneas guarda el `SharedString` y los `TextRun` por `(buffer_version, line_index)` y se invalida al cambiar el búfer, el tema, el tamaño de fuente, la selección o las sugerencias y diagnósticos.
-- **Caché del área visible:** cada `OpenDocument` guarda `(revision, line_range, spans)` del último rango resaltado. Al renderizar se pide el rango visible con un margen de ±50 líneas y solo se recalcula si cambia la revisión del búfer o si el rango visible sale de la caché.
-- **Consulta al pasar el puntero:** se ignora la misma posición `(línea, columna)`, se aplica un retardo de 150 ms y se cachean el Markdown y su traducción. `render()` no vuelve a procesar el contenido.
-- **Sugerencias en línea:** retardo de 150 ms para el rango visible con un margen de 20 líneas. Las ventanas repetidas se fusionan y cancelan para evitar peticiones en bucle. Al desactivar la preferencia se limpian las ventanas pendientes.
-- **Sincronización incremental:** en `initialize` se verifica `capabilities.textDocumentSync`. Si el servidor admite cambios incrementales (`change = 2`), `textDocument/didChange` envía solo `{ range, text }` con posiciones UTF-16 calculadas desde `BufferChange`; si no los admite o el cambio no tiene rango, se envía el texto completo como respaldo.
-- **Cancelación de peticiones:** se guarda el `id` en vuelo de la consulta al pasar el puntero, el autocompletado y las sugerencias en línea. Antes de lanzar una nueva solicitud del mismo tipo, o cuando cambia el documento o la posición, se envía `$/cancelRequest` con el `id` anterior.
-- **Cierre y limpieza:** al cerrar una pestaña se envía `textDocument/didClose` a `rust-analyzer` y se liberan el búfer, la sintaxis, los diagnósticos, las sugerencias en línea y las cachés.
-- **rust-analyzer:** `initializationOptions` limita la caché LRU a 64 entradas.
-- **Perfil de compilación de versión final:** `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` y `panic = "abort"`.
-
-Las pruebas de `ide-editor` cubren la detección de archivos binarios por bytes nulos o UTF-8 inválido, archivos de más de 5 MiB, líneas minificadas de más de 10.000 caracteres, el guardado atómico sin `.tmp` huérfanos, el parseo en segundo plano, el rango pedido en un archivo grande, el recorte de comentarios multilínea y cadenas literales sin procesar que cruzan el área visible, el multi-cursor con fusión, el code folding Tree-sitter, los auto-pares, las acciones de línea, la restauración de cursores y los símbolos de outline con respaldo Tree-sitter. Las pruebas de `ide-lsp` cubren `WorkspaceEdit`, `prepareRename`, `documentSymbol` y el formato LSP; las de `ide-git` cubren el parseo de hunks y los marcadores del Git Gutter. Las pruebas de `ide-app` cubren la búsqueda global con `.gitignore`, la omisión de archivos grandes, la cancelación, el explorador, el round-trip de Hot Exit (`session.json`), el filtrado fuzzy de la Command Palette y sus atajos, el filtrado de Goto Symbol, la limpieza de ANSI de la terminal, la creación/recarga/round-trip de `config.toml` y el parseo de argumentos CLI (`rstx .`, `rstx archivo.rs`, `--version`, `--help`). Las pruebas de `ide-i18n` verifican que `en/ui.json` y `es/ui.json` tengan exactamente las mismas claves.
-
-## Crates del espacio de trabajo
-
-`ide-app`, `ide-editor`, `ide-lsp`, `ide-dap`, `ide-cargo`, `ide-git`, `ide-theme`, `ide-i18n` e `ide-toolchain` separan la interfaz, la edición, los protocolos, las herramientas, los textos y los recursos.
-
-## Validación
-
-```sh
-cargo fmt --all
-cargo test --workspace
-cargo clippy --workspace -- -D warnings
-cargo build --release --bin rstx
-rstx --version
-rstx --help
-```
-
-Para ejecutar la prueba de integración real de autocompletado y consulta al pasar el puntero de rust-analyzer contra el proyecto local `intro_lab`:
-
-```sh
-RUST_ANALYZER_PATH="$HOME/.local/share/rustlangide/bin/rust-analyzer" cargo test -p ide-lsp --test real_rust_analyzer
-```
-
-Los recursos SVG de Material Icon Theme conservan su licencia MIT en `crates/ide-theme/assets/icons/LICENSE-MATERIAL-ICON-THEME.txt`.
+1. Lee [CONTRIBUTING.md](CONTRIBUTING.md) y firma el [CLA.md](CLA.md) antes de un Pull Request.
+2. Mantén la separación UI/motores: la lógica nueva debe ir en el crate de motor correspondiente o en un submódulo de dominio de `ide-app`; no añadas estado global.
+3. Añade comandos como `IdeCommand` y regístralos en el dispatcher/menú/atajos; no dupliques lógica entre menú y paleta.
+4. Añade pruebas unitarias o de integración en el crate afectado y ejecuta formato, tests, Clippy y build release.
+5. No incluyas rutas personales, binarios descargados ni secretos en el repositorio.
 
 ## Licencia
 
-**RSTX** *(Rust Text)* se distribuye bajo la licencia **GNU General Public License v3.0 o posterior (`GPL-3.0-or-later`)**. Consulta el texto completo en [LICENSE](LICENSE).
+**RSTX** se distribuye bajo **GNU General Public License v3.0 o posterior (`GPL-3.0-or-later`)**. Consulta [LICENSE](LICENSE). Para uso propietario sin obligaciones de copyleft, contacta con el mantenedor (`Grabiel-z`) para una licencia comercial.
 
-- **Uso personal y comercial en el trabajo:** gratuito bajo los términos de GNU GPL-3.0-or-later.
-- **Licencia comercial / propietarios:** si deseas integrar, redistribuir o empaquetar RSTX dentro de productos cerrados o propietarios sin las obligaciones de copyleft de la GPLv3, contacta con el mantenedor (`Grabiel-z`) para obtener una licencia comercial.
-
-## Contribuciones
-
-Las contribuciones son bienvenidas. Antes de abrir un Pull Request, revisa la guía en [CONTRIBUTING.md](CONTRIBUTING.md) y el acuerdo de licencia para contribuidores en [CLA.md](CLA.md).
-
-## Pendientes conocidos
-
-Esta sección enumera las brechas de implementación conocidas al 22 de diciembre de 2026. Las comprobaciones de compilación y pruebas no equivalen a una prueba manual de todos los flujos gráficos.
-
-### LSP y edición
-
-- [x] Taplo está embebido para validación sintáctica y formato de TOML al guardar. Falta conectarlo como servidor para autocompletado semántico y acciones de código; para Rust se usa `rust-analyzer`.
-- [x] Aplicar `workspace/applyEdit` de texto y operaciones de recursos (crear, renombrar, borrar) con reversión en disco; el servidor simulado verifica archivos creados, movidos, eliminados y restauración tras fallo. La interfaz actualiza pestañas y árbol del espacio de trabajo.
-- [ ] Extender el plan transaccional para secuencias dependientes del orden (por ejemplo, crear un archivo y editarlo o encadenar varios renombres en un mismo `documentChanges`).
-- [x] Los fragmentos de código conservan las paradas de tabulación, seleccionan marcadores de posición y avanzan con `Tab` / `Shift+Tab` hasta `$0`; los rangos usan índices de caracteres para soportar Unicode.
-- [x] Mostrar la consulta al pasar el puntero; las peticiones anteriores se descartan cuando el puntero cambia de posición.
-- [x] Las sugerencias en línea se solicitan por un comando LSP separado del autocompletado, se actualizan sobre las líneas visibles y se dibujan en su columna LSP exacta (no al final de la línea); **Preferencias → Alternar sugerencias en línea** las habilita o deshabilita.
-- [x] `textDocument/references` está implementado en el cliente LSP y conectado a **Ir → Ir a referencia** / `Shift+F12` (abre la primera referencia encontrada).
-- [ ] El servidor simulado cubre inicialización, `didOpen`, `didChange`, autocompletado, `workspace/applyEdit` y apagado; la prueba real cubre reinicio, autocompletado recuperado y consulta al pasar el puntero. Aún falta una prueba de solicitudes LSP simultáneas y una prueba de `textDocument/references`; la salida inesperada del servidor tiene una prueba dedicada.
-
-### Interfaz y menús
-
-- [x] Barra de menús nativa de 27 px sobre las pestañas con `div()` de GPUI, los diez menús de Sublime, submenús «Abrir reciente» y «Fuente», atajos en gris, separadores, marcas de verificación y cierre con clic fuera o `Esc`. El espacio libre usa `WindowControlArea::Drag` y los controles `-`, `□`, `×` llaman a `stop_propagation()`.
-- [x] Diálogos nativos con `rfd`, recientes persistidos en `<data_dir>/recent.json`, ajustes en `<data_dir>/settings.json`, y ventanas modales de estado de la cadena de herramientas, atajos de teclado y Acerca de RSTX.
-- [x] Explorador con orden natural (`ejercicio_1.rs` … `ejercicio_10.rs`), botón `+` para archivo nuevo y botón `☰` en la barra de estado para mostrar u ocultar la barra lateral (`Ctrl+B`).
-- [ ] Verificar visualmente e interactuar con todos los menús, submenús, atajos, diálogos nativos y ventanas modales en Wayland y X11. El arranque en Wayland se comprobó sin errores, pero la sesión no permite inspección visual de la ventana.
-
-### Cadena de herramientas y dependencias
-
-- [x] Añadir expiración de un día a la caché de crates.io y cubrir `dev-dependencies`, `build-dependencies`, `workspace.dependencies` y tablas específicas por objetivo; una copia cacheada obsoleta queda disponible sin red.
-- [x] Probar descarga interrumpida y limpieza de `.part`, extracción de gzip/VSIX corruptos, permisos ejecutables, rechazo de rutas maliciosas y reversión si falla la activación de CodeLLDB.
-- [ ] Añadir prueba HTTP de extremo a extremo para descarga y actualización de una instalación previa ante fallos reales de red.
-- [ ] Ampliar la matriz de plataformas de CodeLLDB (incluido Windows ARM64 cuando haya una versión publicada compatible) y probar los nombres de recursos contra versiones publicadas reales.
-
-### Cargo, búsqueda y editor
-
-- [ ] Probar visualmente la salida en vivo, la navegación de problemas, el guardado con rustfmt, la selección, el portapapeles y el desplazamiento en Linux Wayland y X11. La app puede ejecutarse en Wayland; la automatización disponible en esta sesión no expone la ventana para captura o interacción visual.
-- [ ] Verificar visualmente en Wayland y X11 el rediseño completo estilo Sublime: barra de menús y controles de ventana, barra de pestañas con botón `+`, altura, cierre de pestañas, panel inferior, etiqueta del explorador y botón de cierre. La fuente DejaVu Sans Mono está embebida.
-- [x] Calcular el resaltado de sintaxis solo para el rango visible con una caché del área visible de ±50 líneas, consultas Tree-sitter por rango de bytes y pruebas de recorte de comentarios multilínea y cadenas literales sin procesar.
-- [x] Cachear el Markdown de la consulta al pasar el puntero y su traducción con un retardo de 150 ms, aplicar un retardo de 150 ms a las sugerencias en línea y liberar el estado al cerrar pestañas mediante `textDocument/didClose`.
-- [x] Enviar `textDocument/didChange` incremental por rango con posiciones UTF-16 y respaldo automático a texto completo, y cancelar peticiones obsoletas con `$/cancelRequest`. Las pruebas unitarias de `ide-lsp` verifican el payload JSON-RPC incremental y el envío de la cancelación.
-- [ ] Volver a medir RAM y CPU en un archivo de estrés de ~100,000 líneas después de la caché del área visible. La medición anterior, previa a este cambio, dio ~352 MB de memoria residente para `ide-app` y ~957 MB para `rust-analyzer` tras indexar.
-- [x] Limitar búsquedas globales a 3000 resultados y omitir archivos mayores a 2 MiB con recorrido paralelo y cancelación inmediata al cambiar la consulta o cerrar el modal.
-- [x] Reparsear archivos grandes de Tree-sitter en segundo plano con instantánea de `Rope`, versión de búfer y descarte de resultados obsoletos.
-- [x] Guardar de forma atómica con archivo temporal, `sync_all()` y `rename`, con pruebas de contenido preservado y ausencia de `.tmp` huérfanos.
-- [x] Detectar archivos binarios por bytes nulos o UTF-8 inválido y mostrar una pestaña informativa traducida; detectar archivos de más de 5 MiB o líneas de más de 10.000 caracteres y activar el Modo Archivo Grande.
-- [x] Probar en `ide-editor` la detección de binarios, archivos de más de 5 MiB y líneas minificadas de más de 10.000 caracteres, y verificar la paridad de claves entre `en/ui.json` y `es/ui.json`.
-- [ ] Verificar visualmente en Wayland y X11 la pestaña de archivo binario, el indicador «Archivo grande» y el Modo Archivo Grande.
-- [x] Hacer que el autocompletado de rutas respete `.gitignore` y excluya `target/` y `.git/`.
-- [ ] Añadir pruebas de integración de interfaz para `workspace/applyEdit`, guardado/formato en disco y acciones de Cargo de extremo a extremo. El cliente LSP ya prueba una solicitud `workspace/applyEdit` que cambia un búfer abierto y un archivo cerrado; hay además una prueba de transacción de varios archivos en disco.
-
-### Edición avanzada, paneles y configuración
-
-- [x] Multi-cursor real con fusión de cursores, `Ctrl+D`, `Alt+Click`, `Esc`, edición/borrado/portapapeles en todos los cursores y sincronización con el LSP.
-- [x] Code Folding con Tree-sitter, controles en el gutter y plegado en `uniform_list`; auto-pares con salto y envoltorio, `Alt+↑`/`Alt+↓`, `Ctrl+Shift+D` y `Ctrl+/`; minimap lateral con navegación; pruebas unitarias en `ide-editor`.
-- [x] Code Actions/Quick Fixes (`Ctrl+.`) con menú flotante y `WorkspaceEdit`; Rename Symbol (`F2`) atómico; Format on Save LSP con respaldo `rustfmt`; Git Gutter contra `HEAD`; pruebas de `WorkspaceEdit` y hunks.
-- [x] Split View, terminal integrada con `portable-pty` y limpieza ANSI, Command Palette fuzzy con atajos, Goto Symbol LSP/Tree-sitter y Hot Exit con borradores, cursores, scroll y split.
-- [x] `config.toml` en `~/.config/rstx/` con creación por defecto, apertura en RSTX, recarga en vivo y persistencia desde menús; binario `rstx` con CLI; empaquetado Linux con `.desktop`, icono y scripts de instalación/desinstalación.
-- [ ] Verificar visualmente en Wayland y X11 la terminal PTY, el Split View, la Command Palette, Goto Symbol, el minimap, el Git Gutter, el menú flotante de correcciones rápidas, el campo de Rename y la recarga en vivo de `config.toml`. Las pruebas unitarias y la compilación no sustituyen esa comprobación manual.
-
-### Depurador y Git
-
-- [ ] Permitir seleccionar el binario/objetivo, argumentos, variables de entorno y directorio de trabajo del lanzamiento DAP. Actualmente se toma el primer ejecutable publicado por `cargo build` y se usan argumentos vacíos.
-- [x] Añadir prueba de protocolo DAP contra un adaptador simulado: tramado, evento detenido/terminado, puntos de interrupción, avance paso a paso y desconexión.
-- [ ] Verificar CodeLLDB y la navegación visual de puntos de interrupción y pila en un espacio de trabajo real; la compilación no demuestra que el adaptador funcione con todos los binarios Rust.
-- [x] Añadir una prueba de atribución de líneas en un repositorio Git temporal y comprobar autor y resumen de la confirmación.
+Los recursos SVG de Material Icon Theme conservan su licencia MIT en `crates/ide-theme/assets/icons/LICENSE-MATERIAL-ICON-THEME.txt`.

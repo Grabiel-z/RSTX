@@ -1,0 +1,110 @@
+use super::*;
+
+pub(crate) fn status_bar(ide: &RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
+    let location = ide.active_document().map_or_else(
+        || {
+            format!(
+                "{} 1, {} 1",
+                ide.preferences.i18n.t("status.ln"),
+                ide.preferences.i18n.t("status.col")
+            )
+        },
+        |tab| {
+            let rope = tab.buffer.text();
+            let cursor = tab.buffer.cursor().min(rope.len_chars());
+            let line = rope.char_to_line(cursor);
+            let line_start = rope.line_to_char(line);
+            format!(
+                "{} {}, {} {}",
+                ide.preferences.i18n.t("status.ln"),
+                line + 1,
+                ide.preferences.i18n.t("status.col"),
+                cursor.saturating_sub(line_start) + 1
+            )
+        },
+    );
+    let ra = if ide.language.lsp_sender.is_some() {
+        ide.preferences.i18n.t("status.ra_ready").to_owned()
+    } else if ide.build.tool_status.contains("Downloading") {
+        ide.preferences.i18n.t("status.ra_downloading").to_owned()
+    } else {
+        ide.preferences.i18n.t("status.ra_offline").to_owned()
+    };
+    let lldb = if ide.debugger.debug_sender.is_some() {
+        ide.preferences.i18n.t("status.lldb_ready").to_owned()
+    } else {
+        ide.preferences.i18n.t("status.lldb_offline").to_owned()
+    };
+    let language_label = match ide
+        .active_document()
+        .map(|tab| SourceLanguage::from_path(&tab.path))
+    {
+        Some(SourceLanguage::Rust) => "Rust".to_owned(),
+        Some(SourceLanguage::Toml) => "TOML".to_owned(),
+        _ => ide.preferences.i18n.t("status.plain_text").to_owned(),
+    };
+    div()
+        .h(px(22.))
+        .px_3()
+        .flex()
+        .items_center()
+        .gap_4()
+        .bg(rgb(0x21252b))
+        .text_xs()
+        .text_color(rgb(0xd7dae0))
+        .child(
+            div()
+                .id("status-sidebar-toggle")
+                .mr_1()
+                .px_1()
+                .cursor_pointer()
+                .text_color(rgb(0x7f8793))
+                .hover(|style| style.text_color(rgb(0xd7dae0)))
+                .child("☰")
+                .on_click(cx.listener(|ide, _, _, cx| {
+                    ide.execute_command(IdeCommand::ToggleSidebar, None, cx);
+                })),
+        )
+        .child(location)
+        .child(ra)
+        .child(lldb)
+        .child(
+            div()
+                .id("retry-tool-download")
+                .px_1()
+                .text_size(px(11.))
+                .cursor_pointer()
+                .text_color(rgb(0xe5c07b))
+                .child(if ide.build.tool_error {
+                    ide.preferences.i18n.t("status.retry_download").to_owned()
+                } else {
+                    String::new()
+                })
+                .on_click(cx.listener(|ide, _, _, cx| {
+                    ide.execute_command(IdeCommand::RetryDownloads, None, cx);
+                })),
+        )
+        .child(
+            if ide.active_document().is_some_and(|tab| tab.large_file_mode) {
+                div()
+                    .px_1()
+                    .rounded(px(3.))
+                    .bg(rgb(0x3e4451))
+                    .text_color(rgb(0xe5c07b))
+                    .child(ide.preferences.i18n.t("editor.large_file").to_owned())
+                    .into_any_element()
+            } else {
+                div().into_any_element()
+            },
+        )
+        .child(div().flex_1())
+        .child(format!(
+            "{}{}   UTF-8   {}",
+            ide.preferences
+                .i18n
+                .t("status.spaces")
+                .trim_end_matches(|character: char| character.is_ascii_digit()),
+            ide.preferences.tab_size,
+            language_label
+        ))
+}

@@ -2,8 +2,6 @@ use std::{path::PathBuf, time::Duration};
 
 use ide_lsp::{LspClient, Position, file_uri};
 
-const PROJECT: &str = "/home/grabiel/rust-learning/intro_lab";
-
 fn rust_analyzer() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("RUST_ANALYZER_PATH") {
         return Some(path.into());
@@ -21,29 +19,28 @@ fn rust_analyzer() -> Option<PathBuf> {
 }
 
 #[tokio::test]
-async fn real_rust_analyzer_completes_in_intro_lab() {
-    let project = PathBuf::from(PROJECT);
-    if !project.join("Cargo.toml").is_file() {
-        eprintln!("skipping real rust-analyzer check: {PROJECT} is not present");
-        return;
-    }
+async fn real_rust_analyzer_completes_in_a_temporary_project() {
     let Some(server) = rust_analyzer() else {
         eprintln!(
             "skipping real rust-analyzer check: set RUST_ANALYZER_PATH or install rust-analyzer in PATH"
         );
         return;
     };
-    let path = project.join("src/bin/ejercicio_20.rs");
-    assert!(
-        path.is_file(),
-        "expected test document at {}",
-        path.display()
-    );
-    let uri = file_uri(&path).expect("real file path should form an LSP file URI");
+    let project = tempfile::tempdir().expect("temporary project");
+    let project = project.path();
+    std::fs::create_dir_all(project.join("src")).expect("project source directory");
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = 'rstx-real-lsp-check'\nversion = '0.1.0'\nedition = '2021'\n",
+    )
+    .expect("manifest");
+    let path = project.join("src/main.rs");
     let source = "fn main() { let value = String::new(); value. }\n";
-    let mut client = LspClient::spawn(&server, &project)
+    std::fs::write(&path, source).expect("document");
+    let uri = file_uri(&path).expect("real file path should form an LSP file URI");
+    let mut client = LspClient::spawn(&server, project)
         .await
-        .expect("rust-analyzer should initialize against intro_lab");
+        .expect("rust-analyzer should initialize against the temporary project");
     client
         .did_open(&uri, "rust", 1, source)
         .await
@@ -56,6 +53,11 @@ async fn real_rust_analyzer_completes_in_intro_lab() {
     let completion_offset =
         source.find("value.").expect("completion target exists") + "value.".len();
     let position = Position::new(0, source[..completion_offset].encode_utf16().count() as u32);
+    let has_string_method = |items: &[ide_lsp::CompletionEntry]| {
+        items
+            .iter()
+            .any(|item| item.label.contains("len") || item.label.contains("to_string"))
+    };
     let mut items = Vec::new();
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -65,18 +67,12 @@ async fn real_rust_analyzer_completes_in_intro_lab() {
             .expect("completion request should succeed")
             .map(|response| ide_lsp::completion_entries(Some(response)))
             .unwrap_or_default();
-        if !items.is_empty() {
+        if has_string_method(&items) {
             break;
         }
     }
     assert!(
-        !items.is_empty(),
-        "rust-analyzer returned no completion items for value. in intro_lab"
-    );
-    assert!(
-        items
-            .iter()
-            .any(|item| item.label.contains("len") || item.label.contains("to_string")),
+        has_string_method(&items),
         "expected String methods; got {:?}",
         items.iter().map(|item| &item.label).collect::<Vec<_>>()
     );
@@ -93,7 +89,7 @@ async fn real_rust_analyzer_completes_in_intro_lab() {
         "rust-analyzer should return hover content for String"
     );
     client
-        .restart(&server, &project)
+        .restart(&server, project)
         .await
         .expect("rust-analyzer should restart cleanly");
     client
@@ -104,7 +100,7 @@ async fn real_rust_analyzer_completes_in_intro_lab() {
         source.find("value.").expect("completion target exists") + "value.".len();
     let position = Position::new(0, source[..completion_offset].encode_utf16().count() as u32);
     let mut restarted_items = Vec::new();
-    for _ in 0..20 {
+    for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(500)).await;
         restarted_items = client
             .completion(&uri, position)
@@ -112,13 +108,17 @@ async fn real_rust_analyzer_completes_in_intro_lab() {
             .expect("completion should work after restart")
             .map(|response| ide_lsp::completion_entries(Some(response)))
             .unwrap_or_default();
-        if !restarted_items.is_empty() {
+        if has_string_method(&restarted_items) {
             break;
         }
     }
     assert!(
-        !restarted_items.is_empty(),
-        "completion should recover after restart"
+        has_string_method(&restarted_items),
+        "completion should recover after restart; got {:?}",
+        restarted_items
+            .iter()
+            .map(|item| &item.label)
+            .collect::<Vec<_>>()
     );
     client
         .shutdown()

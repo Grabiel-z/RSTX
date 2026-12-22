@@ -1,0 +1,107 @@
+use super::*;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MenuId {
+    File,
+    Edit,
+    Selection,
+    Find,
+    View,
+    Goto,
+    Tools,
+    Project,
+    Preferences,
+    Help,
+}
+
+impl MenuId {
+    pub(crate) fn label(self, i18n: &I18n) -> &str {
+        i18n.t(match self {
+            MenuId::File => "menu.file",
+            MenuId::Edit => "menu.edit",
+            MenuId::Selection => "menu.selection",
+            MenuId::Find => "menu.find",
+            MenuId::View => "menu.view",
+            MenuId::Goto => "menu.goto",
+            MenuId::Tools => "menu.tools",
+            MenuId::Project => "menu.project",
+            MenuId::Preferences => "menu.preferences",
+            MenuId::Help => "menu.help",
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum MenuAction {
+    Named(&'static str),
+    OpenRecent(usize),
+}
+
+pub(crate) const MENU_IDS: &[MenuId] = &[
+    MenuId::File,
+    MenuId::Edit,
+    MenuId::Selection,
+    MenuId::Find,
+    MenuId::View,
+    MenuId::Goto,
+    MenuId::Tools,
+    MenuId::Project,
+    MenuId::Preferences,
+    MenuId::Help,
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Modal {
+    QuickOpen,
+    Find,
+    Search,
+    Replace,
+    Commands,
+    GotoSymbol,
+    GotoLine,
+    Status,
+    Shortcuts,
+    About,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum PanelTab {
+    #[default]
+    Output,
+    Problems,
+    Debug,
+    Terminal,
+}
+
+/// UI-only state: modals, menus, panels, layout flags and status message.
+pub(crate) struct UiState {
+    pub(crate) modal: Option<Modal>,
+    pub(crate) query: String,
+    pub(crate) command_index: usize,
+    pub(crate) modal_lines: Vec<String>,
+    pub(crate) open_menu: Option<MenuId>,
+    pub(crate) open_submenu: Option<&'static str>,
+    pub(crate) sidebar_open: bool,
+    pub(crate) status_bar_open: bool,
+    pub(crate) panel_open: bool,
+    pub(crate) panel_tab: PanelTab,
+    pub(crate) status: String,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            modal: None,
+            query: String::new(),
+            command_index: 0,
+            modal_lines: Vec::new(),
+            open_menu: None,
+            open_submenu: None,
+            sidebar_open: true,
+            status_bar_open: true,
+            panel_open: false,
+            panel_tab: PanelTab::Output,
+            status: "Loading workspace…".to_owned(),
+        }
+    }
+}
