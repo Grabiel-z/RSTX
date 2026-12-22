@@ -30,17 +30,70 @@ struct TreeEntry {
     is_dir: bool,
 }
 
+const HIGHLIGHT_CACHE_MARGIN_LINES: usize = 50;
+
+struct HighlightCache {
+    revision: u64,
+    line_range: Range<usize>,
+    spans: Vec<SyntaxSpan>,
+}
+
 struct OpenDocument {
     path: PathBuf,
     buffer: EditorBuffer,
     syntax: SyntaxDocument,
     revision: u64,
+    highlight_cache: HighlightCache,
 }
 
 impl OpenDocument {
+    fn new(path: PathBuf, buffer: EditorBuffer, syntax: SyntaxDocument) -> Self {
+        Self {
+            path,
+            buffer,
+            syntax,
+            revision: 0,
+            highlight_cache: HighlightCache {
+                revision: 0,
+                line_range: 0..0,
+                spans: Vec::new(),
+            },
+        }
+    }
+
     fn update_syntax(&mut self, old: &str, new: &str, change: &BufferChange) {
         self.syntax.update(old, new, change);
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn highlight_spans(&mut self, visible_range: Range<usize>) -> Vec<SyntaxSpan> {
+        let line_count = self.buffer.line_count();
+        if visible_range.start >= visible_range.end || line_count == 0 {
+            return Vec::new();
+        }
+        let cache_start = visible_range
+            .start
+            .min(line_count)
+            .saturating_sub(HIGHLIGHT_CACHE_MARGIN_LINES);
+        let cache_end = visible_range
+            .end
+            .min(line_count)
+            .saturating_add(HIGHLIGHT_CACHE_MARGIN_LINES)
+            .min(line_count);
+        let cache_is_valid = self.highlight_cache.revision == self.revision
+            && self.highlight_cache.line_range.start <= cache_start
+            && self.highlight_cache.line_range.end >= cache_end;
+        if !cache_is_valid {
+            let spans = self
+                .syntax
+                .highlight_line_range(&self.buffer, cache_start..cache_end);
+            self.highlight_cache = HighlightCache {
+                revision: self.revision,
+                line_range: cache_start..cache_end,
+                spans,
+            };
+        }
+        self.highlight_cache.spans.clone()
     }
 }
 
@@ -713,12 +766,11 @@ impl RustIde {
                     let language = SourceLanguage::from_path(&path);
                     match SyntaxDocument::new(language, &text) {
                         Ok(syntax) => {
-                            ide.tabs.push(OpenDocument {
-                                path: path.clone(),
-                                buffer: EditorBuffer::new(&text),
+                            ide.tabs.push(OpenDocument::new(
+                                path.clone(),
+                                EditorBuffer::new(&text),
                                 syntax,
-                                revision: 0,
-                            });
+                            ));
                             if path.file_name().is_some_and(|name| name == "Cargo.toml") {
                                 ide.load_dependency_status(&path, &text, cx);
                             }
@@ -761,6 +813,12 @@ impl RustIde {
 
     fn active_document_mut(&mut self) -> Option<&mut OpenDocument> {
         self.active.and_then(|index| self.tabs.get_mut(index))
+    }
+
+    fn visible_syntax_spans(&mut self, range: Range<usize>) -> Vec<SyntaxSpan> {
+        self.active_document_mut()
+            .map(|tab| tab.highlight_spans(range))
+            .unwrap_or_default()
     }
 
     fn save_active(&mut self, cx: &mut Context<Self>) {
@@ -2665,12 +2723,8 @@ impl RustIde {
         let path = self.root.join(&name);
         match SyntaxDocument::new(SourceLanguage::PlainText, "") {
             Ok(syntax) => {
-                self.tabs.push(OpenDocument {
-                    path,
-                    buffer: EditorBuffer::new(""),
-                    syntax,
-                    revision: 0,
-                });
+                self.tabs
+                    .push(OpenDocument::new(path, EditorBuffer::new(""), syntax));
                 self.active = Some(self.tabs.len() - 1);
                 self.status = format!("New file {name}");
                 self.modal = None;
@@ -5852,22 +5906,14 @@ fn editor_area(
                             color,
                         ));
                     }
+                    let spans = ide.visible_syntax_spans(range.clone());
+                    let Some(tab) = ide.active_document() else {
+                        return Vec::new();
+                    };
+                    let rope = tab.buffer.text();
                     let font_size = ide.font_size;
                     let line_height = (font_size * 1.7).round();
                     let len_chars = rope.len_chars();
-                    let last_line = tab.buffer.line_count().saturating_sub(1);
-                    let spans = if range.start < range.end {
-                        let first_visible = range.start.min(last_line);
-                        let last_visible = range.end.saturating_sub(1).min(last_line);
-                        let start_byte = rope.line_to_byte(first_visible);
-                        let end_char = (rope.line_to_char(last_visible)
-                            + rope.line(last_visible).len_chars())
-                        .min(len_chars);
-                        let end_byte = rope.char_to_byte(end_char);
-                        tab.syntax.spans_in_rope_range(rope, start_byte..end_byte)
-                    } else {
-                        Vec::new()
-                    };
                     let selection = tab.buffer.selection().map(|range| {
                         rope.char_to_byte(range.start.min(len_chars))
                             ..rope.char_to_byte(range.end.min(len_chars))
