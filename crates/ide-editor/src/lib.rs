@@ -1,5 +1,5 @@
 use std::fmt;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::Arc;
 use std::{ops::Range, path::Path};
 
@@ -9,6 +9,58 @@ use tree_sitter::{Language, Parser, Point, Query, QueryCursor, StreamingIterator
 
 const BACKGROUND_PARSE_LINE_THRESHOLD: usize = 2_000;
 const BACKGROUND_PARSE_BYTE_THRESHOLD: usize = 100 * 1024;
+pub const BINARY_SNIFF_BYTES: usize = 8 * 1024;
+pub const LARGE_FILE_BYTES: u64 = 5 * 1024 * 1024;
+pub const LARGE_LINE_CHARS: usize = 10_000;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InspectedFile {
+    Text { text: String, large_file_mode: bool },
+    Binary,
+}
+
+pub fn is_binary_prefix(prefix: &[u8]) -> bool {
+    if prefix.contains(&0) {
+        return true;
+    }
+    match std::str::from_utf8(prefix) {
+        Ok(_) => false,
+        Err(error) => error.error_len().is_some(),
+    }
+}
+
+pub fn has_long_line(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.chars().count() > LARGE_LINE_CHARS)
+}
+
+pub fn large_file_mode(size: u64, text: &str) -> bool {
+    size > LARGE_FILE_BYTES || has_long_line(text)
+}
+
+pub fn inspect_file(path: &Path) -> std::io::Result<InspectedFile> {
+    let size = std::fs::metadata(path)?.len();
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(BINARY_SNIFF_BYTES as u64)
+        .read_to_end(&mut bytes)?;
+    if is_binary_prefix(&bytes) {
+        return Ok(InspectedFile::Binary);
+    }
+    file.read_to_end(&mut bytes)?;
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(InspectedFile::Binary);
+    };
+    if text.contains('\0') {
+        return Ok(InspectedFile::Binary);
+    }
+    let large_file_mode = large_file_mode(size, &text);
+    Ok(InspectedFile::Text {
+        text,
+        large_file_mode,
+    })
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TomlSyntaxError {
@@ -641,7 +693,9 @@ fn comment_kind(comment: &str) -> TokenKind {
 #[cfg(test)]
 mod tests {
     use super::{
-        EditorBuffer, SourceLanguage, SyntaxDocument, TokenKind, format_toml, validate_toml,
+        EditorBuffer, InspectedFile, LARGE_FILE_BYTES, LARGE_LINE_CHARS, SourceLanguage,
+        SyntaxDocument, TokenKind, format_toml, inspect_file, is_binary_prefix, large_file_mode,
+        validate_toml,
     };
     use std::path::Path;
 
@@ -730,6 +784,86 @@ mod tests {
         assert!(background.spans(after).iter().any(|span| {
             span.kind == TokenKind::Function && &after[span.range.clone()] == "bravo"
         }));
+    }
+
+    #[test]
+    fn detects_binary_files_from_prefix_or_invalid_utf8() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is after Unix epoch")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("rustlangide-binary-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create test directory");
+        let nul_path = dir.join("nul.bin");
+        std::fs::write(&nul_path, b"abc\0def").expect("write nul file");
+        assert_eq!(
+            inspect_file(&nul_path).expect("inspect nul file"),
+            InspectedFile::Binary
+        );
+        let invalid_path = dir.join("invalid.bin");
+        std::fs::write(&invalid_path, [0xff, 0xfe, 0xfd]).expect("write invalid utf8 file");
+        assert_eq!(
+            inspect_file(&invalid_path).expect("inspect invalid file"),
+            InspectedFile::Binary
+        );
+        assert!(is_binary_prefix(b"hello\0world"));
+        assert!(!is_binary_prefix("hola🦀".as_bytes()));
+        assert!(!is_binary_prefix(&[b'a', 0xc3]));
+        std::fs::remove_dir_all(dir).expect("remove test directory");
+    }
+
+    #[test]
+    fn detects_large_files_and_minified_lines() {
+        use std::io::Write;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is after Unix epoch")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("rustlangide-large-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create test directory");
+        let long_line = "x".repeat(LARGE_LINE_CHARS + 1);
+        assert!(large_file_mode(10, &long_line));
+        assert!(!large_file_mode(10, &"x".repeat(LARGE_LINE_CHARS)));
+        assert!(large_file_mode(LARGE_FILE_BYTES + 1, "small"));
+        assert!(!large_file_mode(LARGE_FILE_BYTES, "small"));
+        let minified_path = dir.join("minified.js");
+        std::fs::write(&minified_path, &long_line).expect("write minified file");
+        assert_eq!(
+            inspect_file(&minified_path).expect("inspect minified file"),
+            InspectedFile::Text {
+                text: long_line,
+                large_file_mode: true,
+            }
+        );
+        let large_path = dir.join("large.txt");
+        let mut file = std::fs::File::create(&large_path).expect("create large file");
+        let chunk = vec![b'a'; 64 * 1024];
+        let mut remaining = LARGE_FILE_BYTES + 1;
+        while remaining > 0 {
+            let take = remaining.min(chunk.len() as u64) as usize;
+            file.write_all(&chunk[..take]).expect("write large file");
+            remaining -= take as u64;
+        }
+        drop(file);
+        match inspect_file(&large_path).expect("inspect large file") {
+            InspectedFile::Text {
+                large_file_mode, ..
+            } => assert!(large_file_mode),
+            InspectedFile::Binary => panic!("large text file was classified as binary"),
+        }
+        let small_path = dir.join("small.rs");
+        std::fs::write(&small_path, "fn main() {}\n").expect("write small file");
+        assert_eq!(
+            inspect_file(&small_path).expect("inspect small file"),
+            InspectedFile::Text {
+                text: "fn main() {}\n".to_owned(),
+                large_file_mode: false,
+            }
+        );
+        std::fs::remove_dir_all(dir).expect("remove test directory");
     }
 
     #[test]

@@ -113,12 +113,20 @@ struct OpenDocument {
     syntax_version: u64,
     pending_syntax_edits: Vec<ide_editor::InputEdit>,
     syntax_pending: bool,
+    binary: bool,
+    large_file_mode: bool,
     highlight_cache: HighlightCache,
     last_lsp_change: Option<(ide_lsp::Range, String)>,
 }
 
 impl OpenDocument {
-    fn new(path: PathBuf, buffer: EditorBuffer, syntax: SyntaxDocument) -> Self {
+    fn new(
+        path: PathBuf,
+        buffer: EditorBuffer,
+        syntax: SyntaxDocument,
+        binary: bool,
+        large_file_mode: bool,
+    ) -> Self {
         Self {
             path,
             buffer,
@@ -127,6 +135,8 @@ impl OpenDocument {
             syntax_version: 0,
             pending_syntax_edits: Vec::new(),
             syntax_pending: false,
+            binary,
+            large_file_mode,
             highlight_cache: HighlightCache {
                 revision: 0,
                 line_range: 0..0,
@@ -136,11 +146,21 @@ impl OpenDocument {
         }
     }
 
+    fn safe_mode(&self) -> bool {
+        self.binary || self.large_file_mode
+    }
+
+    fn lsp_enabled(&self) -> bool {
+        !self.safe_mode()
+    }
+
     fn record_edit(&mut self, old_rope: &Rope, change: &BufferChange) -> bool {
         self.revision = self.revision.wrapping_add(1);
         let new_rope = self.buffer.text().clone();
         let edit = ide_editor::input_edit_for_change(old_rope, &new_rope, change);
-        self.last_lsp_change = Some(lsp_change_for_ropes(old_rope, &new_rope, change));
+        self.last_lsp_change = self
+            .lsp_enabled()
+            .then(|| lsp_change_for_ropes(old_rope, &new_rope, change));
         let should_background = self.syntax.has_tree()
             && (ide_editor::should_parse_in_background(&new_rope)
                 || self.syntax_pending
@@ -161,6 +181,9 @@ impl OpenDocument {
     }
 
     fn highlight_spans(&mut self, visible_range: Range<usize>) -> Vec<SyntaxSpan> {
+        if self.safe_mode() {
+            return Vec::new();
+        }
         let line_count = self.buffer.line_count();
         if visible_range.start >= visible_range.end || line_count == 0 {
             return Vec::new();
@@ -890,6 +913,17 @@ impl RustIde {
                 self.inlay_generation = self.inlay_generation.wrapping_add(1);
             }
             self.active = Some(index);
+            if self.tabs.get(index).is_some_and(|tab| tab.large_file_mode) {
+                self.word_wrap = false;
+            }
+            if self.tabs.get(index).is_some_and(OpenDocument::safe_mode) {
+                self.line_blame = None;
+                self.set_hover_text(None);
+                self.hover_anchor = None;
+                self.completions.clear();
+                self.path_completions.clear();
+                self.quick_fixes.clear();
+            }
             if let Some((pending, line)) = self.pending_line.take()
                 && pending == path
                 && let Some(tab) = self.tabs.get_mut(index)
@@ -908,47 +942,97 @@ impl RustIde {
             path.file_name().unwrap_or_default().to_string_lossy()
         );
         let read_path = path.clone();
-        let language = SourceLanguage::from_path(&path);
-        let read = cx.background_spawn(async move {
-            let text = std::fs::read_to_string(&read_path)?;
-            let syntax = SyntaxDocument::new(language, &text).map_err(|error| error.to_string());
-            Ok::<_, std::io::Error>((text, syntax))
-        });
+        let read = cx.background_spawn(async move { ide_editor::inspect_file(&read_path) });
         cx.spawn(async move |this, cx| {
             let result = read.await;
             this.update(cx, |ide, cx| match result {
-                Ok((text, Ok(syntax))) => {
+                Ok(ide_editor::InspectedFile::Binary) => {
+                    let Ok(syntax) = SyntaxDocument::new(SourceLanguage::PlainText, "") else {
+                        ide.status = "Syntax parser error".to_owned();
+                        return;
+                    };
                     ide.tabs.push(OpenDocument::new(
                         path.clone(),
-                        EditorBuffer::new(&text),
+                        EditorBuffer::new(""),
                         syntax,
+                        true,
+                        false,
                     ));
-                    if path.file_name().is_some_and(|name| name == "Cargo.toml") {
-                        ide.load_dependency_status(&path, &text, cx);
-                    }
-                    if let Some(sender) = &ide.lsp_sender {
-                        let _ = sender.send(LspCommand::Open {
-                            path: path.clone(),
-                            text: text.clone(),
-                        });
-                    }
                     ide.active = Some(ide.tabs.len() - 1);
-                    if let Some((pending, line)) = ide.pending_line.take()
-                        && pending == path
-                        && let Some(tab) = ide.tabs.last_mut()
-                    {
-                        let position = tab
-                            .buffer
-                            .text()
-                            .line_to_char(line.min(tab.buffer.line_count() - 1));
-                        tab.buffer.move_cursor(position, false);
-                    }
-                    ide.status = format!(
-                        "Opened {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    );
+                    ide.pending_line = None;
+                    ide.word_wrap = false;
+                    ide.line_blame = None;
+                    ide.set_hover_text(None);
+                    ide.hover_anchor = None;
+                    ide.completions.clear();
+                    ide.path_completions.clear();
+                    ide.quick_fixes.clear();
+                    ide.status = ide.i18n.t("binary.preview_unavailable").to_owned();
                 }
-                Ok((_, Err(error))) => ide.status = format!("Syntax parser error: {error}"),
+                Ok(ide_editor::InspectedFile::Text {
+                    text,
+                    large_file_mode,
+                }) => {
+                    let language = if large_file_mode {
+                        SourceLanguage::PlainText
+                    } else {
+                        SourceLanguage::from_path(&path)
+                    };
+                    let syntax =
+                        SyntaxDocument::new(language, if large_file_mode { "" } else { &text });
+                    match syntax {
+                        Ok(syntax) => {
+                            ide.tabs.push(OpenDocument::new(
+                                path.clone(),
+                                EditorBuffer::new(&text),
+                                syntax,
+                                false,
+                                large_file_mode,
+                            ));
+                            if !large_file_mode
+                                && path.file_name().is_some_and(|name| name == "Cargo.toml")
+                            {
+                                ide.load_dependency_status(&path, &text, cx);
+                            }
+                            if !large_file_mode && let Some(sender) = &ide.lsp_sender {
+                                let _ = sender.send(LspCommand::Open {
+                                    path: path.clone(),
+                                    text: text.clone(),
+                                });
+                            }
+                            ide.active = Some(ide.tabs.len() - 1);
+                            ide.line_blame = None;
+                            ide.set_hover_text(None);
+                            ide.hover_anchor = None;
+                            if large_file_mode {
+                                ide.word_wrap = false;
+                                ide.cancel_lsp_request(LspRequestKind::Hover);
+                                ide.cancel_lsp_request(LspRequestKind::Completion);
+                                ide.cancel_lsp_request(LspRequestKind::InlayHints);
+                                ide.hover_generation = ide.hover_generation.wrapping_add(1);
+                                ide.inlay_generation = ide.inlay_generation.wrapping_add(1);
+                                ide.completions.clear();
+                                ide.path_completions.clear();
+                                ide.quick_fixes.clear();
+                            }
+                            if let Some((pending, line)) = ide.pending_line.take()
+                                && pending == path
+                                && let Some(tab) = ide.tabs.last_mut()
+                            {
+                                let position = tab
+                                    .buffer
+                                    .text()
+                                    .line_to_char(line.min(tab.buffer.line_count() - 1));
+                                tab.buffer.move_cursor(position, false);
+                            }
+                            ide.status = format!(
+                                "Opened {}",
+                                path.file_name().unwrap_or_default().to_string_lossy()
+                            );
+                        }
+                        Err(error) => ide.status = format!("Syntax parser error: {error}"),
+                    }
+                }
                 Err(error) => ide.status = format!("Could not open {}: {error}", path.display()),
             })
             .ok();
@@ -965,6 +1049,10 @@ impl RustIde {
         self.active.and_then(|index| self.tabs.get_mut(index))
     }
 
+    fn active_safe_mode(&self) -> bool {
+        self.active_document().is_some_and(OpenDocument::safe_mode)
+    }
+
     fn visible_syntax_spans(&mut self, range: Range<usize>) -> Vec<SyntaxSpan> {
         self.active_document_mut()
             .map(|tab| tab.highlight_spans(range))
@@ -972,6 +1060,10 @@ impl RustIde {
     }
 
     fn save_active(&mut self, cx: &mut Context<Self>) {
+        if self.active_document().is_some_and(|tab| tab.binary) {
+            self.status = self.i18n.t("binary.preview_unavailable").to_owned();
+            return;
+        }
         let Some(tab) = self.active_document() else {
             return;
         };
@@ -1154,6 +1246,7 @@ impl RustIde {
         let opened = self
             .tabs
             .iter()
+            .filter(|tab| tab.lsp_enabled())
             .map(|tab| (tab.path.clone(), tab.buffer.to_string()))
             .collect::<Vec<_>>();
         for (path, text) in opened {
@@ -1467,6 +1560,7 @@ impl RustIde {
                         let documents = ide
                             .tabs
                             .iter()
+                            .filter(|tab| tab.lsp_enabled())
                             .map(|tab| (tab.path.clone(), tab.buffer.to_string()))
                             .collect();
                         let restarted = ide.lsp_sender.as_ref().is_some_and(|sender| {
@@ -1506,6 +1600,7 @@ impl RustIde {
         let documents = self
             .tabs
             .iter()
+            .filter(|tab| tab.lsp_enabled())
             .map(|tab| (tab.path.clone(), tab.buffer.to_string()))
             .collect();
         if sender.send(LspCommand::Restart { documents }).is_ok() {
@@ -1866,6 +1961,9 @@ impl RustIde {
         let Some(index) = self.active else {
             return;
         };
+        if self.tabs.get(index).is_none_or(|tab| tab.binary) {
+            return;
+        }
         let (old_rope, change) = {
             let Some(tab) = self.tabs.get_mut(index) else {
                 return;
@@ -1881,6 +1979,9 @@ impl RustIde {
         let Some(index) = self.active else {
             return;
         };
+        if self.tabs.get(index).is_none_or(|tab| tab.binary) {
+            return;
+        }
         let edit = {
             let Some(tab) = self.tabs.get_mut(index) else {
                 return;
@@ -1925,6 +2026,11 @@ impl RustIde {
     }
 
     fn sync_lsp(&mut self, cx: &mut Context<Self>, request_completion: bool, text_changed: bool) {
+        if self.active_document().is_some_and(|tab| !tab.lsp_enabled()) {
+            self.completions.clear();
+            self.path_completions.clear();
+            return;
+        }
         let (path, cursor, position, pending_change, fallback_text) = {
             let Some(tab) = self.active_document_mut() else {
                 return;
@@ -2045,6 +2151,9 @@ impl RustIde {
         let Some(tab) = self.tabs.iter().find(|tab| tab.path == path) else {
             return;
         };
+        if !tab.lsp_enabled() {
+            return;
+        }
         let last_line = tab.buffer.line_count().saturating_sub(1) as u32;
         let mut start_line = start
             .line
@@ -2159,6 +2268,9 @@ impl RustIde {
         let Some(tab) = self.active_document() else {
             return;
         };
+        if !tab.lsp_enabled() {
+            return;
+        }
         let path = tab.path.clone();
         let position = cursor_lsp_position(&tab.buffer);
         let Some(sender) = self.lsp_sender.clone() else {
@@ -2183,6 +2295,9 @@ impl RustIde {
         let Some(tab) = self.active_document() else {
             return;
         };
+        if !tab.lsp_enabled() {
+            return;
+        }
         let path = tab.path.clone();
         let position = cursor_lsp_position(&tab.buffer);
         let Some(sender) = self.lsp_sender.clone() else {
@@ -2214,6 +2329,9 @@ impl RustIde {
         let Some(tab) = self.active_document() else {
             return;
         };
+        if !tab.lsp_enabled() {
+            return;
+        }
         let path = tab.path.clone();
         let position = cursor_lsp_position(&tab.buffer);
         let diagnostics = self
@@ -2256,6 +2374,9 @@ impl RustIde {
         let Some(tab) = self.active_document() else {
             return;
         };
+        if !tab.lsp_enabled() {
+            return;
+        }
         let path = tab.path.clone();
         let position = cursor_lsp_position(&tab.buffer);
         self.request_hover_at(path, position.line, position.character, cx);
@@ -2284,6 +2405,13 @@ impl RustIde {
         character: u32,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .tabs
+            .iter()
+            .any(|tab| tab.path == path && !tab.lsp_enabled())
+        {
+            return;
+        }
         if self.last_hover_position.as_ref() == Some(&(path.clone(), line, character)) {
             return;
         }
@@ -2302,6 +2430,13 @@ impl RustIde {
         character: u32,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .tabs
+            .iter()
+            .any(|tab| tab.path == path && !tab.lsp_enabled())
+        {
+            return;
+        }
         let position = (path, line, character);
         if self.last_hover_position.as_ref() == Some(&position) {
             return;
@@ -2345,6 +2480,13 @@ impl RustIde {
         generation: u64,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .tabs
+            .iter()
+            .any(|tab| tab.path == path && !tab.lsp_enabled())
+        {
+            return;
+        }
         let position = ide_lsp::Position::new(line, character);
         let Some(sender) = self.lsp_sender.clone() else {
             return;
@@ -2378,6 +2520,9 @@ impl RustIde {
         let Some(tab) = self.active_document() else {
             return;
         };
+        if tab.safe_mode() {
+            return;
+        }
         let path = tab.path.clone();
         let workspace = self.root.clone();
         let blame_path = path.clone();
@@ -2457,6 +2602,9 @@ impl RustIde {
     }
 
     fn apply_quick_fix(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.active_document().is_some_and(OpenDocument::safe_mode) {
+            return;
+        }
         let Some(fix) = self.quick_fixes.get(index).cloned() else {
             return;
         };
@@ -2519,6 +2667,9 @@ impl RustIde {
                     let mut changed_documents = Vec::new();
                     for (path, edits) in open_edits {
                         if let Some(index) = ide.tabs.iter().position(|tab| tab.path == path) {
+                            if ide.tabs[index].safe_mode() {
+                                continue;
+                            }
                             let old_rope = ide.tabs[index].buffer.text().clone();
                             let new = apply_text_edits(&old_rope.to_string(), &edits);
                             let chars = ide.tabs[index].buffer.text().len_chars();
@@ -2657,6 +2808,9 @@ impl RustIde {
         let Some(index) = self.active else {
             return;
         };
+        if self.tabs.get(index).is_none_or(|tab| tab.binary) {
+            return;
+        }
         let edit = {
             let Some(tab) = self.tabs.get_mut(index) else {
                 return;
@@ -2943,13 +3097,17 @@ impl RustIde {
                     let Some(tab) = self.tabs.get_mut(index) else {
                         return;
                     };
-                    let cursor = tab.buffer.cursor();
-                    if cursor < tab.buffer.text().len_chars() {
-                        let old_rope = tab.buffer.text().clone();
-                        let change = tab.buffer.replace(cursor..cursor + 1, "");
-                        Some((old_rope, change))
-                    } else {
+                    if tab.binary {
                         None
+                    } else {
+                        let cursor = tab.buffer.cursor();
+                        if cursor < tab.buffer.text().len_chars() {
+                            let old_rope = tab.buffer.text().clone();
+                            let change = tab.buffer.replace(cursor..cursor + 1, "");
+                            Some((old_rope, change))
+                        } else {
+                            None
+                        }
                     }
                 };
                 if let Some((old_rope, change)) = edit {
@@ -3084,8 +3242,13 @@ impl RustIde {
         let path = self.root.join(&name);
         match SyntaxDocument::new(SourceLanguage::PlainText, "") {
             Ok(syntax) => {
-                self.tabs
-                    .push(OpenDocument::new(path, EditorBuffer::new(""), syntax));
+                self.tabs.push(OpenDocument::new(
+                    path,
+                    EditorBuffer::new(""),
+                    syntax,
+                    false,
+                    false,
+                ));
                 self.active = Some(self.tabs.len() - 1);
                 self.status = format!("New file {name}");
                 self.cancel_search();
@@ -3120,6 +3283,10 @@ impl RustIde {
     }
 
     fn save_active_as(&mut self, cx: &mut Context<Self>) {
+        if self.active_document().is_some_and(|tab| tab.binary) {
+            self.status = self.i18n.t("binary.preview_unavailable").to_owned();
+            return;
+        }
         let Some(tab) = self.active_document() else {
             return;
         };
@@ -3143,7 +3310,7 @@ impl RustIde {
             .tabs
             .iter()
             .enumerate()
-            .filter(|(_, tab)| tab.buffer.is_modified())
+            .filter(|(_, tab)| tab.buffer.is_modified() && !tab.binary)
             .map(|(index, tab)| {
                 (
                     index,
@@ -3298,6 +3465,9 @@ impl RustIde {
     }
 
     fn revert_active_tab(&mut self, cx: &mut Context<Self>) {
+        if self.active_document().is_some_and(|tab| tab.binary) {
+            return;
+        }
         let Some(path) = self.active_document().map(|tab| tab.path.clone()) else {
             return;
         };
@@ -3327,6 +3497,9 @@ impl RustIde {
         let Some(index) = self.active else {
             return;
         };
+        if self.tabs.get(index).is_none_or(|tab| tab.binary) {
+            return;
+        }
         let (old_rope, old, start_line, end_line) = {
             let Some(tab) = self.tabs.get(index) else {
                 return;
@@ -3734,7 +3907,9 @@ impl RustIde {
                 cx.notify();
             }
             "view.word_wrap" => {
-                self.word_wrap = !self.word_wrap;
+                if !self.active_safe_mode() {
+                    self.word_wrap = !self.word_wrap;
+                }
                 cx.notify();
             }
             "view.fullscreen" => {
@@ -5648,7 +5823,7 @@ fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
                 "",
                 "view.word_wrap",
                 true,
-                Some(ide.word_wrap),
+                Some(ide.word_wrap && !ide.active_safe_mode()),
             ),
             menu_entry(t("view.fullscreen"), "F11", "view.fullscreen", true, None),
         ],
@@ -6290,7 +6465,30 @@ fn editor_area(
         .border_b_1()
         .border_color(rgb(0x181a1f));
     area = area.child(tab_bar);
-    if let Some(tab) = ide.active_document() {
+    let active_binary = ide.active_document().filter(|tab| tab.binary).map(|tab| {
+        (
+            ide.i18n.t("binary.preview_unavailable").to_owned(),
+            tab.path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        )
+    });
+    if let Some((message, file_name)) = active_binary {
+        area = area.child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .text_color(rgb(0x7f8793))
+                .child(div().text_size(px(14.)).child(message))
+                .child(div().text_xs().text_color(rgb(0x636d83)).child(file_name)),
+        );
+    } else if let Some(tab) = ide.active_document() {
         let line_count = tab.buffer.line_count();
         area = area.child(
             uniform_list(
@@ -6328,37 +6526,41 @@ fn editor_area(
                         .filter(|(path, _)| path == &active_path)
                         .map(|(_, line)| *line);
                     let rope = tab.buffer.text();
-                    let mut diagnostics = ide
-                        .lsp_diagnostics
-                        .iter()
-                        .filter(|(path, _)| path == &tab.path)
-                        .flat_map(|(_, diagnostics)| {
-                            diagnostics.iter().map(|diagnostic| {
-                                let color = match diagnostic.severity {
-                                    Some(severity)
-                                        if severity == ide_lsp::DiagnosticSeverity::ERROR =>
-                                    {
-                                        0xe06c75
-                                    }
-                                    Some(severity)
-                                        if severity == ide_lsp::DiagnosticSeverity::WARNING =>
-                                    {
-                                        0xe5c07b
-                                    }
-                                    _ => 0x61afef,
-                                };
-                                (
-                                    diagnostic.range.start.line as usize,
-                                    localized_diagnostic(&ide.i18n, diagnostic),
-                                    color,
-                                )
+                    let mut diagnostics = if tab.safe_mode() {
+                        Vec::new()
+                    } else {
+                        ide.lsp_diagnostics
+                            .iter()
+                            .filter(|(path, _)| path == &tab.path)
+                            .flat_map(|(_, diagnostics)| {
+                                diagnostics.iter().map(|diagnostic| {
+                                    let color = match diagnostic.severity {
+                                        Some(severity)
+                                            if severity == ide_lsp::DiagnosticSeverity::ERROR =>
+                                        {
+                                            0xe06c75
+                                        }
+                                        Some(severity)
+                                            if severity == ide_lsp::DiagnosticSeverity::WARNING =>
+                                        {
+                                            0xe5c07b
+                                        }
+                                        _ => 0x61afef,
+                                    };
+                                    (
+                                        diagnostic.range.start.line as usize,
+                                        localized_diagnostic(&ide.i18n, diagnostic),
+                                        color,
+                                    )
+                                })
                             })
-                        })
-                        .collect::<Vec<_>>();
-                    if tab
-                        .path
-                        .extension()
-                        .is_some_and(|extension| extension == "toml")
+                            .collect::<Vec<_>>()
+                    };
+                    if !tab.safe_mode()
+                        && tab
+                            .path
+                            .extension()
+                            .is_some_and(|extension| extension == "toml")
                     {
                         let text = tab.buffer.to_string();
                         diagnostics.extend(ide_editor::validate_toml(&text).into_iter().map(
@@ -6368,7 +6570,7 @@ fn editor_area(
                             },
                         ));
                     }
-                    let mut hints = if ide.inlay_hints_enabled {
+                    let mut hints = if ide.inlay_hints_enabled && !tab.safe_mode() {
                         ide.inlay_hints
                             .iter()
                             .filter(|(path, _)| path == &tab.path)
@@ -6388,7 +6590,8 @@ fn editor_area(
                     } else {
                         Vec::new()
                     };
-                    if let Some((path, line, blame)) = &ide.line_blame
+                    if !tab.safe_mode()
+                        && let Some((path, line, blame)) = &ide.line_blame
                         && path == &tab.path
                         && ide.completions.is_empty()
                     {
@@ -6404,7 +6607,7 @@ fn editor_area(
                     for dependency in ide
                         .dependencies
                         .iter()
-                        .filter(|dependency| dependency.path == tab.path)
+                        .filter(|dependency| !tab.safe_mode() && dependency.path == tab.path)
                     {
                         let color =
                             if dependency_is_current(&dependency.required, &dependency.latest) {
@@ -6878,6 +7081,19 @@ fn status_bar(ide: &RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
                     String::new()
                 })
                 .on_click(cx.listener(|ide, _, _, cx| ide.retry_toolchain(cx))),
+        )
+        .child(
+            if ide.active_document().is_some_and(|tab| tab.large_file_mode) {
+                div()
+                    .px_1()
+                    .rounded(px(3.))
+                    .bg(rgb(0x3e4451))
+                    .text_color(rgb(0xe5c07b))
+                    .child(ide.i18n.t("editor.large_file").to_owned())
+                    .into_any_element()
+            } else {
+                div().into_any_element()
+            },
         )
         .child(div().flex_1())
         .child(format!(

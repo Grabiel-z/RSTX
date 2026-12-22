@@ -96,6 +96,8 @@
   "explorer.folders": "CARPETAS",
   "explorer.reading": "Leyendo archivos…",
   "editor.open_hint": "Abre un archivo desde el explorador",
+  "editor.large_file": "Archivo grande",
+  "binary.preview_unavailable": "Archivo binario — vista previa no disponible",
   "quick_fixes.title": "CORRECCIONES RÁPIDAS",
 
   "status.ln": "Lín",

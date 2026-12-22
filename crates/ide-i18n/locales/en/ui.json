@@ -96,6 +96,8 @@
   "explorer.folders": "FOLDERS",
   "explorer.reading": "Reading files…",
   "editor.open_hint": "Open a file from the explorer",
+  "editor.large_file": "Large File",
+  "binary.preview_unavailable": "Binary file — preview not available",
   "quick_fixes.title": "QUICK FIXES",
 
   "status.ln": "Ln",
