@@ -6,6 +6,10 @@ use std::{
     hash::{Hash, Hasher},
     ops::Range,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
 };
 
 use gpui::{
@@ -23,7 +27,8 @@ use ide_editor::{
 use ide_i18n::{I18n, Language};
 use ide_lsp::LspClient;
 use ide_toolchain::{DataDirectories, install_codelldb, install_rust_analyzer};
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
+use ropey::Rope;
 
 #[derive(Clone, Debug)]
 struct TreeEntry {
@@ -105,6 +110,9 @@ struct OpenDocument {
     buffer: EditorBuffer,
     syntax: SyntaxDocument,
     revision: u64,
+    syntax_version: u64,
+    pending_syntax_edits: Vec<ide_editor::InputEdit>,
+    syntax_pending: bool,
     highlight_cache: HighlightCache,
     last_lsp_change: Option<(ide_lsp::Range, String)>,
 }
@@ -116,6 +124,9 @@ impl OpenDocument {
             buffer,
             syntax,
             revision: 0,
+            syntax_version: 0,
+            pending_syntax_edits: Vec::new(),
+            syntax_pending: false,
             highlight_cache: HighlightCache {
                 revision: 0,
                 line_range: 0..0,
@@ -125,12 +136,28 @@ impl OpenDocument {
         }
     }
 
-    fn update_syntax(&mut self, old: &str, new: &str, change: &BufferChange) {
-        self.syntax.update(old, new, change);
+    fn record_edit(&mut self, old_rope: &Rope, change: &BufferChange) -> bool {
         self.revision = self.revision.wrapping_add(1);
-        let range = ide_lsp::text_change_range(old, change.start_char, change.old_end_char);
-        let text = char_slice(new, change.start_char..change.new_end_char);
-        self.last_lsp_change = Some((range, text));
+        let new_rope = self.buffer.text().clone();
+        let edit = ide_editor::input_edit_for_change(old_rope, &new_rope, change);
+        self.last_lsp_change = Some(lsp_change_for_ropes(old_rope, &new_rope, change));
+        let should_background = self.syntax.has_tree()
+            && (ide_editor::should_parse_in_background(&new_rope)
+                || self.syntax_pending
+                || !self.pending_syntax_edits.is_empty());
+        if should_background {
+            self.pending_syntax_edits.push(edit);
+            return !self.syntax_pending;
+        }
+        self.syntax.update_with_edit(&new_rope, &edit);
+        self.syntax_version = self.revision;
+        self.invalidate_highlight_cache();
+        false
+    }
+
+    fn invalidate_highlight_cache(&mut self) {
+        self.highlight_cache.line_range = 0..0;
+        self.highlight_cache.spans.clear();
     }
 
     fn highlight_spans(&mut self, visible_range: Range<usize>) -> Vec<SyntaxSpan> {
@@ -269,6 +296,7 @@ struct RustIde {
     lsp_diagnostics: Vec<(PathBuf, Vec<ide_lsp::Diagnostic>)>,
     search_results: Vec<SearchResult>,
     search_generation: u64,
+    search_cancel: Arc<AtomicBool>,
     pending_line: Option<(PathBuf, usize)>,
     debug_sender: Option<tokio::sync::mpsc::UnboundedSender<DebugCommand>>,
     debug_status: String,
@@ -742,6 +770,7 @@ impl RustIde {
             lsp_diagnostics: Vec::new(),
             search_results: Vec::new(),
             search_generation: 0,
+            search_cancel: Arc::new(AtomicBool::new(false)),
             pending_line: None,
             debug_sender: None,
             debug_status: "Debugger unavailable".to_owned(),
@@ -879,47 +908,47 @@ impl RustIde {
             path.file_name().unwrap_or_default().to_string_lossy()
         );
         let read_path = path.clone();
-        let read = cx.background_spawn(async move { std::fs::read_to_string(&read_path) });
+        let language = SourceLanguage::from_path(&path);
+        let read = cx.background_spawn(async move {
+            let text = std::fs::read_to_string(&read_path)?;
+            let syntax = SyntaxDocument::new(language, &text).map_err(|error| error.to_string());
+            Ok::<_, std::io::Error>((text, syntax))
+        });
         cx.spawn(async move |this, cx| {
             let result = read.await;
             this.update(cx, |ide, cx| match result {
-                Ok(text) => {
-                    let language = SourceLanguage::from_path(&path);
-                    match SyntaxDocument::new(language, &text) {
-                        Ok(syntax) => {
-                            ide.tabs.push(OpenDocument::new(
-                                path.clone(),
-                                EditorBuffer::new(&text),
-                                syntax,
-                            ));
-                            if path.file_name().is_some_and(|name| name == "Cargo.toml") {
-                                ide.load_dependency_status(&path, &text, cx);
-                            }
-                            if let Some(sender) = &ide.lsp_sender {
-                                let _ = sender.send(LspCommand::Open {
-                                    path: path.clone(),
-                                    text: text.clone(),
-                                });
-                            }
-                            ide.active = Some(ide.tabs.len() - 1);
-                            if let Some((pending, line)) = ide.pending_line.take()
-                                && pending == path
-                                && let Some(tab) = ide.tabs.last_mut()
-                            {
-                                let position = tab
-                                    .buffer
-                                    .text()
-                                    .line_to_char(line.min(tab.buffer.line_count() - 1));
-                                tab.buffer.move_cursor(position, false);
-                            }
-                            ide.status = format!(
-                                "Opened {}",
-                                path.file_name().unwrap_or_default().to_string_lossy()
-                            );
-                        }
-                        Err(error) => ide.status = format!("Syntax parser error: {error}"),
+                Ok((text, Ok(syntax))) => {
+                    ide.tabs.push(OpenDocument::new(
+                        path.clone(),
+                        EditorBuffer::new(&text),
+                        syntax,
+                    ));
+                    if path.file_name().is_some_and(|name| name == "Cargo.toml") {
+                        ide.load_dependency_status(&path, &text, cx);
                     }
+                    if let Some(sender) = &ide.lsp_sender {
+                        let _ = sender.send(LspCommand::Open {
+                            path: path.clone(),
+                            text: text.clone(),
+                        });
+                    }
+                    ide.active = Some(ide.tabs.len() - 1);
+                    if let Some((pending, line)) = ide.pending_line.take()
+                        && pending == path
+                        && let Some(tab) = ide.tabs.last_mut()
+                    {
+                        let position = tab
+                            .buffer
+                            .text()
+                            .line_to_char(line.min(tab.buffer.line_count() - 1));
+                        tab.buffer.move_cursor(position, false);
+                    }
+                    ide.status = format!(
+                        "Opened {}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    );
                 }
+                Ok((_, Err(error))) => ide.status = format!("Syntax parser error: {error}"),
                 Err(error) => ide.status = format!("Could not open {}: {error}", path.display()),
             })
             .ok();
@@ -947,10 +976,11 @@ impl RustIde {
             return;
         };
         let path = tab.path.clone();
-        let content = tab.buffer.to_string();
+        let saved_revision = tab.revision;
+        let content_rope = tab.buffer.text().clone();
         let format_on_save = self.format_on_save;
         let save = cx.background_spawn(async move {
-            let original = content;
+            let original = content_rope.to_string();
             let (content, format_status) = if path
                 .extension()
                 .is_some_and(|extension| extension == "toml")
@@ -958,47 +988,47 @@ impl RustIde {
                 (ide_editor::format_toml(&original), "formatted with Taplo")
             } else if format_on_save && path.extension().is_some_and(|extension| extension == "rs")
             {
-                std::fs::write(&path, &original)?;
-                match std::process::Command::new("rustfmt")
-                    .args(["--edition", "2024"])
-                    .arg(&path)
-                    .current_dir(path.parent().unwrap_or(Path::new(".")))
-                    .status()
-                {
-                    Ok(status) if status.success() => {
-                        (std::fs::read_to_string(&path)?, "formatted with rustfmt")
+                match format_rust_with_rustfmt(&path, &original) {
+                    Ok(formatted) => (formatted, "formatted with rustfmt"),
+                    Err(error) => {
+                        let format_status = if error.kind() == std::io::ErrorKind::NotFound {
+                            "rustfmt unavailable"
+                        } else {
+                            "rustfmt failed"
+                        };
+                        (original.clone(), format_status)
                     }
-                    Ok(_) => (original.clone(), "rustfmt failed"),
-                    Err(_) => (original.clone(), "rustfmt unavailable"),
                 }
             } else {
                 (original.clone(), "not applicable")
             };
-            if !path.extension().is_some_and(|extension| extension == "rs") {
-                std::fs::write(&path, &content)?;
-            }
-            Ok::<_, std::io::Error>((path, content, format_status, original))
+            let text_changed = content != original;
+            ide_editor::write_file_atomic(&path, &content)?;
+            Ok::<_, std::io::Error>((path, content, format_status, text_changed))
         });
         cx.spawn(async move |this, cx| {
             let result = save.await;
             this.update(cx, |ide, cx| {
                 match result {
-                    Ok((path, text, format_status, original)) => {
-                        let unchanged =
-                            if let Some(tab) = ide.tabs.iter_mut().find(|tab| tab.path == path) {
-                                if tab.buffer.to_string() == original {
-                                    let old = tab.buffer.to_string();
-                                    let change =
-                                        tab.buffer.replace(0..tab.buffer.text().len_chars(), &text);
-                                    tab.update_syntax(&old, &text, &change);
-                                    tab.buffer.mark_saved();
-                                    true
-                                } else {
-                                    false
+                    Ok((path, text, format_status, text_changed)) => {
+                        let unchanged = if let Some(index) =
+                            ide.tabs.iter().position(|tab| tab.path == path)
+                        {
+                            if ide.tabs[index].revision == saved_revision {
+                                if text_changed {
+                                    let chars = ide.tabs[index].buffer.text().len_chars();
+                                    let old_rope = ide.tabs[index].buffer.text().clone();
+                                    let change = ide.tabs[index].buffer.replace(0..chars, &text);
+                                    ide.finish_tab_edit(index, &old_rope, &change, cx);
                                 }
+                                ide.tabs[index].buffer.mark_saved();
+                                true
                             } else {
                                 false
-                            };
+                            }
+                        } else {
+                            false
+                        };
                         if path == ide.toolchain.root.join("settings.json")
                             && let Ok(preferences) = serde_json::from_str::<Preferences>(&text)
                         {
@@ -1049,11 +1079,11 @@ impl RustIde {
                     }
                     LspActorUpdate::WorkspaceText(documents) => {
                         for (path, text) in documents {
-                            if let Some(tab) = ide.tabs.iter_mut().find(|tab| tab.path == path) {
-                                let old = tab.buffer.to_string();
-                                let change =
-                                    tab.buffer.replace(0..tab.buffer.text().len_chars(), &text);
-                                tab.update_syntax(&old, &text, &change);
+                            if let Some(index) = ide.tabs.iter().position(|tab| tab.path == path) {
+                                let chars = ide.tabs[index].buffer.text().len_chars();
+                                let old_rope = ide.tabs[index].buffer.text().clone();
+                                let change = ide.tabs[index].buffer.replace(0..chars, &text);
+                                ide.finish_tab_edit(index, &old_rope, &change, cx);
                             }
                         }
                     }
@@ -1668,10 +1698,17 @@ impl RustIde {
     }
 
     fn choose_modal(&mut self, modal: Modal) {
+        self.cancel_search();
         self.modal = Some(modal);
         self.query.clear();
         self.search_results.clear();
         self.command_index = 0;
+    }
+
+    fn cancel_search(&mut self) {
+        self.search_cancel.store(true, AtomicOrdering::Relaxed);
+        self.search_cancel = Arc::new(AtomicBool::new(false));
+        self.search_generation = self.search_generation.wrapping_add(1);
     }
 
     fn execute_palette_command(&mut self, cx: &mut Context<Self>) {
@@ -1683,6 +1720,7 @@ impl RustIde {
         else {
             return;
         };
+        self.cancel_search();
         self.modal = None;
         match command {
             "Cargo: Run" => self.run_cargo(CargoAction::Run, cx),
@@ -1720,6 +1758,7 @@ impl RustIde {
 
     fn open_file_at(&mut self, path: PathBuf, line: usize, cx: &mut Context<Self>) {
         self.pending_line = Some((path.clone(), line.saturating_sub(1)));
+        self.cancel_search();
         self.modal = None;
         self.open_file(path, cx);
     }
@@ -1728,11 +1767,17 @@ impl RustIde {
         if self.modal != Some(Modal::Search) {
             return;
         }
-        self.search_generation += 1;
+        self.cancel_search();
+        if self.query.is_empty() {
+            self.search_results.clear();
+            cx.notify();
+            return;
+        }
         let generation = self.search_generation;
         let root = self.root.clone();
         let query = self.query.to_lowercase();
-        let task = cx.background_spawn(async move { search_workspace(&root, &query) });
+        let cancel = Arc::clone(&self.search_cancel);
+        let task = cx.background_spawn(async move { search_workspace(&root, &query, cancel) });
         cx.spawn(async move |this, cx| {
             let results = task.await;
             this.update(cx, |ide, cx| {
@@ -1749,14 +1794,117 @@ impl RustIde {
         .detach();
     }
 
-    fn edit_active(&mut self, replacement: &str) {
-        let Some(tab) = self.active_document_mut() else {
+    fn finish_tab_edit(
+        &mut self,
+        index: usize,
+        old_rope: &Rope,
+        change: &BufferChange,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
-        let old = tab.buffer.to_string();
-        let change = tab.buffer.replace_selection(replacement);
-        let new = tab.buffer.to_string();
-        tab.update_syntax(&old, &new, &change);
+        let needs_background = tab.record_edit(old_rope, change);
+        if needs_background {
+            self.start_background_syntax_parse(index, cx);
+        }
+    }
+
+    fn start_background_syntax_parse(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        if tab.syntax_pending || tab.pending_syntax_edits.is_empty() {
+            return;
+        }
+        let edits = tab.pending_syntax_edits.clone();
+        let rope = tab.buffer.text().clone();
+        let version = tab.revision;
+        let path = tab.path.clone();
+        let Some(job) = tab.syntax.prepare_background_parse(edits, rope) else {
+            return;
+        };
+        tab.syntax_pending = true;
+        let task = cx.background_spawn(async move { (version, job.run()) });
+        cx.spawn(async move |this, cx| {
+            let (version, tree) = task.await;
+            this.update(cx, |ide, cx| {
+                let Some(index) = ide.tabs.iter().position(|tab| tab.path == path) else {
+                    return;
+                };
+                let mut restart = false;
+                let mut notify = false;
+                if let Some(tab) = ide.tabs.get_mut(index) {
+                    tab.syntax_pending = false;
+                    if version == tab.revision && tree.is_some() {
+                        if let Some(tree) = tree {
+                            tab.syntax.replace_tree(tree);
+                            tab.syntax_version = version;
+                            tab.pending_syntax_edits.clear();
+                            tab.invalidate_highlight_cache();
+                            notify = true;
+                        }
+                    } else if tree.is_none() {
+                        tab.pending_syntax_edits.clear();
+                    } else {
+                        restart = !tab.pending_syntax_edits.is_empty();
+                    }
+                }
+                if restart {
+                    ide.start_background_syntax_parse(index, cx);
+                }
+                if notify {
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn edit_active(&mut self, replacement: &str, cx: &mut Context<Self>) {
+        let Some(index) = self.active else {
+            return;
+        };
+        let (old_rope, change) = {
+            let Some(tab) = self.tabs.get_mut(index) else {
+                return;
+            };
+            let old_rope = tab.buffer.text().clone();
+            let change = tab.buffer.replace_selection(replacement);
+            (old_rope, change)
+        };
+        self.finish_tab_edit(index, &old_rope, &change, cx);
+    }
+
+    fn undo_redo_active(&mut self, redo: bool, cx: &mut Context<Self>) {
+        let Some(index) = self.active else {
+            return;
+        };
+        let edit = {
+            let Some(tab) = self.tabs.get_mut(index) else {
+                return;
+            };
+            let old_rope = tab.buffer.text().clone();
+            let changed = if redo {
+                tab.buffer.redo()
+            } else {
+                tab.buffer.undo()
+            };
+            if changed {
+                let change = BufferChange {
+                    start_char: 0,
+                    old_end_char: old_rope.len_chars(),
+                    new_end_char: tab.buffer.text().len_chars(),
+                };
+                Some((old_rope, change))
+            } else {
+                None
+            }
+        };
+        if let Some((old_rope, change)) = edit {
+            self.finish_tab_edit(index, &old_rope, &change, cx);
+        }
     }
 
     fn start_lsp_request(&mut self) -> Option<u64> {
@@ -2366,15 +2514,16 @@ impl RustIde {
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            this.update(cx, |ide, _cx| match result {
+            this.update(cx, |ide, cx| match result {
                 Ok(open_edits) => {
                     let mut changed_documents = Vec::new();
                     for (path, edits) in open_edits {
-                        if let Some(tab) = ide.tabs.iter_mut().find(|tab| tab.path == path) {
-                            let old = tab.buffer.to_string();
-                            let new = apply_text_edits(&old, &edits);
-                            let change = tab.buffer.replace(0..tab.buffer.text().len_chars(), &new);
-                            tab.update_syntax(&old, &new, &change);
+                        if let Some(index) = ide.tabs.iter().position(|tab| tab.path == path) {
+                            let old_rope = ide.tabs[index].buffer.text().clone();
+                            let new = apply_text_edits(&old_rope.to_string(), &edits);
+                            let chars = ide.tabs[index].buffer.text().len_chars();
+                            let change = ide.tabs[index].buffer.replace(0..chars, &new);
+                            ide.finish_tab_edit(index, &old_rope, &change, cx);
                             changed_documents.push((path, new));
                         }
                     }
@@ -2397,24 +2546,34 @@ impl RustIde {
         cx.notify();
     }
 
-    fn accept_completion(&mut self, insert_text: &str, tabstops: &[std::ops::Range<usize>]) {
-        let Some(tab) = self.active_document_mut() else {
+    fn accept_completion(
+        &mut self,
+        insert_text: &str,
+        tabstops: &[std::ops::Range<usize>],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.active else {
             return;
         };
-        let old = tab.buffer.to_string();
-        let cursor = tab.buffer.cursor();
-        let mut insertion_start = cursor;
-        while insertion_start > 0 {
-            let character = tab.buffer.text().char(insertion_start - 1);
-            if character.is_alphanumeric() || character == '_' {
-                insertion_start -= 1;
-            } else {
-                break;
+        let (insertion_start, old_rope, change) = {
+            let Some(tab) = self.tabs.get_mut(index) else {
+                return;
+            };
+            let old_rope = tab.buffer.text().clone();
+            let cursor = tab.buffer.cursor();
+            let mut insertion_start = cursor;
+            while insertion_start > 0 {
+                let character = tab.buffer.text().char(insertion_start - 1);
+                if character.is_alphanumeric() || character == '_' {
+                    insertion_start -= 1;
+                } else {
+                    break;
+                }
             }
-        }
-        let change = tab.buffer.replace(insertion_start..cursor, insert_text);
-        let new = tab.buffer.to_string();
-        tab.update_syntax(&old, &new, &change);
+            let change = tab.buffer.replace(insertion_start..cursor, insert_text);
+            (insertion_start, old_rope, change)
+        };
+        self.finish_tab_edit(index, &old_rope, &change, cx);
         self.snippet_tabstops = tabstops.to_vec();
         self.snippet_index = 0;
         self.snippet_start = insertion_start;
@@ -2474,36 +2633,47 @@ impl RustIde {
         }
     }
 
-    fn accept_path_completion(&mut self, label: &str) {
-        let Some(tab) = self.active_document_mut() else {
+    fn accept_path_completion(&mut self, label: &str, cx: &mut Context<Self>) {
+        let Some(index) = self.active else {
             return;
         };
-        let old = tab.buffer.to_string();
-        let cursor = tab.buffer.cursor();
-        let Some((start, _)) = string_path_prefix_in_line(tab.buffer.text(), cursor) else {
-            return;
+        let (old_rope, change) = {
+            let Some(tab) = self.tabs.get_mut(index) else {
+                return;
+            };
+            let old_rope = tab.buffer.text().clone();
+            let cursor = tab.buffer.cursor();
+            let Some((start, _)) = string_path_prefix_in_line(tab.buffer.text(), cursor) else {
+                return;
+            };
+            let change = tab.buffer.replace(start..cursor, label);
+            (old_rope, change)
         };
-        let change = tab.buffer.replace(start..cursor, label);
-        let new = tab.buffer.to_string();
-        tab.update_syntax(&old, &new, &change);
+        self.finish_tab_edit(index, &old_rope, &change, cx);
         self.path_completions.clear();
     }
 
-    fn remove_backward(&mut self) {
-        let Some(tab) = self.active_document_mut() else {
+    fn remove_backward(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.active else {
             return;
         };
-        if tab.buffer.selection().is_some() {
-            let old = tab.buffer.to_string();
-            let change = tab.buffer.replace_selection("");
-            let new = tab.buffer.to_string();
-            tab.update_syntax(&old, &new, &change);
-        } else if tab.buffer.cursor() > 0 {
-            let old = tab.buffer.to_string();
-            let cursor = tab.buffer.cursor();
-            let change = tab.buffer.replace(cursor - 1..cursor, "");
-            let new = tab.buffer.to_string();
-            tab.update_syntax(&old, &new, &change);
+        let edit = {
+            let Some(tab) = self.tabs.get_mut(index) else {
+                return;
+            };
+            let old_rope = tab.buffer.text().clone();
+            let change = if tab.buffer.selection().is_some() {
+                Some(tab.buffer.replace_selection(""))
+            } else if tab.buffer.cursor() > 0 {
+                let cursor = tab.buffer.cursor();
+                Some(tab.buffer.replace(cursor - 1..cursor, ""))
+            } else {
+                None
+            };
+            change.map(|change| (old_rope, change))
+        };
+        if let Some((old_rope, change)) = edit {
+            self.finish_tab_edit(index, &old_rope, &change, cx);
         }
     }
 
@@ -2569,18 +2739,21 @@ impl RustIde {
             return;
         }
         if command && !shift && key.eq_ignore_ascii_case("f") {
+            self.cancel_search();
             self.modal = Some(Modal::Find);
             self.query.clear();
             cx.notify();
             return;
         }
         if command && key.eq_ignore_ascii_case("h") {
+            self.cancel_search();
             self.modal = Some(Modal::Replace);
             self.query.clear();
             cx.notify();
             return;
         }
         if command && key.eq_ignore_ascii_case("g") {
+            self.cancel_search();
             self.modal = Some(Modal::GotoLine);
             self.query.clear();
             cx.notify();
@@ -2651,11 +2824,12 @@ impl RustIde {
             self.path_completions.clear();
         } else if !self.path_completions.is_empty() && matches!(key, "enter" | "tab") {
             if let Some(choice) = self.path_completions.first().cloned() {
-                self.accept_path_completion(&choice);
+                self.accept_path_completion(&choice, cx);
             }
         } else if command && shift && key.eq_ignore_ascii_case("p") {
             self.choose_modal(Modal::Commands);
         } else if self.modal == Some(Modal::Commands) && key == "escape" {
+            self.cancel_search();
             self.modal = None;
         } else if self.modal == Some(Modal::Commands) && key == "down" {
             let count = COMMANDS
@@ -2668,6 +2842,7 @@ impl RustIde {
         } else if self.modal == Some(Modal::Commands) && key == "enter" {
             self.execute_palette_command(cx);
         } else if matches!(self.modal, Some(Modal::Find | Modal::Replace)) && key == "enter" {
+            self.cancel_search();
             self.modal = None;
             self.find_next_occurrence(false, cx);
         } else if self.modal == Some(Modal::GotoLine) && key == "enter" {
@@ -2693,13 +2868,14 @@ impl RustIde {
             let choice = self.completions.get(self.completion_index).cloned();
             self.completions.clear();
             if let Some(choice) = choice {
-                self.accept_completion(&choice.insert_text, &choice.tabstops);
+                self.accept_completion(&choice.insert_text, &choice.tabstops, cx);
             }
         } else if command && key.eq_ignore_ascii_case("p") {
             self.choose_modal(Modal::QuickOpen);
         } else if command && shift && key.eq_ignore_ascii_case("f") {
             self.choose_modal(Modal::Search);
         } else if self.modal.is_some() && key == "escape" {
+            self.cancel_search();
             self.modal = None;
         } else if self.modal.is_some() && key == "backspace" {
             self.query.pop();
@@ -2718,36 +2894,9 @@ impl RustIde {
         } else if command && key.eq_ignore_ascii_case("s") {
             self.save_active(cx);
         } else if command && key.eq_ignore_ascii_case("z") {
-            if let Some(tab) = self.active_document_mut() {
-                let old = tab.buffer.to_string();
-                let changed = if shift {
-                    tab.buffer.redo()
-                } else {
-                    tab.buffer.undo()
-                };
-                if changed {
-                    let new = tab.buffer.to_string();
-                    let change = ide_editor::BufferChange {
-                        start_char: 0,
-                        old_end_char: old.chars().count(),
-                        new_end_char: new.chars().count(),
-                    };
-                    tab.update_syntax(&old, &new, &change);
-                }
-            }
+            self.undo_redo_active(shift, cx);
         } else if command && key.eq_ignore_ascii_case("y") {
-            if let Some(tab) = self.active_document_mut() {
-                let old = tab.buffer.to_string();
-                if tab.buffer.redo() {
-                    let new = tab.buffer.to_string();
-                    let change = ide_editor::BufferChange {
-                        start_char: 0,
-                        old_end_char: old.chars().count(),
-                        new_end_char: new.chars().count(),
-                    };
-                    tab.update_syntax(&old, &new, &change);
-                }
-            }
+            self.undo_redo_active(true, cx);
         } else if command && key.eq_ignore_ascii_case("a") {
             if let Some(tab) = self.active_document_mut() {
                 tab.buffer.move_cursor(tab.buffer.text().len_chars(), false);
@@ -2768,29 +2917,44 @@ impl RustIde {
                     .map(|range| char_slice(&tab.buffer.to_string(), range))
             }) {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                self.edit_active("");
+                self.edit_active("", cx);
             }
         } else if command && key.eq_ignore_ascii_case("v") {
             if let Some(text) = cx
                 .read_from_clipboard()
                 .and_then(|clipboard| clipboard.text())
             {
-                self.edit_active(&text);
+                self.edit_active(&text, cx);
             }
         } else if key == "backspace" {
-            self.remove_backward();
+            self.remove_backward(cx);
         } else if key == "delete" {
-            let Some(tab) = self.active_document_mut() else {
+            let Some(index) = self.active else {
                 return;
             };
-            let cursor = tab.buffer.cursor();
-            if tab.buffer.selection().is_some() {
-                self.edit_active("");
-            } else if cursor < tab.buffer.text().len_chars() {
-                let old = tab.buffer.to_string();
-                let change = tab.buffer.replace(cursor..cursor + 1, "");
-                let new = tab.buffer.to_string();
-                tab.update_syntax(&old, &new, &change);
+            let has_selection = self
+                .tabs
+                .get(index)
+                .is_some_and(|tab| tab.buffer.selection().is_some());
+            if has_selection {
+                self.edit_active("", cx);
+            } else {
+                let edit = {
+                    let Some(tab) = self.tabs.get_mut(index) else {
+                        return;
+                    };
+                    let cursor = tab.buffer.cursor();
+                    if cursor < tab.buffer.text().len_chars() {
+                        let old_rope = tab.buffer.text().clone();
+                        let change = tab.buffer.replace(cursor..cursor + 1, "");
+                        Some((old_rope, change))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((old_rope, change)) = edit {
+                    self.finish_tab_edit(index, &old_rope, &change, cx);
+                }
             }
         } else if matches!(key, "left" | "right" | "up" | "down" | "home" | "end") {
             if let Some(tab) = self.active_document_mut() {
@@ -2805,16 +2969,16 @@ impl RustIde {
                 }
             }
         } else if key == "enter" {
-            self.edit_active("\n");
+            self.edit_active("\n", cx);
         } else if key == "tab" {
-            self.edit_active("    ");
+            self.edit_active("    ", cx);
         } else if !command
             && !event.keystroke.modifiers.alt
             && let Some(character) = event.keystroke.key_char.as_deref()
             && !character.is_empty()
             && character.chars().all(|ch| !ch.is_control())
         {
-            self.edit_active(character);
+            self.edit_active(character, cx);
         }
         let completion_trigger = (command && key.eq_ignore_ascii_case("space"))
             || event
@@ -2924,6 +3088,7 @@ impl RustIde {
                     .push(OpenDocument::new(path, EditorBuffer::new(""), syntax));
                 self.active = Some(self.tabs.len() - 1);
                 self.status = format!("New file {name}");
+                self.cancel_search();
                 self.modal = None;
             }
             Err(error) => self.status = format!("Could not create new file: {error}"),
@@ -2974,16 +3139,66 @@ impl RustIde {
     }
 
     fn save_all_documents(&mut self, cx: &mut Context<Self>) {
-        let mut saved = 0usize;
-        for tab in &mut self.tabs {
-            if tab.buffer.is_modified() && std::fs::write(&tab.path, tab.buffer.to_string()).is_ok()
-            {
-                tab.buffer.mark_saved();
-                saved += 1;
-            }
+        let pending = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.buffer.is_modified())
+            .map(|(index, tab)| {
+                (
+                    index,
+                    tab.path.clone(),
+                    tab.buffer.text().clone(),
+                    tab.revision,
+                )
+            })
+            .collect::<Vec<_>>();
+        if pending.is_empty() {
+            self.status = "Saved 0 file(s)".to_owned();
+            cx.notify();
+            return;
         }
-        self.status = format!("Saved {saved} file(s)");
-        cx.notify();
+        let task = cx.background_spawn(async move {
+            let mut results = Vec::new();
+            for (index, path, rope, revision) in pending {
+                let content = rope.to_string();
+                let result = ide_editor::write_file_atomic(&path, &content);
+                results.push((index, path, revision, result));
+            }
+            results
+        });
+        cx.spawn(async move |this, cx| {
+            let results = task.await;
+            this.update(cx, |ide, cx| {
+                let mut saved = 0usize;
+                let mut first_error = None;
+                for (index, path, revision, result) in results {
+                    match result {
+                        Ok(()) => {
+                            if let Some(tab) = ide.tabs.get_mut(index)
+                                && tab.path == path
+                                && tab.revision == revision
+                            {
+                                tab.buffer.mark_saved();
+                                saved += 1;
+                            }
+                        }
+                        Err(error) => {
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
+                    }
+                }
+                ide.status = match first_error {
+                    Some(error) => format!("Save failed: {error}"),
+                    None => format!("Saved {saved} file(s)"),
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn release_document_state(&mut self, path: &Path) {
@@ -3089,35 +3304,50 @@ impl RustIde {
         let Ok(text) = std::fs::read_to_string(&path) else {
             return;
         };
-        if let Some(tab) = self.active_document_mut() {
-            let old = tab.buffer.to_string();
-            let change = tab.buffer.replace(0..tab.buffer.text().len_chars(), &text);
-            tab.update_syntax(&old, &text, &change);
-            tab.buffer.mark_saved();
+        if let Some(index) = self.active {
+            let (old_rope, change) = {
+                let Some(tab) = self.tabs.get_mut(index) else {
+                    return;
+                };
+                let old_rope = tab.buffer.text().clone();
+                let chars = tab.buffer.text().len_chars();
+                let change = tab.buffer.replace(0..chars, &text);
+                (old_rope, change)
+            };
+            self.finish_tab_edit(index, &old_rope, &change, cx);
+            if let Some(tab) = self.tabs.get_mut(index) {
+                tab.buffer.mark_saved();
+            }
             self.status = "Reverted file".to_owned();
         }
         cx.notify();
     }
 
     fn toggle_comment(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_document_mut() else {
+        let Some(index) = self.active else {
             return;
         };
-        let old = tab.buffer.to_string();
-        let cursor = tab.buffer.cursor();
-        let (start, end) = if let Some(selection) = tab.buffer.selection() {
-            (selection.start, selection.end)
-        } else {
-            (cursor, cursor)
+        let (old_rope, old, start_line, end_line) = {
+            let Some(tab) = self.tabs.get(index) else {
+                return;
+            };
+            let old_rope = tab.buffer.text().clone();
+            let old = old_rope.to_string();
+            let cursor = tab.buffer.cursor();
+            let (start, end) = if let Some(selection) = tab.buffer.selection() {
+                (selection.start, selection.end)
+            } else {
+                (cursor, cursor)
+            };
+            let line_count = old_rope.len_lines();
+            let start_line = old_rope
+                .char_to_line(start.min(old_rope.len_chars()))
+                .min(line_count - 1);
+            let end_line = old_rope
+                .char_to_line(end.min(old_rope.len_chars()))
+                .min(line_count - 1);
+            (old_rope, old, start_line, end_line)
         };
-        let rope = tab.buffer.text();
-        let line_count = rope.len_lines();
-        let start_line = rope
-            .char_to_line(start.min(rope.len_chars()))
-            .min(line_count - 1);
-        let end_line = rope
-            .char_to_line(end.min(rope.len_chars()))
-            .min(line_count - 1);
         let mut lines = old.split('\n').map(str::to_owned).collect::<Vec<_>>();
         let all_commented = (start_line..=end_line).all(|index| {
             lines
@@ -3140,8 +3370,9 @@ impl RustIde {
         }
         let new = lines.join("\n");
         if new != old {
-            let change = tab.buffer.replace(0..tab.buffer.text().len_chars(), &new);
-            tab.update_syntax(&old, &new, &change);
+            let chars = self.tabs[index].buffer.text().len_chars();
+            let change = self.tabs[index].buffer.replace(0..chars, &new);
+            self.finish_tab_edit(index, &old_rope, &change, cx);
         }
         cx.notify();
     }
@@ -3185,6 +3416,7 @@ impl RustIde {
             let position = tab.buffer.text().line_to_char(target);
             tab.buffer.move_cursor(position, false);
         }
+        self.cancel_search();
         self.modal = None;
         cx.notify();
     }
@@ -3264,6 +3496,7 @@ impl RustIde {
         if !path.exists() {
             self.persist_preferences();
         }
+        self.cancel_search();
         self.modal = None;
         self.open_file(path, cx);
     }
@@ -3378,23 +3611,7 @@ impl RustIde {
             "file.quit" => cx.quit(),
             "edit.undo" | "edit.redo" => {
                 let redo = action_id == "edit.redo";
-                if let Some(tab) = self.active_document_mut() {
-                    let old = tab.buffer.to_string();
-                    let changed = if redo {
-                        tab.buffer.redo()
-                    } else {
-                        tab.buffer.undo()
-                    };
-                    if changed {
-                        let new = tab.buffer.to_string();
-                        let change = ide_editor::BufferChange {
-                            start_char: 0,
-                            old_end_char: old.chars().count(),
-                            new_end_char: new.chars().count(),
-                        };
-                        tab.update_syntax(&old, &new, &change);
-                    }
-                }
+                self.undo_redo_active(redo, cx);
                 cx.notify();
             }
             "edit.cut" => {
@@ -3404,7 +3621,7 @@ impl RustIde {
                         .map(|range| char_slice(&tab.buffer.to_string(), range))
                 }) {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                    self.edit_active("");
+                    self.edit_active("", cx);
                 }
                 cx.notify();
             }
@@ -3423,7 +3640,7 @@ impl RustIde {
                     .read_from_clipboard()
                     .and_then(|clipboard| clipboard.text())
                 {
-                    self.edit_active(&text);
+                    self.edit_active(&text, cx);
                 }
                 cx.notify();
             }
@@ -3483,6 +3700,7 @@ impl RustIde {
                 cx.notify();
             }
             "find.open" => {
+                self.cancel_search();
                 self.modal = Some(Modal::Find);
                 self.query.clear();
                 cx.notify();
@@ -3490,6 +3708,7 @@ impl RustIde {
             "find.next" => self.find_next_occurrence(false, cx),
             "find.prev" => self.find_next_occurrence(true, cx),
             "find.replace" => {
+                self.cancel_search();
                 self.modal = Some(Modal::Replace);
                 self.query.clear();
                 cx.notify();
@@ -3725,7 +3944,7 @@ fn completion_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoEl
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |ide, _, _, cx| {
-                        ide.accept_completion(&completion.insert_text, &completion.tabstops);
+                        ide.accept_completion(&completion.insert_text, &completion.tabstops, cx);
                         ide.completions.clear();
                         cx.notify();
                     }),
@@ -3762,7 +3981,7 @@ fn path_completion_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl I
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |ide, _, _, cx| {
-                        ide.accept_path_completion(&choice);
+                        ide.accept_path_completion(&choice, cx);
                         cx.notify();
                     }),
                 ),
@@ -5110,39 +5329,134 @@ fn cleanup_staged(staged: &[(PathBuf, PathBuf, PathBuf)]) {
     }
 }
 
-fn search_workspace(root: &Path, query: &str) -> Vec<(PathBuf, usize, String)> {
-    if query.is_empty() {
+fn format_rust_with_rustfmt(path: &Path, content: &str) -> std::io::Result<String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("rustfmt")
+        .args(["--edition", "2024", "--emit", "stdout"])
+        .current_dir(path.parent().unwrap_or(Path::new(".")))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(error) = stdin.write_all(content.as_bytes())
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other("rustfmt returned an error"));
+    }
+    String::from_utf8(output.stdout).map_err(|error| std::io::Error::other(error.to_string()))
+}
+
+fn lsp_position_for_char(rope: &Rope, char_index: usize) -> ide_lsp::Position {
+    let index = char_index.min(rope.len_chars());
+    let line = rope.char_to_line(index);
+    let line_start = rope.line_to_char(line);
+    let character = rope
+        .slice(line_start..index)
+        .chars()
+        .map(char::len_utf16)
+        .sum::<usize>() as u32;
+    ide_lsp::Position::new(line as u32, character)
+}
+
+fn lsp_change_for_ropes(old: &Rope, new: &Rope, change: &BufferChange) -> (ide_lsp::Range, String) {
+    let old_len = old.len_chars();
+    let start = change.start_char.min(old_len);
+    let old_end = change.old_end_char.min(old_len).max(start);
+    let new_len = new.len_chars();
+    let new_start = start.min(new_len);
+    let new_end = change.new_end_char.min(new_len).max(new_start);
+    (
+        ide_lsp::Range::new(
+            lsp_position_for_char(old, start),
+            lsp_position_for_char(old, old_end),
+        ),
+        new.slice(new_start..new_end).to_string(),
+    )
+}
+
+fn search_workspace(
+    root: &Path,
+    query: &str,
+    cancel: Arc<AtomicBool>,
+) -> Vec<(PathBuf, usize, String)> {
+    if query.is_empty() || cancel.load(AtomicOrdering::Relaxed) {
         return Vec::new();
     }
-    let mut results = Vec::new();
-    for entry in WalkBuilder::new(root)
+    let needle = Arc::new(query.to_lowercase());
+    let results = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let found = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let walker = WalkBuilder::new(root)
         .hidden(false)
         .git_ignore(true)
         .git_global(false)
         .git_exclude(true)
         .require_git(false)
-        .filter_entry(|entry| entry.file_name() != "target")
-        .build()
-        .flatten()
-    {
-        if !entry.file_type().is_some_and(|kind| kind.is_file())
-            || entry
+        .filter_entry(|entry| !matches!(entry.file_name().to_str(), Some("target" | ".git")))
+        .build_parallel();
+    walker.run(|| {
+        let needle = Arc::clone(&needle);
+        let results = Arc::clone(&results);
+        let found = Arc::clone(&found);
+        let cancel = Arc::clone(&cancel);
+        Box::new(move |entry| {
+            if cancel.load(AtomicOrdering::Relaxed) {
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry else {
+                return WalkState::Continue;
+            };
+            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                return WalkState::Continue;
+            }
+            if entry
                 .metadata()
                 .is_ok_and(|metadata| metadata.len() > 2 * 1024 * 1024)
-        {
-            continue;
-        }
-        if let Ok(content) = std::fs::read_to_string(entry.path()) {
+            {
+                return WalkState::Continue;
+            }
+            let Ok(content) = std::fs::read_to_string(entry.path()) else {
+                return WalkState::Continue;
+            };
+            let mut local = Vec::new();
             for (index, line) in content.lines().enumerate() {
-                if line.to_lowercase().contains(query) {
-                    results.push((entry.path().to_path_buf(), index + 1, line.to_owned()));
-                    if results.len() == 3_000 {
-                        return results;
+                if cancel.load(AtomicOrdering::Relaxed) {
+                    return WalkState::Quit;
+                }
+                if line.to_lowercase().contains(needle.as_str()) {
+                    local.push((entry.path().to_path_buf(), index + 1, line.to_owned()));
+                    if found.fetch_add(1, AtomicOrdering::Relaxed) + 1 >= 3_000 {
+                        cancel.store(true, AtomicOrdering::Relaxed);
+                        break;
                     }
                 }
             }
-        }
-    }
+            if !local.is_empty()
+                && let Ok(mut guard) = results.lock()
+            {
+                let remaining = 3_000usize.saturating_sub(guard.len());
+                guard.extend(local.into_iter().take(remaining));
+            }
+            if cancel.load(AtomicOrdering::Relaxed) {
+                WalkState::Quit
+            } else {
+                WalkState::Continue
+            }
+        })
+    });
+    let mut results = results
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    results.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+    results.truncate(3_000);
     results
 }
 
@@ -6738,6 +7052,7 @@ mod tests {
         search_workspace, selected_bin, split_hover_tokens, string_path_prefix,
     };
     use std::path::Path;
+    use std::sync::{Arc, atomic::AtomicBool};
 
     #[test]
     fn hover_markdown_parses_code_rules_and_paragraphs() {
@@ -7002,9 +7317,27 @@ mod tests {
             format!("{}needle\n", "x".repeat(2 * 1024 * 1024)),
         )
         .expect("large file");
-        let results = search_workspace(&root, "needle");
+        let results = search_workspace(&root, "needle", Arc::new(AtomicBool::new(false)));
         assert_eq!(results.len(), 1);
         assert!(results[0].0.ends_with("small.rs"));
+        std::fs::remove_dir_all(root).expect("remove temporary workspace");
+    }
+
+    #[test]
+    fn global_search_stops_when_cancelled() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is after Unix epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "rustlangide-search-cancel-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create search directory");
+        std::fs::write(root.join("small.rs"), "needle here\n").expect("write searchable file");
+        let cancel = Arc::new(AtomicBool::new(true));
+        let results = search_workspace(&root, "needle", cancel);
+        assert!(results.is_empty());
         std::fs::remove_dir_all(root).expect("remove temporary workspace");
     }
 
@@ -7034,7 +7367,11 @@ mod tests {
         assert!(relative.contains(&"src/main.rs".to_owned()));
         assert!(!relative.contains(&"ignored.rs".to_owned()));
         assert!(!relative.iter().any(|path| path.starts_with("target/")));
-        let results = search_workspace(&root, "visible_search_term");
+        let results = search_workspace(
+            &root,
+            "visible_search_term",
+            Arc::new(AtomicBool::new(false)),
+        );
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].1, 1);
         std::fs::remove_dir_all(root).expect("remove test workspace");

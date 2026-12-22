@@ -1,10 +1,14 @@
 use std::fmt;
+use std::io::Write;
+use std::sync::Arc;
 use std::{ops::Range, path::Path};
 
 use ropey::Rope;
-use tree_sitter::{
-    InputEdit, Language, Parser, Point, Query, QueryCursor, StreamingIterator, Tree,
-};
+pub use tree_sitter::InputEdit;
+use tree_sitter::{Language, Parser, Point, Query, QueryCursor, StreamingIterator, Tree};
+
+const BACKGROUND_PARSE_LINE_THRESHOLD: usize = 2_000;
+const BACKGROUND_PARSE_BYTE_THRESHOLD: usize = 100 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TomlSyntaxError {
@@ -25,6 +29,35 @@ pub fn validate_toml(source: &str) -> Vec<TomlSyntaxError> {
 
 pub fn format_toml(source: &str) -> String {
     taplo::formatter::format(source, taplo::formatter::Options::default())
+}
+
+pub fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination path has no file name",
+        )
+    })?;
+    let temp = parent.join(format!(".{}.rstx.tmp", name.to_string_lossy()));
+    let result = (|| {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        if let Ok(metadata) = std::fs::metadata(path) {
+            let _ = std::fs::set_permissions(&temp, metadata.permissions());
+        }
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -189,7 +222,7 @@ impl EditorBuffer {
     }
 
     pub fn save(&mut self, path: &Path) -> std::io::Result<()> {
-        std::fs::write(path, self.text.to_string())?;
+        write_file_atomic(path, &self.text.to_string())?;
         self.mark_saved();
         Ok(())
     }
@@ -273,9 +306,60 @@ pub struct SyntaxSpan {
     pub kind: TokenKind,
 }
 
+pub struct SyntaxParseJob {
+    grammar: Language,
+    base_tree: Arc<Tree>,
+    edits: Vec<InputEdit>,
+    rope: Rope,
+}
+
+impl SyntaxParseJob {
+    pub fn run(self) -> Option<Arc<Tree>> {
+        let mut parser = Parser::new();
+        parser.set_language(&self.grammar).ok()?;
+        let mut tree = (*self.base_tree).clone();
+        for edit in &self.edits {
+            tree.edit(edit);
+        }
+        let source = self.rope.to_string();
+        parser.parse(source, Some(&tree)).map(Arc::new)
+    }
+}
+
+pub fn should_parse_in_background(rope: &Rope) -> bool {
+    rope.len_lines() > BACKGROUND_PARSE_LINE_THRESHOLD
+        || rope.len_bytes() > BACKGROUND_PARSE_BYTE_THRESHOLD
+}
+
+pub fn input_edit_for_change(old: &Rope, new: &Rope, change: &BufferChange) -> InputEdit {
+    let old_chars = old.len_chars();
+    let start_char = change.start_char.min(old_chars);
+    let old_end_char = change.old_end_char.min(old_chars).max(start_char);
+    let new_chars = new.len_chars();
+    let new_start_char = start_char.min(new_chars);
+    let new_end_char = change.new_end_char.min(new_chars).max(new_start_char);
+    let start_byte = old.char_to_byte(start_char);
+    let start_line = old.char_to_line(start_char);
+    let start_position = Point::new(start_line, start_byte - old.line_to_byte(start_line));
+    let old_end_byte = old.char_to_byte(old_end_char);
+    let old_end_line = old.char_to_line(old_end_char);
+    let old_end_position = Point::new(old_end_line, old_end_byte - old.line_to_byte(old_end_line));
+    let new_end_byte = new.char_to_byte(new_end_char);
+    let new_end_line = new.char_to_line(new_end_char);
+    let new_end_position = Point::new(new_end_line, new_end_byte - new.line_to_byte(new_end_line));
+    InputEdit {
+        start_byte,
+        old_end_byte,
+        new_end_byte,
+        start_position,
+        old_end_position,
+        new_end_position,
+    }
+}
+
 pub struct SyntaxDocument {
     parser: Parser,
-    tree: Option<Tree>,
+    tree: Option<Arc<Tree>>,
     language: SourceLanguage,
     query: Option<Query>,
 }
@@ -287,7 +371,10 @@ impl SyntaxDocument {
         if let Some(grammar) = &grammar {
             parser.set_language(grammar)?;
         }
-        let tree = grammar.as_ref().and_then(|_| parser.parse(text, None));
+        let tree = grammar
+            .as_ref()
+            .and_then(|_| parser.parse(text, None))
+            .map(Arc::new);
         let query = grammar
             .as_ref()
             .and_then(|grammar| Query::new(grammar, "_ @token").ok());
@@ -300,7 +387,7 @@ impl SyntaxDocument {
     }
 
     pub fn update(&mut self, old_text: &str, new_text: &str, change: &BufferChange) {
-        let Some(tree) = self.tree.as_mut() else {
+        let Some(tree) = self.tree.clone() else {
             return;
         };
         let (start_byte, start_position) = byte_and_point_for_char(old_text, change.start_char);
@@ -330,8 +417,47 @@ impl SyntaxDocument {
             old_end_position,
             new_end_position,
         };
-        tree.edit(&edit);
-        self.tree = self.parser.parse(new_text, self.tree.as_ref());
+        let mut edited = (*tree).clone();
+        edited.edit(&edit);
+        self.tree = self.parser.parse(new_text, Some(&edited)).map(Arc::new);
+    }
+
+    pub fn update_with_edit(&mut self, new_rope: &Rope, edit: &InputEdit) {
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        let mut edited = (*tree).clone();
+        edited.edit(edit);
+        let source = new_rope.to_string();
+        self.tree = self.parser.parse(source, Some(&edited)).map(Arc::new);
+    }
+
+    pub fn update_rope(&mut self, old_rope: &Rope, new_rope: &Rope, change: &BufferChange) {
+        let edit = input_edit_for_change(old_rope, new_rope, change);
+        self.update_with_edit(new_rope, &edit);
+    }
+
+    pub fn has_tree(&self) -> bool {
+        self.tree.is_some()
+    }
+
+    pub fn replace_tree(&mut self, tree: Arc<Tree>) {
+        self.tree = Some(tree);
+    }
+
+    pub fn prepare_background_parse(
+        &self,
+        edits: Vec<InputEdit>,
+        rope: Rope,
+    ) -> Option<SyntaxParseJob> {
+        let grammar = self.language.tree_sitter()?;
+        let base_tree = self.tree.as_ref()?.clone();
+        Some(SyntaxParseJob {
+            grammar,
+            base_tree,
+            edits,
+            rope,
+        })
     }
 
     pub fn spans(&self, text: &str) -> Vec<SyntaxSpan> {
@@ -539,6 +665,71 @@ mod tests {
         assert_eq!(buffer.to_string(), "abc");
         assert!(buffer.redo());
         assert_eq!(buffer.to_string(), "abcd");
+    }
+
+    #[test]
+    fn save_is_atomic_and_leaves_no_temp_files() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is after Unix epoch")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("rustlangide-atomic-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create test directory");
+        let path = dir.join("demo.rs");
+        std::fs::write(&path, "fn old() {}\n").expect("write initial file");
+        let mut buffer = EditorBuffer::new("fn new() {}\n");
+        buffer.replace(0..0, "// top\n");
+        buffer.save(&path).expect("save file");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read saved file"),
+            buffer.to_string()
+        );
+        assert!(!buffer.is_modified());
+        let leftovers = std::fs::read_dir(&dir)
+            .expect("read test directory")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect::<Vec<_>>();
+        assert!(leftovers.is_empty(), "orphan temp files: {leftovers:?}");
+        std::fs::remove_dir_all(dir).expect("remove test directory");
+    }
+
+    #[test]
+    fn background_parse_job_matches_sync_incremental_update() {
+        let before = "fn alpha() {}\n";
+        let after = "fn bravo() {}\n";
+        let change = super::BufferChange {
+            start_char: 3,
+            old_end_char: 8,
+            new_end_char: 8,
+        };
+        let old_rope = ropey::Rope::from_str(before);
+        let new_rope = ropey::Rope::from_str(after);
+        let edit = super::input_edit_for_change(&old_rope, &new_rope, &change);
+        let syntax = SyntaxDocument::new(SourceLanguage::Rust, before).expect("Rust grammar");
+        assert!(!super::should_parse_in_background(&old_rope));
+        assert!(super::should_parse_in_background(&ropey::Rope::from_str(
+            &"line\n".repeat(2_001)
+        )));
+        assert!(super::should_parse_in_background(&ropey::Rope::from_str(
+            &"x".repeat(100 * 1024 + 1)
+        )));
+        let job = syntax
+            .prepare_background_parse(vec![edit], new_rope.clone())
+            .expect("background parse job");
+        let tree = job.run().expect("background tree");
+        let mut background =
+            SyntaxDocument::new(SourceLanguage::Rust, before).expect("Rust grammar");
+        background.replace_tree(tree);
+        let mut synchronous =
+            SyntaxDocument::new(SourceLanguage::Rust, before).expect("Rust grammar");
+        synchronous.update_rope(&old_rope, &new_rope, &change);
+        assert_eq!(background.spans(after), synchronous.spans(after));
+        assert!(background.spans(after).iter().any(|span| {
+            span.kind == TokenKind::Function && &after[span.range.clone()] == "bravo"
+        }));
     }
 
     #[test]
