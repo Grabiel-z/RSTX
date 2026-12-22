@@ -46,11 +46,49 @@ pub enum CargoEvent {
 pub async fn run(
     action: CargoAction,
     workspace: &Path,
+    on_event: impl FnMut(CargoEvent) + Send,
+) -> std::io::Result<ExitStatus> {
+    run_arguments(
+        action
+            .arguments()
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .collect(),
+        workspace,
+        on_event,
+    )
+    .await
+}
+
+pub async fn run_bin(
+    action: CargoAction,
+    workspace: &Path,
+    bin_name: &str,
+    on_event: impl FnMut(CargoEvent) + Send,
+) -> std::io::Result<ExitStatus> {
+    run_arguments(arguments_for_bin(action, bin_name), workspace, on_event).await
+}
+
+fn arguments_for_bin(action: CargoAction, bin_name: &str) -> Vec<String> {
+    let mut arguments = action
+        .arguments()
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect::<Vec<_>>();
+    if matches!(action, CargoAction::Run | CargoAction::Test) {
+        arguments.extend(["--bin".to_owned(), bin_name.to_owned()]);
+    }
+    arguments
+}
+
+async fn run_arguments(
+    arguments: Vec<String>,
+    workspace: &Path,
     mut on_event: impl FnMut(CargoEvent) + Send,
 ) -> std::io::Result<ExitStatus> {
     let mut command = Command::new("cargo");
     command
-        .args(action.arguments())
+        .args(&arguments)
         .current_dir(workspace)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -68,7 +106,7 @@ pub async fn run(
     let stdout_reader = tokio::spawn(async move {
         let mut reader = BufReader::new(stdout).lines();
         while let Some(line) = reader.next_line().await? {
-            let event = if action == CargoAction::Check {
+            let event = if arguments.first().is_some_and(|arg| arg == "check") {
                 parse_diagnostic(&line)
                     .map_or_else(|| CargoEvent::Stdout(line.clone()), CargoEvent::Diagnostic)
             } else {
@@ -145,11 +183,19 @@ pub fn parse_diagnostic(line: &str) -> Option<CargoDiagnostic> {
 }
 
 pub async fn build_executable(workspace: &Path) -> std::io::Result<std::path::PathBuf> {
-    let output = Command::new("cargo")
-        .args(["build", "--message-format=json"])
-        .current_dir(workspace)
-        .output()
-        .await?;
+    build_executable_for_bin(workspace, None).await
+}
+
+pub async fn build_executable_for_bin(
+    workspace: &Path,
+    bin_name: Option<&str>,
+) -> std::io::Result<std::path::PathBuf> {
+    let mut command = Command::new("cargo");
+    command.args(["build", "--message-format=json"]);
+    if let Some(bin_name) = bin_name {
+        command.args(["--bin", bin_name]);
+    }
+    let output = command.current_dir(workspace).output().await?;
     if !output.status.success() {
         return Err(std::io::Error::other(
             String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -172,13 +218,29 @@ pub async fn build_executable(workspace: &Path) -> std::io::Result<std::path::Pa
 
 #[cfg(test)]
 mod tests {
-    use super::{CargoAction, CargoDiagnostic, parse_diagnostic};
+    use super::{CargoAction, CargoDiagnostic, arguments_for_bin, parse_diagnostic};
 
     #[test]
     fn cargo_check_enables_json_messages() {
         assert_eq!(
             CargoAction::Check.arguments(),
             &["check", "--message-format=json"]
+        );
+    }
+
+    #[test]
+    fn run_and_test_can_select_one_binary_target() {
+        assert_eq!(
+            arguments_for_bin(CargoAction::Run, "ejercicio_20"),
+            ["run", "--bin", "ejercicio_20"]
+        );
+        assert_eq!(
+            arguments_for_bin(CargoAction::Test, "ejercicio_20"),
+            ["test", "--bin", "ejercicio_20"]
+        );
+        assert_eq!(
+            arguments_for_bin(CargoAction::Check, "ejercicio_20"),
+            ["check", "--message-format=json"]
         );
     }
 

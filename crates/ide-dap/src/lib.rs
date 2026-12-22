@@ -17,12 +17,16 @@ pub struct DebugAdapter {
 
 impl DebugAdapter {
     pub async fn spawn(executable: &Path) -> Result<Self> {
-        let mut process = Command::new(executable)
+        Self::spawn_command(Command::new(executable)).await
+    }
+
+    pub async fn spawn_command(mut command: Command) -> Result<Self> {
+        let mut process = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .with_context(|| format!("could not start debug adapter {}", executable.display()))?;
+            .context("could not start debug adapter process")?;
         let input = process
             .stdin
             .take()
@@ -267,12 +271,123 @@ impl DebugAdapter {
 
 #[cfg(test)]
 mod tests {
+    use super::DebugAdapter;
     use serde_json::json;
+    use std::process::Stdio;
 
     #[test]
     fn launch_arguments_preserve_program_and_working_directory() {
         let request = json!({ "program": "/tmp/app", "cwd": "/tmp" });
         assert_eq!(request["program"], "/tmp/app");
         assert_eq!(request["cwd"], "/tmp");
+    }
+
+    #[tokio::test]
+    async fn fake_adapter_exercises_framing_events_and_debug_requests() {
+        let temp = tempfile::tempdir().expect("temporary adapter directory");
+        let log = temp.path().join("dap.log");
+        let script = r#"import json, os, sys
+log = os.environ["RUSTLANGIDE_FAKE_DAP_LOG"]
+while True:
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            sys.exit(0)
+        if line in (b"\r\n", b"\n"):
+            break
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":", 1)[1].strip())
+    request = json.loads(sys.stdin.buffer.read(length))
+    if request.get("type") == "event":
+        continue
+    command = request["command"]
+    with open(log, "a", encoding="utf-8") as stream:
+        stream.write(command + "\n")
+    body = {"threads": [{"id": 7}]} if command == "threads" else {}
+    response = {"seq": 100 + request["seq"], "type": "response", "request_seq": request["seq"], "success": True, "command": command, "body": body}
+    payload = json.dumps(response).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload)
+    if command == "configurationDone":
+        event = json.dumps({"seq": 999, "type": "event", "event": "stopped", "body": {"threadId": 7}}).encode()
+        sys.stdout.buffer.write(f"Content-Length: {len(event)}\r\n\r\n".encode() + event)
+    if command == "stepOut":
+        event = json.dumps({"seq": 1000, "type": "event", "event": "terminated", "body": {}}).encode()
+        sys.stdout.buffer.write(f"Content-Length: {len(event)}\r\n\r\n".encode() + event)
+    sys.stdout.buffer.flush()
+    if command == "disconnect":
+        sys.exit(0)
+"#;
+        let mut command = tokio::process::Command::new("python3");
+        command
+            .arg("-u")
+            .arg("-c")
+            .arg(script)
+            .env("RUSTLANGIDE_FAKE_DAP_LOG", &log)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let python = std::process::Command::new("python3")
+            .arg("--version")
+            .output();
+        if python.is_err() {
+            eprintln!("skipping fake DAP server test: python3 is unavailable");
+            return;
+        }
+        let executable = std::env::current_exe().expect("test executable path");
+        let mut adapter = DebugAdapter::spawn_command(command)
+            .await
+            .expect("fake adapter should start");
+        adapter.initialize().await.expect("initialize");
+        adapter
+            .set_breakpoints(temp.path().join("main.rs").as_path(), &[3, 8])
+            .await
+            .expect("setBreakpoints");
+        adapter
+            .launch(&executable, temp.path())
+            .await
+            .expect("launch");
+        adapter
+            .configuration_done()
+            .await
+            .expect("configurationDone");
+        assert_eq!(
+            adapter
+                .wait_for_event("stopped")
+                .await
+                .expect("stopped event")["event"],
+            "stopped"
+        );
+        assert_eq!(
+            adapter.first_thread_id().await.expect("thread list"),
+            Some(7)
+        );
+        adapter.continue_execution(7).await.expect("continue");
+        adapter.next(7).await.expect("next");
+        adapter.step_in(7).await.expect("stepIn");
+        adapter.step_out(7).await.expect("stepOut");
+        assert_eq!(
+            adapter
+                .wait_for_event("terminated")
+                .await
+                .expect("terminated event")["event"],
+            "terminated"
+        );
+        adapter.disconnect().await.expect("disconnect");
+        let commands = std::fs::read_to_string(log).expect("adapter request log");
+        assert_eq!(
+            commands.lines().collect::<Vec<_>>(),
+            [
+                "initialize",
+                "setBreakpoints",
+                "launch",
+                "configurationDone",
+                "threads",
+                "continue",
+                "next",
+                "stepIn",
+                "stepOut",
+                "disconnect"
+            ]
+        );
     }
 }

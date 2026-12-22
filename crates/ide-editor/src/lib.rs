@@ -5,6 +5,27 @@ use ropey::Rope;
 use tree_sitter::{InputEdit, Language, Parser, Point, Tree};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TomlSyntaxError {
+    pub range: Range<usize>,
+    pub message: String,
+}
+
+pub fn validate_toml(source: &str) -> Vec<TomlSyntaxError> {
+    taplo::parser::parse(source)
+        .errors
+        .into_iter()
+        .map(|error| TomlSyntaxError {
+            range: u32::from(error.range.start()) as usize..u32::from(error.range.end()) as usize,
+            message: error.message,
+        })
+        .collect()
+}
+
+pub fn format_toml(source: &str) -> String {
+    taplo::formatter::format(source, taplo::formatter::Options::default())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BufferChange {
     pub start_char: usize,
     pub old_end_char: usize,
@@ -376,7 +397,9 @@ fn comment_kind(comment: &str) -> TokenKind {
 
 #[cfg(test)]
 mod tests {
-    use super::{EditorBuffer, SourceLanguage, SyntaxDocument, TokenKind};
+    use super::{
+        EditorBuffer, SourceLanguage, SyntaxDocument, TokenKind, format_toml, validate_toml,
+    };
     use std::path::Path;
 
     #[test]
@@ -495,5 +518,16 @@ mod tests {
                 .iter()
                 .any(|span| span.kind == TokenKind::String)
         );
+    }
+
+    #[test]
+    fn taplo_formats_and_reports_toml_syntax_errors() {
+        assert_eq!(
+            format_toml("[package]\nname='demo'\nversion='0.1.0'"),
+            "[package]\nname = 'demo'\nversion = '0.1.0'\n"
+        );
+        let errors = validate_toml("[package\nname = 'demo'\n");
+        assert!(!errors.is_empty());
+        assert!(!errors[0].message.is_empty());
     }
 }

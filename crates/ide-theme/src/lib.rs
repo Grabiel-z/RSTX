@@ -52,6 +52,14 @@ pub fn icon(name: &str) -> Option<&'static [u8]> {
         "tests" => Some(include_bytes!("../assets/icons/folder-tests.svg")),
         "git" => Some(include_bytes!("../assets/icons/folder-git.svg")),
         "file" => Some(include_bytes!("../assets/icons/file.svg")),
+        "run" => Some(b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"M8 5v14l11-7z\"/></svg>"),
+        "debug" => Some(b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"M8 3 6 5m10-2 2 2M5 9h14M6 13h12m-11 4h10M9 6h6v12a3 3 0 0 1-6 0zM3 10l3 2m12-2 3 2M4 18l3-2m10 0 3 2\" fill=\"none\" stroke=\"#fff\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"),
+        "check" => Some(b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"m5 12 4 4L19 6\" fill=\"none\" stroke=\"#fff\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"),
+        "test" => Some(b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"M9 3h6m-5 0v6l-5 9a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-9V3M8 15h8\" fill=\"none\" stroke=\"#fff\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"),
+        "panel" => Some(b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\" fill=\"none\" stroke=\"#fff\" stroke-width=\"1.7\"/><path d=\"M3 14h18\" fill=\"none\" stroke=\"#fff\" stroke-width=\"1.7\"/></svg>"),
+        "minimize" => Some(b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"M5 12h14\" fill=\"none\" stroke=\"#fff\" stroke-width=\"1.7\" stroke-linecap=\"round\"/></svg>"),
+        "maximize" => Some(b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><rect x=\"5\" y=\"5\" width=\"14\" height=\"14\" rx=\"1.5\" fill=\"none\" stroke=\"#fff\" stroke-width=\"1.7\"/></svg>"),
+        "close" => Some(b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"m6 6 12 12M18 6 6 18\" fill=\"none\" stroke=\"#fff\" stroke-width=\"1.7\" stroke-linecap=\"round\"/></svg>"),
         _ => None,
     }
 }
@@ -73,7 +81,8 @@ mod tests {
     #[test]
     fn rust_workspace_icons_are_embedded() {
         for name in [
-            "rust", "toml", "lock", "folder", "src", "tests", "git", "file",
+            "rust", "toml", "lock", "folder", "src", "tests", "git", "file", "run", "debug",
+            "check", "test", "panel", "minimize", "maximize", "close",
         ] {
             assert!(icon(name).is_some(), "missing embedded icon: {name}");
         }

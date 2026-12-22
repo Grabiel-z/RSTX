@@ -53,8 +53,12 @@ struct RustIde {
     modal: Option<Modal>,
     query: String,
     lsp_sender: Option<tokio::sync::mpsc::UnboundedSender<LspCommand>>,
-    completions: Vec<String>,
+    completions: Vec<ide_lsp::CompletionEntry>,
     completion_index: usize,
+    snippet_tabstops: Vec<std::ops::Range<usize>>,
+    snippet_index: usize,
+    snippet_start: usize,
+    completion_anchor: (f32, f32),
     lsp_diagnostics: Vec<(PathBuf, Vec<ide_lsp::Diagnostic>)>,
     search_results: Vec<SearchResult>,
     search_generation: u64,
@@ -66,10 +70,14 @@ struct RustIde {
     debug_variables: Vec<String>,
     execution_location: Option<(PathBuf, usize)>,
     completion_generation: u64,
+    inlay_generation: u64,
+    last_inlay_window: Option<(PathBuf, u32, u32, u64)>,
     command_index: usize,
     quick_fixes: Vec<ide_lsp::QuickFix>,
     inlay_hints: Vec<(PathBuf, Vec<ide_lsp::InlayHint>)>,
     hover_text: Option<String>,
+    hover_generation: u64,
+    last_hover_position: Option<(PathBuf, u32, u32)>,
     line_blame: Option<(PathBuf, usize, String)>,
     dependencies: Vec<DependencyStatus>,
     path_completions: Vec<String>,
@@ -118,9 +126,17 @@ struct DependencyStatus {
 }
 
 type LspCompletionResult = (
-    Vec<String>,
+    Vec<ide_lsp::CompletionEntry>,
     Vec<(PathBuf, Vec<ide_lsp::Diagnostic>)>,
+);
+enum LspActorUpdate {
+    Diagnostics(Vec<(PathBuf, Vec<ide_lsp::Diagnostic>)>),
+    WorkspaceText(Vec<(PathBuf, String)>),
+    WorkspaceResources(Vec<ide_lsp::WorkspaceResourceUpdate>),
+}
+type LspInlayResult = (
     Vec<ide_lsp::InlayHint>,
+    Vec<(PathBuf, Vec<ide_lsp::Diagnostic>)>,
 );
 type RenderAnnotations<'a> = (&'a [(&'a str, u32)], &'a [(&'a str, u32)]);
 
@@ -187,9 +203,13 @@ enum LspCommand {
     Complete {
         path: PathBuf,
         position: ide_lsp::Position,
-        end_line: u32,
-        end_character: u32,
         reply: tokio::sync::oneshot::Sender<LspCompletionResult>,
+    },
+    InlayHints {
+        path: PathBuf,
+        start: ide_lsp::Position,
+        end: ide_lsp::Position,
+        reply: tokio::sync::oneshot::Sender<LspInlayResult>,
     },
     Definition {
         path: PathBuf,
@@ -210,8 +230,10 @@ enum LspCommand {
 }
 
 enum DebugCommand {
+    SetExecutable(PathBuf),
     Start {
         root: PathBuf,
+        bin_name: Option<String>,
         breakpoints: Vec<(PathBuf, Vec<u32>)>,
         reply: tokio::sync::oneshot::Sender<Result<DebugSnapshot, String>>,
     },
@@ -374,6 +396,10 @@ impl RustIde {
             lsp_sender: None,
             completions: Vec::new(),
             completion_index: 0,
+            snippet_tabstops: Vec::new(),
+            snippet_index: 0,
+            snippet_start: 0,
+            completion_anchor: (306.0, 56.0),
             lsp_diagnostics: Vec::new(),
             search_results: Vec::new(),
             search_generation: 0,
@@ -385,10 +411,14 @@ impl RustIde {
             debug_variables: Vec::new(),
             execution_location: None,
             completion_generation: 0,
+            inlay_generation: 0,
+            last_inlay_window: None,
             command_index: 0,
             quick_fixes: Vec::new(),
             inlay_hints: Vec::new(),
             hover_text: None,
+            hover_generation: 0,
+            last_hover_position: None,
             line_blame: None,
             dependencies: Vec::new(),
             path_completions: Vec::new(),
@@ -404,203 +434,9 @@ impl RustIde {
             this.update(cx, |ide, cx| {
                 match result {
                     Ok(path) => {
-                        ide.tool_status = format!("rust-analyzer: {}", path.display());
+                        ide.tool_status = "RA: Ready".to_owned();
                         ide.tool_error = false;
-                        let root = ide.root.clone();
-                        let (sender, mut receiver) =
-                            tokio::sync::mpsc::unbounded_channel::<LspCommand>();
-                        ide.lsp_sender = Some(sender);
-                        let (updates, mut update_receiver) = tokio::sync::mpsc::unbounded_channel::<Vec<(PathBuf, Vec<ide_lsp::Diagnostic>)>>();
-                        cx.spawn(async move |this, cx| {
-                            while let Some(batch) = update_receiver.recv().await {
-                                this.update(cx, |ide, cx| {
-                                    for (path, diagnostics) in batch {
-                                        ide.lsp_diagnostics.retain(|(old_path, _)| old_path != &path);
-                                        ide.lsp_diagnostics.push((path, diagnostics));
-                                    }
-                                    cx.notify();
-                                }).ok();
-                            }
-                        }).detach();
-                        let opened = ide
-                            .tabs
-                            .iter()
-                            .map(|tab| (tab.path.clone(), tab.buffer.to_string()))
-                            .collect::<Vec<_>>();
-                        for (file, contents) in opened {
-                            if let Some(sender) = &ide.lsp_sender {
-                                let _ = sender.send(LspCommand::Open {
-                                    path: file,
-                                    text: contents,
-                                });
-                            }
-                        }
-                        let server_path = path.clone();
-                        let actor_task = cx.background_spawn(async move {
-                            run_tokio_runtime(async move {
-                            let client = LspClient::spawn(&server_path, &root).await;
-                            let Ok(mut client) = client else {
-                                return;
-                            };
-                            let mut version = 1_i32;
-                            let mut server_alive = true;
-                            loop {
-                                let command = tokio::select! {
-                                    command = receiver.recv() => command,
-                                    result = client.poll_notification(), if server_alive => {
-                                        if result.is_err() { server_alive = false; continue; }
-                                        let diagnostics = client.take_diagnostics().into_iter().filter_map(|(uri, diagnostics)| ide_lsp::uri_path(&uri).map(|path| (path, diagnostics))).collect();
-                                        let _ = updates.send(diagnostics);
-                                        continue;
-                                    }
-                                };
-                                let Some(command) = command else { break; };
-                                match command {
-                                    LspCommand::Restart { documents } => {
-                                        if client.restart(&server_path, &root).await.is_err() {
-                                            break;
-                                        }
-                                        server_alive = true;
-                                        for (file, contents) in documents {
-                                            if let Ok(uri) = ide_lsp::file_uri(&file) {
-                                                let language = if file
-                                                    .extension()
-                                                    .is_some_and(|extension| extension == "toml")
-                                                {
-                                                    "toml"
-                                                } else {
-                                                    "rust"
-                                                };
-                                                let _ = client
-                                                    .did_open(&uri, language, 1, &contents)
-                                                    .await;
-                                            }
-                                        }
-                                    }
-                                    LspCommand::Open { path, text } => {
-                                        if let Ok(uri) = ide_lsp::file_uri(&path) {
-                                            let language = if path
-                                                .extension()
-                                                .is_some_and(|extension| extension == "toml")
-                                            {
-                                                "toml"
-                                            } else {
-                                                "rust"
-                                            };
-                                            let _ = client.did_open(&uri, language, 1, &text).await;
-                                        }
-                                    }
-                                    LspCommand::Change { path, text } => {
-                                        if let Ok(uri) = ide_lsp::file_uri(&path) {
-                                            version += 1;
-                                            let _ = client.did_change(&uri, version, &text).await;
-                                        }
-                                    }
-                                    LspCommand::Save { path, text } => {
-                                        if let Ok(uri) = ide_lsp::file_uri(&path) {
-                                            let _ = client.did_save(&uri, Some(&text)).await;
-                                        }
-                                    }
-                                    LspCommand::Complete {
-                                        path,
-                                        position,
-                                        end_line,
-                                        end_character,
-                                        reply,
-                                    } => {
-                                        let labels = if let Ok(uri) = ide_lsp::file_uri(&path) {
-                                            client
-                                                .completion(&uri, position)
-                                                .await
-                                                .map(ide_lsp::completion_labels)
-                                                .unwrap_or_default()
-                                        } else {
-                                            Vec::new()
-                                        };
-                                        let diagnostics = client
-                                            .take_diagnostics()
-                                            .into_iter()
-                                            .filter_map(|(uri, diagnostics)| {
-                                                ide_lsp::uri_path(&uri)
-                                                    .map(|path| (path, diagnostics))
-                                            })
-                                            .collect();
-                                        let hints = if let Ok(uri) = ide_lsp::file_uri(&path) {
-                                            client
-                                                .inlay_hints(
-                                                    &uri,
-                                                    ide_lsp::Position::new(0, 0),
-                                                    ide_lsp::Position::new(end_line, end_character),
-                                                )
-                                                .await
-                                                .unwrap_or_default()
-                                        } else {
-                                            Vec::new()
-                                        };
-                                        let _ = reply.send((labels, diagnostics, hints));
-                                    }
-                                    LspCommand::Definition {
-                                        path,
-                                        position,
-                                        reply,
-                                    } => {
-                                        let location = if let Ok(uri) = ide_lsp::file_uri(&path) {
-                                            client
-                                                .definition(&uri, position)
-                                                .await
-                                                .ok()
-                                                .flatten()
-                                                .and_then(|response| {
-                                                    ide_lsp::definition_path_line(Some(response))
-                                                })
-                                        } else {
-                                            None
-                                        };
-                                        let _ = reply.send(location);
-                                    }
-                                    LspCommand::CodeActions {
-                                        path,
-                                        position,
-                                        diagnostics,
-                                        reply,
-                                    } => {
-                                        let fixes = if let Ok(uri) = ide_lsp::file_uri(&path) {
-                                            client
-                                                .code_actions(&uri, position, position, diagnostics)
-                                                .await
-                                                .ok()
-                                                .flatten()
-                                                .map(ide_lsp::quick_fixes)
-                                                .unwrap_or_default()
-                                        } else {
-                                            Vec::new()
-                                        };
-                                        let _ = reply.send(fixes);
-                                    }
-                                    LspCommand::Hover {
-                                        path,
-                                        position,
-                                        reply,
-                                    } => {
-                                        let text = if let Ok(uri) = ide_lsp::file_uri(&path) {
-                                            client
-                                                .hover(&uri, position)
-                                                .await
-                                                .ok()
-                                                .flatten()
-                                                .and_then(|hover| ide_lsp::hover_text(Some(hover)))
-                                        } else {
-                                            None
-                                        };
-                                        let _ = reply.send(text);
-                                    }
-                                }
-                                let diagnostics: Vec<(PathBuf, Vec<ide_lsp::Diagnostic>)> = client.take_diagnostics().into_iter().filter_map(|(uri, diagnostics)| ide_lsp::uri_path(&uri).map(|path| (path, diagnostics))).collect();
-                                if !diagnostics.is_empty() { let _ = updates.send(diagnostics); }
-                            }
-                            })
-                        });
-                        actor_task.detach();
+                        ide.start_lsp_actor(path, cx);
                     }
                     Err(error) => {
                         ide.tool_status = format!("Tool download failed: {error}");
@@ -609,144 +445,8 @@ impl RustIde {
                 }
                 match debugger {
                     Ok(path) => {
-                        ide.debug_status = format!("CodeLLDB: {}", path.display());
-                        let (sender, mut receiver) =
-                            tokio::sync::mpsc::unbounded_channel::<DebugCommand>();
-                        ide.debug_sender = Some(sender);
-                        let debug_task = cx.background_spawn(async move {
-                            run_tokio_runtime(async move {
-                            let mut adapter: Option<ide_dap::DebugAdapter> = None;
-                            while let Some(command) = receiver.recv().await {
-                                match command {
-                                    DebugCommand::Start {
-                                        root,
-                                        breakpoints,
-                                        reply,
-                                    } => {
-                                        let result = async {
-                                            let program = ide_cargo::build_executable(&root)
-                                                .await
-                                                .map_err(|error| error.to_string())?;
-                                            let mut session = ide_dap::DebugAdapter::spawn(&path)
-                                                .await
-                                                .map_err(|error| error.to_string())?;
-                                            session
-                                                .initialize()
-                                                .await
-                                                .map_err(|error| error.to_string())?;
-                                            for (file, lines) in breakpoints {
-                                                session
-                                                    .set_breakpoints(&file, &lines)
-                                                    .await
-                                                    .map_err(|error| error.to_string())?;
-                                            }
-                                            session
-                                                .launch(&program, &root)
-                                                .await
-                                                .map_err(|error| error.to_string())?;
-                                            session
-                                                .configuration_done()
-                                                .await
-                                                .map_err(|error| error.to_string())?;
-                                            let snapshot = wait_for_debug_snapshot(&mut session).await?;
-                                            adapter = Some(session);
-                                            Ok::<DebugSnapshot, String>(snapshot)
-                                        }
-                                        .await;
-                                        if result.as_ref().is_ok_and(|snapshot| snapshot.terminated) { adapter = None; }
-                                        let _ = reply.send(result);
-                                    }
-                                    DebugCommand::Continue(reply) => {
-                                        if let Some(session) = &mut adapter
-                                            && let Ok(Some(thread)) =
-                                                session.first_thread_id().await
-                                        {
-                                            let result = session
-                                                .continue_execution(thread)
-                                                .await
-                                                .map_err(|error| error.to_string());
-                                            let result = match result {
-                                                Ok(_) => {
-                                                    wait_for_debug_snapshot(session).await
-                                                }
-                                                Err(error) => Err(error),
-                                            };
-                                            if result.as_ref().is_ok_and(|snapshot| snapshot.terminated) { adapter = None; }
-                                            let _ = reply.send(result);
-                                        }
-                                    }
-                                    DebugCommand::Next(reply) => {
-                                        if let Some(session) = &mut adapter
-                                            && let Ok(Some(thread)) =
-                                                session.first_thread_id().await
-                                        {
-                                            let result = session
-                                                .next(thread)
-                                                .await
-                                                .map_err(|error| error.to_string());
-                                            let result = match result {
-                                                Ok(_) => {
-                                                    wait_for_debug_snapshot(session).await
-                                                }
-                                                Err(error) => Err(error),
-                                            };
-                                            if result.as_ref().is_ok_and(|snapshot| snapshot.terminated) { adapter = None; }
-                                            let _ = reply.send(result);
-                                        }
-                                    }
-                                    DebugCommand::StepIn(reply) => {
-                                        if let Some(session) = &mut adapter
-                                            && let Ok(Some(thread)) =
-                                                session.first_thread_id().await
-                                        {
-                                            let result = session
-                                                .step_in(thread)
-                                                .await
-                                                .map_err(|error| error.to_string());
-                                            let result = match result {
-                                                Ok(_) => {
-                                                    wait_for_debug_snapshot(session).await
-                                                }
-                                                Err(error) => Err(error),
-                                            };
-                                            if result.as_ref().is_ok_and(|snapshot| snapshot.terminated) { adapter = None; }
-                                            let _ = reply.send(result);
-                                        }
-                                    }
-                                    DebugCommand::StepOut(reply) => {
-                                        if let Some(session) = &mut adapter
-                                            && let Ok(Some(thread)) =
-                                                session.first_thread_id().await
-                                        {
-                                            let result = session
-                                                .step_out(thread)
-                                                .await
-                                                .map_err(|error| error.to_string());
-                                            let result = match result {
-                                                Ok(_) => {
-                                                    wait_for_debug_snapshot(session).await
-                                                }
-                                                Err(error) => Err(error),
-                                            };
-                                            if result.as_ref().is_ok_and(|snapshot| snapshot.terminated) { adapter = None; }
-                                            let _ = reply.send(result);
-                                        }
-                                    }
-                                    DebugCommand::Stop => {
-                                        if let Some(session) = adapter.take() {
-                                            let _ = session.disconnect().await;
-                                        }
-                                    }
-                                    DebugCommand::SetBreakpoints { path, lines } => {
-                                        if let Some(session) = &mut adapter {
-                                            let _ = session.set_breakpoints(&path, &lines).await;
-                                        }
-                                    }
-                                }
-                            }
-                            })
-                        });
-                        debug_task.detach();
+                        ide.debug_status = "LLDB: Ready".to_owned();
+                        ide.start_debug_actor(path, cx);
                     }
                     Err(error) => {
                         ide.debug_status = format!("CodeLLDB unavailable: {error}");
@@ -878,23 +578,33 @@ impl RustIde {
         let path = tab.path.clone();
         let content = tab.buffer.to_string();
         let save = cx.background_spawn(async move {
-            std::fs::write(&path, &content)?;
-            let format_status = if path.extension().is_some_and(|extension| extension == "rs") {
+            let original = content;
+            let (content, format_status) = if path
+                .extension()
+                .is_some_and(|extension| extension == "toml")
+            {
+                (ide_editor::format_toml(&original), "formatted with Taplo")
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                std::fs::write(&path, &original)?;
                 match std::process::Command::new("rustfmt")
                     .args(["--edition", "2024"])
                     .arg(&path)
                     .current_dir(path.parent().unwrap_or(Path::new(".")))
                     .status()
                 {
-                    Ok(status) if status.success() => "formatted",
-                    Ok(_) => "format failed",
-                    Err(_) => "rustfmt unavailable",
+                    Ok(status) if status.success() => {
+                        (std::fs::read_to_string(&path)?, "formatted with rustfmt")
+                    }
+                    Ok(_) => (original.clone(), "rustfmt failed"),
+                    Err(_) => (original.clone(), "rustfmt unavailable"),
                 }
             } else {
-                "not applicable"
+                (original.clone(), "not applicable")
             };
-            let text = std::fs::read_to_string(&path)?;
-            Ok::<_, std::io::Error>((path, text, format_status, content))
+            if !path.extension().is_some_and(|extension| extension == "rs") {
+                std::fs::write(&path, &content)?;
+            }
+            Ok::<_, std::io::Error>((path, content, format_status, original))
         });
         cx.spawn(async move |this, cx| {
             let result = save.await;
@@ -933,6 +643,365 @@ impl RustIde {
         .detach();
     }
 
+    fn start_lsp_actor(&mut self, server_path: PathBuf, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<LspCommand>();
+        self.lsp_sender = Some(sender);
+        let (updates, mut update_receiver) =
+            tokio::sync::mpsc::unbounded_channel::<LspActorUpdate>();
+        cx.spawn(async move |this, cx| {
+            while let Some(update) = update_receiver.recv().await {
+                this.update(cx, |ide, cx| match update {
+                    LspActorUpdate::Diagnostics(batch) => {
+                        for (path, diagnostics) in batch {
+                            ide.lsp_diagnostics
+                                .retain(|(old_path, _)| old_path != &path);
+                            ide.lsp_diagnostics.push((path, diagnostics));
+                        }
+                    }
+                    LspActorUpdate::WorkspaceText(documents) => {
+                        for (path, text) in documents {
+                            if let Some(tab) = ide.tabs.iter_mut().find(|tab| tab.path == path) {
+                                let old = tab.buffer.to_string();
+                                let change =
+                                    tab.buffer.replace(0..tab.buffer.text().len_chars(), &text);
+                                tab.syntax.update(&old, &text, &change);
+                            }
+                        }
+                    }
+                    LspActorUpdate::WorkspaceResources(resources) => {
+                        for resource in resources {
+                            match resource {
+                                ide_lsp::WorkspaceResourceUpdate::Created(_) => {}
+                                ide_lsp::WorkspaceResourceUpdate::Renamed { old_uri, new_uri } => {
+                                    if let (Some(old), Some(new)) =
+                                        (ide_lsp::uri_path(&old_uri), ide_lsp::uri_path(&new_uri))
+                                    {
+                                        for entry in &mut ide.entries {
+                                            if let Ok(relative) = entry.path.strip_prefix(&old) {
+                                                entry.path = new.join(relative);
+                                                entry.relative = entry
+                                                    .path
+                                                    .strip_prefix(&ide.root)
+                                                    .unwrap_or(&entry.path)
+                                                    .to_path_buf();
+                                            }
+                                        }
+                                        for tab in &mut ide.tabs {
+                                            if let Ok(relative) = tab.path.strip_prefix(&old) {
+                                                tab.path = new.join(relative);
+                                            }
+                                        }
+                                    }
+                                }
+                                ide_lsp::WorkspaceResourceUpdate::Deleted(uri) => {
+                                    if let Some(deleted) = ide_lsp::uri_path(&uri) {
+                                        ide.entries
+                                            .retain(|entry| !entry.path.starts_with(&deleted));
+                                        let active_path =
+                                            ide.active_document().map(|tab| tab.path.clone());
+                                        ide.tabs.retain(|tab| !tab.path.starts_with(&deleted));
+                                        ide.active = active_path
+                                            .and_then(|path| {
+                                                ide.tabs.iter().position(|tab| tab.path == path)
+                                            })
+                                            .or_else(|| (!ide.tabs.is_empty()).then_some(0));
+                                    }
+                                }
+                            }
+                        }
+                        ide.refresh_workspace_entries(cx);
+                    }
+                })
+                .ok();
+                this.update(cx, |_, cx| cx.notify()).ok();
+            }
+        })
+        .detach();
+        let opened = self
+            .tabs
+            .iter()
+            .map(|tab| (tab.path.clone(), tab.buffer.to_string()))
+            .collect::<Vec<_>>();
+        for (path, text) in opened {
+            if let Some(sender) = &self.lsp_sender {
+                let _ = sender.send(LspCommand::Open { path, text });
+            }
+        }
+        let actor_task = cx.background_spawn(async move {
+            run_tokio_runtime(async move {
+                let mut client = loop {
+                    match LspClient::spawn(&server_path, &root).await {
+                        Ok(client) => break client,
+                        Err(_) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+                    }
+                };
+                let mut version = 1_i32;
+                let mut server_alive = true;
+                loop {
+                    let command = tokio::select! {
+                        command = receiver.recv() => command,
+                        result = client.poll_notification(), if server_alive => {
+                            if result.is_err() { server_alive = false; continue; }
+                            let diagnostics = client.take_diagnostics().into_iter().filter_map(|(uri, diagnostics)| ide_lsp::uri_path(&uri).map(|path| (path, diagnostics))).collect();
+                            let _ = updates.send(LspActorUpdate::Diagnostics(diagnostics));
+                            let resources = client.take_workspace_resource_updates();
+                            if !resources.is_empty() { let _ = updates.send(LspActorUpdate::WorkspaceResources(resources)); }
+                            let documents: Vec<(PathBuf, String)> = client.take_workspace_updates().into_iter().filter_map(|(uri, text)| ide_lsp::uri_path(&uri).map(|path| (path, text))).collect();
+                            if !documents.is_empty() { let _ = updates.send(LspActorUpdate::WorkspaceText(documents)); }
+                            continue;
+                        }
+                    };
+                    let Some(command) = command else { break; };
+                    match command {
+                        LspCommand::Restart { documents } => {
+                            if client.restart(&server_path, &root).await.is_err() {
+                                server_alive = false;
+                                continue;
+                            }
+                            server_alive = true;
+                            for (file, contents) in documents {
+                                if let Ok(uri) = ide_lsp::file_uri(&file) {
+                                    let language = if file
+                                        .extension()
+                                        .is_some_and(|extension| extension == "toml")
+                                    {
+                                        "toml"
+                                    } else {
+                                        "rust"
+                                    };
+                                    let _ = client.did_open(&uri, language, 1, &contents).await;
+                                }
+                            }
+                        }
+                        LspCommand::Open { path, text } => {
+                            if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                let language = if path
+                                    .extension()
+                                    .is_some_and(|extension| extension == "toml")
+                                {
+                                    "toml"
+                                } else {
+                                    "rust"
+                                };
+                                let _ = client.did_open(&uri, language, 1, &text).await;
+                            }
+                        }
+                        LspCommand::Change { path, text } => {
+                            if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                version += 1;
+                                let _ = client.did_change(&uri, version, &text).await;
+                            }
+                        }
+                        LspCommand::Save { path, text } => {
+                            if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                let _ = client.did_save(&uri, Some(&text)).await;
+                            }
+                        }
+                        LspCommand::Complete { path, position, reply } => {
+                            let labels = if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                client.completion(&uri, position).await.map(ide_lsp::completion_entries).unwrap_or_default()
+                            } else { Vec::new() };
+                            let diagnostics = client.take_diagnostics().into_iter().filter_map(|(uri, diagnostics)| ide_lsp::uri_path(&uri).map(|path| (path, diagnostics))).collect();
+                            let _ = reply.send((labels, diagnostics));
+                        }
+                        LspCommand::InlayHints { path, start, end, reply } => {
+                            let hints = if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                client.inlay_hints(&uri, start, end).await.unwrap_or_default()
+                            } else { Vec::new() };
+                            let diagnostics = client.take_diagnostics().into_iter().filter_map(|(uri, diagnostics)| ide_lsp::uri_path(&uri).map(|path| (path, diagnostics))).collect();
+                            let _ = reply.send((hints, diagnostics));
+                        }
+                        LspCommand::Definition { path, position, reply } => {
+                            let location = if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                client.definition(&uri, position).await.ok().flatten().and_then(|response| ide_lsp::definition_path_line(Some(response)))
+                            } else { None };
+                            let _ = reply.send(location);
+                        }
+                        LspCommand::CodeActions { path, position, diagnostics, reply } => {
+                            let fixes = if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                client.code_actions(&uri, position, position, diagnostics).await.ok().flatten().map(ide_lsp::quick_fixes).unwrap_or_default()
+                            } else { Vec::new() };
+                            let _ = reply.send(fixes);
+                        }
+                        LspCommand::Hover { path, position, reply } => {
+                            let text = if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                client.hover(&uri, position).await.ok().flatten().and_then(|hover| ide_lsp::hover_text(Some(hover)))
+                            } else { None };
+                            let _ = reply.send(text);
+                        }
+                    }
+                    let diagnostics: Vec<(PathBuf, Vec<ide_lsp::Diagnostic>)> = client.take_diagnostics().into_iter().filter_map(|(uri, diagnostics)| ide_lsp::uri_path(&uri).map(|path| (path, diagnostics))).collect();
+                    if !diagnostics.is_empty() { let _ = updates.send(LspActorUpdate::Diagnostics(diagnostics)); }
+                    let resources = client.take_workspace_resource_updates();
+                    if !resources.is_empty() { let _ = updates.send(LspActorUpdate::WorkspaceResources(resources)); }
+                    let documents = client.take_workspace_updates().into_iter().filter_map(|(uri, text)| ide_lsp::uri_path(&uri).map(|path| (path, text))).collect::<Vec<_>>();
+                    if !documents.is_empty() { let _ = updates.send(LspActorUpdate::WorkspaceText(documents)); }
+                }
+            })
+        });
+        actor_task.detach();
+    }
+
+    fn refresh_workspace_entries(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let scan = cx.background_spawn(async move { scan_workspace(&root) });
+        cx.spawn(async move |this, cx| {
+            if let Ok(entries) = scan.await {
+                this.update(cx, |ide, cx| {
+                    ide.entries = entries;
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn start_debug_actor(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DebugCommand>();
+        self.debug_sender = Some(sender);
+        let debug_task = cx.background_spawn(async move {
+            run_tokio_runtime(async move {
+                let mut adapter_path = path;
+                let mut adapter: Option<ide_dap::DebugAdapter> = None;
+                while let Some(command) = receiver.recv().await {
+                    match command {
+                        DebugCommand::SetExecutable(new_path) => {
+                            adapter = None;
+                            adapter_path = new_path;
+                        }
+                        DebugCommand::Start {
+                            root,
+                            bin_name,
+                            breakpoints,
+                            reply,
+                        } => {
+                            let result = async {
+                                let program =
+                                    ide_cargo::build_executable_for_bin(&root, bin_name.as_deref())
+                                        .await
+                                        .map_err(|error| error.to_string())?;
+                                let mut session = ide_dap::DebugAdapter::spawn(&adapter_path)
+                                    .await
+                                    .map_err(|error| error.to_string())?;
+                                session
+                                    .initialize()
+                                    .await
+                                    .map_err(|error| error.to_string())?;
+                                for (file, lines) in breakpoints {
+                                    session
+                                        .set_breakpoints(&file, &lines)
+                                        .await
+                                        .map_err(|error| error.to_string())?;
+                                }
+                                session
+                                    .launch(&program, &root)
+                                    .await
+                                    .map_err(|error| error.to_string())?;
+                                session
+                                    .configuration_done()
+                                    .await
+                                    .map_err(|error| error.to_string())?;
+                                let snapshot = wait_for_debug_snapshot(&mut session).await?;
+                                adapter = Some(session);
+                                Ok::<DebugSnapshot, String>(snapshot)
+                            }
+                            .await;
+                            if result.as_ref().is_ok_and(|snapshot| snapshot.terminated) {
+                                adapter = None;
+                            }
+                            let _ = reply.send(result);
+                        }
+                        DebugCommand::Continue(reply) => {
+                            if let Some(session) = &mut adapter
+                                && let Ok(Some(thread)) = session.first_thread_id().await
+                            {
+                                let result = session
+                                    .continue_execution(thread)
+                                    .await
+                                    .map_err(|error| error.to_string());
+                                let result = match result {
+                                    Ok(_) => wait_for_debug_snapshot(session).await,
+                                    Err(error) => Err(error),
+                                };
+                                if result.as_ref().is_ok_and(|snapshot| snapshot.terminated) {
+                                    adapter = None;
+                                }
+                                let _ = reply.send(result);
+                            }
+                        }
+                        DebugCommand::Next(reply) => {
+                            if let Some(session) = &mut adapter
+                                && let Ok(Some(thread)) = session.first_thread_id().await
+                            {
+                                let result = session
+                                    .next(thread)
+                                    .await
+                                    .map_err(|error| error.to_string());
+                                let result = match result {
+                                    Ok(_) => wait_for_debug_snapshot(session).await,
+                                    Err(error) => Err(error),
+                                };
+                                if result.as_ref().is_ok_and(|snapshot| snapshot.terminated) {
+                                    adapter = None;
+                                }
+                                let _ = reply.send(result);
+                            }
+                        }
+                        DebugCommand::StepIn(reply) => {
+                            if let Some(session) = &mut adapter
+                                && let Ok(Some(thread)) = session.first_thread_id().await
+                            {
+                                let result = session
+                                    .step_in(thread)
+                                    .await
+                                    .map_err(|error| error.to_string());
+                                let result = match result {
+                                    Ok(_) => wait_for_debug_snapshot(session).await,
+                                    Err(error) => Err(error),
+                                };
+                                if result.as_ref().is_ok_and(|snapshot| snapshot.terminated) {
+                                    adapter = None;
+                                }
+                                let _ = reply.send(result);
+                            }
+                        }
+                        DebugCommand::StepOut(reply) => {
+                            if let Some(session) = &mut adapter
+                                && let Ok(Some(thread)) = session.first_thread_id().await
+                            {
+                                let result = session
+                                    .step_out(thread)
+                                    .await
+                                    .map_err(|error| error.to_string());
+                                let result = match result {
+                                    Ok(_) => wait_for_debug_snapshot(session).await,
+                                    Err(error) => Err(error),
+                                };
+                                if result.as_ref().is_ok_and(|snapshot| snapshot.terminated) {
+                                    adapter = None;
+                                }
+                                let _ = reply.send(result);
+                            }
+                        }
+                        DebugCommand::Stop => {
+                            if let Some(session) = adapter.take() {
+                                let _ = session.disconnect().await;
+                            }
+                        }
+                        DebugCommand::SetBreakpoints { path, lines } => {
+                            if let Some(session) = &mut adapter {
+                                let _ = session.set_breakpoints(&path, &lines).await;
+                            }
+                        }
+                    }
+                }
+            })
+        });
+        debug_task.detach();
+    }
+
     fn retry_toolchain(&mut self, cx: &mut Context<Self>) {
         self.tool_status = "Downloading Rust tools…".to_owned();
         self.tool_error = false;
@@ -947,16 +1016,24 @@ impl RustIde {
             this.update(cx, |ide, cx| {
                 match result {
                     Ok((analyzer, debugger)) => {
-                        ide.tool_status = if ide.lsp_sender.is_none() || ide.debug_sender.is_none()
-                        {
-                            "Tools installed; restart RustlangIDE to activate them".to_owned()
+                        let documents = ide
+                            .tabs
+                            .iter()
+                            .map(|tab| (tab.path.clone(), tab.buffer.to_string()))
+                            .collect();
+                        let restarted = ide.lsp_sender.as_ref().is_some_and(|sender| {
+                            sender.send(LspCommand::Restart { documents }).is_ok()
+                        });
+                        if !restarted {
+                            ide.start_lsp_actor(analyzer.clone(), cx);
+                        }
+                        if let Some(sender) = &ide.debug_sender {
+                            let _ = sender.send(DebugCommand::SetExecutable(debugger.clone()));
                         } else {
-                            format!(
-                                "Tools ready: {}, {}",
-                                analyzer.display(),
-                                debugger.display()
-                            )
-                        };
+                            ide.start_debug_actor(debugger.clone(), cx);
+                        }
+                        ide.tool_status = "RA: Ready · LLDB: Ready".to_owned();
+                        ide.debug_status = "LLDB: Ready".to_owned();
                         ide.tool_error = false;
                     }
                     Err(error) => {
@@ -1005,13 +1082,20 @@ impl RustIde {
             action.arguments().first().copied().unwrap_or("")
         );
         let root = self.root.clone();
+        let bin_name = self
+            .active_document()
+            .and_then(|document| selected_bin(&root, &document.path));
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let task = cx.background_spawn(async move {
             run_tokio_runtime(async move {
-                ide_cargo::run(action, &root, move |event| {
+                let on_event = move |event| {
                     let _ = sender.send(event);
-                })
-                .await
+                };
+                if let Some(bin_name) = bin_name.as_deref() {
+                    ide_cargo::run_bin(action, &root, bin_name, on_event).await
+                } else {
+                    ide_cargo::run(action, &root, on_event).await
+                }
             })
             .and_then(|status| status.map_err(|error| error.to_string()))
         });
@@ -1060,6 +1144,9 @@ impl RustIde {
             return;
         };
         let root = self.root.clone();
+        let bin_name = self
+            .active_document()
+            .and_then(|document| selected_bin(&root, &document.path));
         let breakpoints = self
             .breakpoints
             .iter()
@@ -1073,6 +1160,7 @@ impl RustIde {
         let (reply, response) = tokio::sync::oneshot::channel();
         let _ = sender.send(DebugCommand::Start {
             root,
+            bin_name,
             breakpoints,
             reply,
         });
@@ -1257,17 +1345,13 @@ impl RustIde {
         let path = tab.path.clone();
         let text = tab.buffer.to_string();
         let cursor = tab.buffer.cursor();
-        let end_line = tab.buffer.line_count().saturating_sub(1) as u32;
-        let end_character = tab
-            .buffer
-            .line(tab.buffer.line_count().saturating_sub(1))
-            .map_or(0, |line| line.encode_utf16().count()) as u32;
         let prefix = tab.buffer.text().slice(..cursor).to_string();
         let line = prefix.bytes().filter(|byte| *byte == b'\n').count() as u32;
         let character = prefix
             .rsplit('\n')
             .next()
             .map_or(0, |tail| tail.encode_utf16().count()) as u32;
+        self.completion_anchor = (306.0 + character as f32 * 7.8, 56.0 + line as f32 * 22.0);
         self.update_path_completions(path.clone(), prefix, cx);
         let Some(sender) = self.lsp_sender.clone() else {
             return;
@@ -1281,22 +1365,16 @@ impl RustIde {
             let generation = self.completion_generation;
             let (reply, response) = tokio::sync::oneshot::channel();
             let _ = sender.send(LspCommand::Complete {
-                path,
+                path: path.clone(),
                 position: ide_lsp::Position::new(line, character),
-                end_line,
-                end_character,
                 reply,
             });
             cx.spawn(async move |this, cx| {
-                if let Ok((labels, diagnostics, hints)) = response.await {
+                if let Ok((labels, diagnostics)) = response.await {
                     this.update(cx, |ide, cx| {
                         if ide.completion_generation == generation {
                             ide.completions = labels;
                             ide.completion_index = 0;
-                            if let Some(path) = ide.active_document().map(|tab| tab.path.clone()) {
-                                ide.inlay_hints.retain(|(hint_path, _)| hint_path != &path);
-                                ide.inlay_hints.push((path, hints));
-                            }
                             for (path, diagnostics) in diagnostics {
                                 ide.lsp_diagnostics
                                     .retain(|(old_path, _)| old_path != &path);
@@ -1331,6 +1409,66 @@ impl RustIde {
                 }
             })
             .ok();
+        })
+        .detach();
+    }
+
+    fn request_inlay_hints(
+        &mut self,
+        path: PathBuf,
+        start: ide_lsp::Position,
+        end: ide_lsp::Position,
+        cx: &mut Context<Self>,
+    ) {
+        let fingerprint = self
+            .tabs
+            .iter()
+            .find(|tab| tab.path == path)
+            .map(|tab| {
+                let rope = tab.buffer.text();
+                let first = (start.line as usize).min(rope.len_lines().saturating_sub(1));
+                let last = (end.line as usize).min(rope.len_lines().saturating_sub(1));
+                let source = rope
+                    .slice(rope.line_to_char(first)..rope.line_to_char(last.saturating_add(1)))
+                    .to_string();
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(&source, &mut hasher);
+                std::hash::Hasher::finish(&hasher)
+            })
+            .unwrap_or_default();
+        let window = (path.clone(), start.line, end.line, fingerprint);
+        if self.last_inlay_window.as_ref() == Some(&window) {
+            return;
+        }
+        self.last_inlay_window = Some(window);
+        let Some(sender) = self.lsp_sender.clone() else {
+            return;
+        };
+        self.inlay_generation = self.inlay_generation.wrapping_add(1);
+        let generation = self.inlay_generation;
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let _ = sender.send(LspCommand::InlayHints {
+            path: path.clone(),
+            start,
+            end,
+            reply,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((hints, diagnostics)) = response.await {
+                this.update(cx, |ide, cx| {
+                    if ide.inlay_generation == generation {
+                        ide.inlay_hints.retain(|(hint_path, _)| hint_path != &path);
+                        ide.inlay_hints.push((path, hints));
+                        for (path, diagnostics) in diagnostics {
+                            ide.lsp_diagnostics
+                                .retain(|(old_path, _)| old_path != &path);
+                            ide.lsp_diagnostics.push((path, diagnostics));
+                        }
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
         })
         .detach();
     }
@@ -1421,13 +1559,29 @@ impl RustIde {
         };
         let path = tab.path.clone();
         let prefix = tab.buffer.text().slice(..tab.buffer.cursor()).to_string();
-        let position = ide_lsp::Position::new(
-            prefix.bytes().filter(|byte| *byte == b'\n').count() as u32,
-            prefix
-                .rsplit('\n')
-                .next()
-                .map_or(0, |tail| tail.encode_utf16().count()) as u32,
-        );
+        let line = prefix.bytes().filter(|byte| *byte == b'\n').count() as u32;
+        let character = prefix
+            .rsplit('\n')
+            .next()
+            .map_or(0, |tail| tail.encode_utf16().count()) as u32;
+        self.request_hover_at(path, line, character, cx);
+    }
+
+    fn request_hover_at(
+        &mut self,
+        path: PathBuf,
+        line: u32,
+        character: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.last_hover_position.as_ref() == Some(&(path.clone(), line, character)) {
+            return;
+        }
+        self.last_hover_position = Some((path.clone(), line, character));
+        self.hover_generation = self.hover_generation.wrapping_add(1);
+        let generation = self.hover_generation;
+        self.hover_text = None;
+        let position = ide_lsp::Position::new(line, character);
         let Some(sender) = self.lsp_sender.clone() else {
             return;
         };
@@ -1440,8 +1594,10 @@ impl RustIde {
         cx.spawn(async move |this, cx| {
             if let Ok(text) = response.await {
                 this.update(cx, |ide, cx| {
-                    ide.hover_text = text;
-                    cx.notify();
+                    if ide.hover_generation == generation {
+                        ide.hover_text = text;
+                        cx.notify();
+                    }
                 })
                 .ok();
             }
@@ -1536,6 +1692,14 @@ impl RustIde {
             return;
         };
         self.quick_fixes.clear();
+        if matches!(
+            fix.edit.document_changes.as_ref(),
+            Some(ide_lsp::DocumentChanges::Operations(_))
+        ) {
+            self.status = "Quick fix uses unsupported file operations".to_owned();
+            cx.notify();
+            return;
+        }
         let mut edits_by_path =
             std::collections::BTreeMap::<PathBuf, Vec<ide_lsp::TextEdit>>::new();
         if let Some(changes) = fix.edit.changes {
@@ -1558,47 +1722,57 @@ impl RustIde {
                 }
             }
         }
-        let mut disk_edits = Vec::new();
-        let mut changed_documents = Vec::new();
+        if edits_by_path.keys().any(|path| {
+            let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            !resolved.starts_with(&self.root)
+        }) {
+            self.status = "Quick fix targets a file outside this workspace".to_owned();
+            cx.notify();
+            return;
+        }
+        let mut disk_edits = std::collections::BTreeMap::new();
+        let mut open_edits = std::collections::BTreeMap::new();
         for (path, edits) in edits_by_path {
-            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == path) {
-                let old = tab.buffer.to_string();
-                let new = apply_text_edits(&old, &edits);
-                let change = tab.buffer.replace(0..tab.buffer.text().len_chars(), &new);
-                tab.syntax.update(&old, &new, &change);
-                changed_documents.push((path, new));
+            if self.tabs.iter().any(|tab| tab.path == path) {
+                open_edits.insert(path, edits);
             } else {
-                disk_edits.push((path, edits));
+                disk_edits.insert(path, edits);
             }
         }
-        if !disk_edits.is_empty() {
-            let task = cx.background_spawn(async move {
-                for (path, edits) in disk_edits {
-                    let text = std::fs::read_to_string(&path)?;
-                    std::fs::write(path, apply_text_edits(&text, &edits))?;
+        let task = cx.background_spawn(async move {
+            apply_disk_text_edits(&disk_edits)?;
+            Ok::<_, std::io::Error>(open_edits)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |ide, _cx| match result {
+                Ok(open_edits) => {
+                    let mut changed_documents = Vec::new();
+                    for (path, edits) in open_edits {
+                        if let Some(tab) = ide.tabs.iter_mut().find(|tab| tab.path == path) {
+                            let old = tab.buffer.to_string();
+                            let new = apply_text_edits(&old, &edits);
+                            let change = tab.buffer.replace(0..tab.buffer.text().len_chars(), &new);
+                            tab.syntax.update(&old, &new, &change);
+                            changed_documents.push((path, new));
+                        }
+                    }
+                    if let Some(sender) = &ide.lsp_sender {
+                        for (path, text) in changed_documents {
+                            let _ = sender.send(LspCommand::Change { path, text });
+                        }
+                    }
                 }
-                Ok::<_, std::io::Error>(())
-            });
-            cx.spawn(async move |this, cx| {
-                if let Err(error) = task.await {
-                    this.update(cx, |ide, cx| {
-                        ide.status = format!("Quick fix failed: {error}");
-                        cx.notify();
-                    })
-                    .ok();
-                }
+                Err(error) => ide.status = format!("Quick fix failed: {error}"),
             })
-            .detach();
-        }
-        if let Some(sender) = &self.lsp_sender {
-            for (path, text) in changed_documents {
-                let _ = sender.send(LspCommand::Change { path, text });
-            }
-        }
+            .ok();
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
         cx.notify();
     }
 
-    fn accept_completion(&mut self, label: &str) {
+    fn accept_completion(&mut self, insert_text: &str, tabstops: &[std::ops::Range<usize>]) {
         let Some(tab) = self.active_document_mut() else {
             return;
         };
@@ -1610,11 +1784,67 @@ impl RustIde {
             .rev()
             .take_while(|(_, character)| character.is_alphanumeric() || *character == '_')
             .count();
-        let change = tab
-            .buffer
-            .replace(cursor.saturating_sub(start)..cursor, label);
+        let insertion_start = cursor.saturating_sub(start);
+        let change = tab.buffer.replace(insertion_start..cursor, insert_text);
         let new = tab.buffer.to_string();
         tab.syntax.update(&old, &new, &change);
+        self.snippet_tabstops = tabstops.to_vec();
+        self.snippet_index = 0;
+        self.snippet_start = insertion_start;
+        self.select_snippet_tabstop(insertion_start);
+    }
+
+    fn select_snippet_tabstop(&mut self, insertion_start: usize) {
+        let Some(range) = self.snippet_tabstops.get(self.snippet_index).cloned() else {
+            self.snippet_tabstops.clear();
+            return;
+        };
+        let mut completed = false;
+        if let Some(tab) = self.active_document_mut() {
+            let start = insertion_start + range.start;
+            let end = insertion_start + range.end;
+            tab.buffer.move_cursor(start, false);
+            if end > start {
+                tab.buffer.move_cursor(end, true);
+            } else if self.snippet_index + 1 == self.snippet_tabstops.len() {
+                completed = true;
+            }
+        }
+        if completed {
+            self.snippet_tabstops.clear();
+        }
+    }
+
+    fn move_snippet_tabstop(&mut self, forward: bool) {
+        if self.snippet_tabstops.is_empty() {
+            return;
+        }
+        if forward {
+            if self.snippet_index + 1 >= self.snippet_tabstops.len() {
+                self.snippet_tabstops.clear();
+                return;
+            }
+            self.snippet_index += 1;
+        } else {
+            self.snippet_index = self.snippet_index.saturating_sub(1);
+        }
+        let Some(range) = self.snippet_tabstops.get(self.snippet_index).cloned() else {
+            self.snippet_tabstops.clear();
+            return;
+        };
+        let insertion_start = self.snippet_start;
+        let start = insertion_start + range.start;
+        let end = insertion_start + range.end;
+        let final_empty = end == start && self.snippet_index + 1 == self.snippet_tabstops.len();
+        if let Some(tab) = self.active_document_mut() {
+            tab.buffer.move_cursor(start, false);
+            if end > start {
+                tab.buffer.move_cursor(end, true);
+            }
+        }
+        if final_empty {
+            self.snippet_tabstops.clear();
+        }
     }
 
     fn accept_path_completion(&mut self, label: &str) {
@@ -1655,7 +1885,13 @@ impl RustIde {
         let key = event.keystroke.key.as_str();
         let command = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let shift = event.keystroke.modifiers.shift;
+        self.hover_generation = self.hover_generation.wrapping_add(1);
+        self.last_hover_position = None;
         self.hover_text = None;
+        self.line_blame = None;
+        if self.completions.is_empty() && key != "tab" {
+            self.snippet_tabstops.clear();
+        }
         if !self.path_completions.is_empty() && key == "escape" {
             self.path_completions.clear();
         } else if !self.path_completions.is_empty() && matches!(key, "enter" | "tab") {
@@ -1680,6 +1916,8 @@ impl RustIde {
             self.request_quick_fixes(cx);
         } else if key == "f12" {
             self.go_to_definition(cx);
+        } else if self.completions.is_empty() && key == "tab" && !self.snippet_tabstops.is_empty() {
+            self.move_snippet_tabstop(!shift);
         } else if !self.completions.is_empty() && key == "escape" {
             self.completions.clear();
         } else if !self.completions.is_empty() && key == "down" {
@@ -1691,7 +1929,7 @@ impl RustIde {
             let choice = self.completions.get(self.completion_index).cloned();
             self.completions.clear();
             if let Some(choice) = choice {
-                self.accept_completion(&choice);
+                self.accept_completion(&choice.insert_text, &choice.tabstops);
             }
         } else if command && key.eq_ignore_ascii_case("p") {
             self.choose_modal(Modal::QuickOpen);
@@ -1814,15 +2052,16 @@ impl RustIde {
         {
             self.edit_active(character);
         }
-        let completion_trigger = event
-            .keystroke
-            .key_char
-            .as_deref()
-            .is_some_and(|character| {
-                character
-                    .chars()
-                    .any(|ch| ch.is_alphanumeric() || ch == '.' || ch == ':')
-            });
+        let completion_trigger = (command && key.eq_ignore_ascii_case("space"))
+            || event
+                .keystroke
+                .key_char
+                .as_deref()
+                .is_some_and(|character| {
+                    character
+                        .chars()
+                        .any(|ch| ch.is_alphanumeric() || ch == '.' || ch == ':')
+                });
         self.sync_lsp(cx, completion_trigger);
         cx.notify();
     }
@@ -1847,10 +2086,9 @@ impl RustIde {
         self.request_blame(line, cx);
     }
 
-    fn drag_line(&mut self, line: usize, event: &MouseMoveEvent) {
-        if !self.selecting {
-            return;
-        }
+    fn drag_line(&mut self, line: usize, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let mut hover = None;
+        let selecting = self.selecting;
         if let Some(tab) = self.active_document_mut() {
             let prefix_chars = tab
                 .buffer
@@ -1858,10 +2096,23 @@ impl RustIde {
                 .line_to_char(line.min(tab.buffer.line_count() - 1));
             let line_text = tab.buffer.line(line).unwrap_or_default();
             let relative_x = ((event.position.x - px(306.)) / px(8.)).max(0.) as usize;
-            tab.buffer.move_cursor(
-                prefix_chars + relative_x.min(line_text.chars().count()),
-                true,
-            );
+            let character = relative_x.min(line_text.chars().count());
+            if selecting {
+                tab.buffer.move_cursor(prefix_chars + character, true);
+            } else {
+                let text_before = tab.buffer.text().slice(..prefix_chars).to_string();
+                let hover_line = text_before.bytes().filter(|byte| *byte == b'\n').count() as u32;
+                let hover_column = line_text
+                    .chars()
+                    .take(character)
+                    .collect::<String>()
+                    .encode_utf16()
+                    .count() as u32;
+                hover = Some((tab.path.clone(), hover_line, hover_column));
+            }
+        }
+        if let Some((path, line, character)) = hover {
+            self.request_hover_at(path, line, character, cx);
         }
     }
 
@@ -1893,35 +2144,60 @@ fn completion_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoEl
     }
     let mut popup = div()
         .absolute()
-        .top(px(90.))
-        .left(px(310.))
+        .top(px(ide.completion_anchor.1))
+        .left(px(ide.completion_anchor.0))
         .w(px(340.))
         .max_h(px(260.))
         .overflow_hidden()
         .flex()
         .flex_col()
-        .bg(rgb(0x1e2228))
+        .bg(rgb(0x21252b))
         .border_1()
-        .border_color(rgb(0x61afef))
+        .border_color(rgb(0x3e4451))
         .shadow_lg();
-    for (index, label) in ide.completions.iter().take(12).enumerate() {
-        let text = label.clone();
+    for (index, item) in ide.completions.iter().take(12).enumerate() {
+        let completion = item.clone();
         popup = popup.child(
             div()
                 .px_2()
-                .py_1()
-                .text_sm()
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(12.))
                 .bg(if index == ide.completion_index {
-                    rgb(0x3e4451)
+                    rgb(0x2c313c)
                 } else {
-                    rgb(0x1e2228)
+                    rgb(0x21252b)
                 })
                 .text_color(rgb(0xd7dae0))
-                .child(label.clone())
+                .child(
+                    div()
+                        .w(px(42.))
+                        .text_color(rgb(0x61afef))
+                        .child(item.kind.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(item.label.clone()),
+                )
+                .child(
+                    div()
+                        .max_w(px(130.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(rgb(0x7f8793))
+                        .child(item.detail.clone()),
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |ide, _, _, cx| {
-                        ide.accept_completion(&text);
+                        ide.accept_completion(&completion.insert_text, &completion.tabstops);
                         ide.completions.clear();
                         cx.notify();
                     }),
@@ -2077,7 +2353,7 @@ fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
                 .px_1()
                 .text_color(rgb(0x7f8793))
                 .hover(|style| style.text_color(rgb(0xd7dae0)))
-                .child("×")
+                .child(toolbar_icon("close"))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |ide, _, _, cx| {
@@ -2102,14 +2378,14 @@ fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
             .h_full()
             .window_control_area(WindowControlArea::Drag),
     )
-    .child(cargo_button(ide, cx, "▶ Run", CargoAction::Run))
+    .child(cargo_button(ide, cx, "Run", "run", CargoAction::Run))
     .child(debug_button(
         ide,
         cx,
         if ide.debug_status == "Debugging" {
             "Continue"
         } else {
-            "⚙ Debug"
+            "Debug"
         },
         if ide.debug_status == "Debugging" {
             DebugButton::Continue
@@ -2117,8 +2393,8 @@ fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
             DebugButton::Start
         },
     ))
-    .child(cargo_button(ide, cx, "✓ Check", CargoAction::Check))
-    .child(cargo_button(ide, cx, "▷ Test", CargoAction::Test))
+    .child(cargo_button(ide, cx, "Check", "check", CargoAction::Check))
+    .child(cargo_button(ide, cx, "Test", "test", CargoAction::Test))
     .child(debug_button(ide, cx, "Over", DebugButton::Next))
     .child(debug_button(ide, cx, "Into", DebugButton::StepIn))
     .child(debug_button(ide, cx, "Out", DebugButton::StepOut))
@@ -2129,13 +2405,19 @@ fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
             .mx_1()
             .px_2()
             .py_1()
-            .rounded_md()
+            .rounded_sm()
             .text_size(px(12.))
             .text_color(rgb(0xaeb6c2))
-            .bg(rgb(0x2c313a))
-            .hover(|style| style.bg(rgb(0x353b45)))
+            .hover(|style| style.bg(rgb(0x2c313a)))
             .cursor_pointer()
-            .child("▤ Panel")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(toolbar_icon("panel"))
+                    .child("Panel"),
+            )
             .on_click(cx.listener(|ide, _, _, cx| {
                 ide.panel_open = !ide.panel_open;
                 cx.notify();
@@ -2146,10 +2428,11 @@ fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
             .id("window-minimize")
             .px_2()
             .py_1()
+            .rounded_sm()
             .cursor_pointer()
             .text_color(rgb(0xb8bec9))
-            .hover(|s| s.bg(rgb(0x353b45)))
-            .child("−")
+            .hover(|s| s.bg(rgb(0x2c313a)))
+            .child(toolbar_icon("minimize"))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _, window, _| window.minimize_window()),
@@ -2160,10 +2443,11 @@ fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
             .id("window-maximize")
             .px_2()
             .py_1()
+            .rounded_sm()
             .cursor_pointer()
             .text_color(rgb(0xb8bec9))
-            .hover(|s| s.bg(rgb(0x353b45)))
-            .child("□")
+            .hover(|s| s.bg(rgb(0x2c313a)))
+            .child(toolbar_icon("maximize"))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _, window, _| window.zoom_window()),
@@ -2174,10 +2458,11 @@ fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
             .id("window-close")
             .px_2()
             .py_1()
+            .rounded_sm()
             .cursor_pointer()
             .text_color(rgb(0xb8bec9))
             .hover(|s| s.bg(rgb(0xe06c75)).text_color(rgb(0xffffff)))
-            .child("×")
+            .child(toolbar_icon("close"))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _, window, _| window.remove_window()),
@@ -2213,8 +2498,8 @@ fn debug_button(
         .text_size(px(12.))
         .cursor_pointer()
         .text_color(rgb(0xb8bec9))
-        .bg(rgb(0x2c313a))
-        .hover(|style| style.bg(rgb(0x353b45)))
+        .rounded_sm()
+        .hover(|style| style.bg(rgb(0x2c313a)))
         .on_click(cx.listener(move |ide, _, _, cx| match action {
             DebugButton::Start => ide.start_debug(cx),
             DebugButton::Continue
@@ -2229,7 +2514,14 @@ fn debug_button(
                 ide.debug_variables.clear();
             }
         }))
-        .child(label)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(toolbar_icon("debug"))
+                .child(label),
+        )
         .into_any_element()
 }
 
@@ -2237,6 +2529,7 @@ fn cargo_button(
     _ide: &mut RustIde,
     cx: &mut Context<RustIde>,
     label: &'static str,
+    icon: &'static str,
     action: CargoAction,
 ) -> impl IntoElement {
     div()
@@ -2244,14 +2537,28 @@ fn cargo_button(
         .mx_1()
         .px_2()
         .py_1()
-        .rounded_md()
+        .rounded_sm()
         .text_size(px(12.))
         .cursor_pointer()
         .text_color(rgb(0xb8bec9))
-        .bg(rgb(0x2c313a))
-        .hover(|style| style.bg(rgb(0x353b45)))
+        .hover(|style| style.bg(rgb(0x2c313a)))
         .on_click(cx.listener(move |ide, _, _, cx| ide.run_cargo(action, cx)))
-        .child(label)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(toolbar_icon(icon))
+                .child(label),
+        )
+}
+
+fn toolbar_icon(name: &str) -> impl IntoElement {
+    svg()
+        .data(ide_theme::icon(name).unwrap_or_default())
+        .size(px(14.))
+        .text_color(rgb(0xaeb6c2))
+        .flex_shrink_0()
 }
 
 fn bottom_panel(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
@@ -2551,17 +2858,27 @@ fn complete_project_paths(
         .rsplit_once('/')
         .map_or(("", typed), |(parent, partial)| (parent, partial));
     let search_dir = source_dir.join(parent);
-    let Ok(entries) = std::fs::read_dir(search_dir) else {
+    let Ok(relative_dir) = search_dir.strip_prefix(root) else {
         return Vec::new();
     };
-    let mut matches = entries
+    let max_depth = relative_dir.components().count().saturating_add(1);
+    let mut matches = WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(true)
+        .require_git(false)
+        .max_depth(Some(max_depth))
+        .filter_entry(|entry| !matches!(entry.file_name().to_str(), Some("target" | ".git")))
+        .build()
         .flatten()
+        .filter(|entry| entry.path().parent() == Some(search_dir.as_path()))
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             if !name.to_lowercase().starts_with(&partial.to_lowercase()) {
                 return None;
             }
-            let is_dir = entry.file_type().ok()?.is_dir();
+            let is_dir = entry.file_type()?.is_dir();
             let mut candidate = if parent.is_empty() {
                 name
             } else {
@@ -2593,6 +2910,20 @@ fn lsp_position_to_char(text: &ropey::Rope, position: ide_lsp::Position) -> usiz
     line_start + chars
 }
 
+fn byte_offset_position(text: &str, offset: usize) -> ide_lsp::Position {
+    let mut end = offset.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &text[..end];
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() as u32;
+    let character = prefix
+        .rsplit('\n')
+        .next()
+        .map_or(0, |tail| tail.encode_utf16().count()) as u32;
+    ide_lsp::Position::new(line, character)
+}
+
 fn apply_text_edits(source: &str, edits: &[ide_lsp::TextEdit]) -> String {
     let rope = ropey::Rope::from_str(source);
     let mut edits = edits.to_vec();
@@ -2605,6 +2936,96 @@ fn apply_text_edits(source: &str, edits: &[ide_lsp::TextEdit]) -> String {
         result.insert(start, &edit.new_text);
     }
     result.to_string()
+}
+
+fn apply_disk_text_edits(
+    edits_by_path: &std::collections::BTreeMap<PathBuf, Vec<ide_lsp::TextEdit>>,
+) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TRANSACTION: AtomicU64 = AtomicU64::new(1);
+    let transaction = NEXT_TRANSACTION.fetch_add(1, Ordering::Relaxed);
+    let mut staged = Vec::new();
+    for (index, (path, edits)) in edits_by_path.iter().enumerate() {
+        match stage_disk_text_edit(path, edits, transaction, index) {
+            Ok(item) => staged.push(item),
+            Err(error) => {
+                cleanup_staged(&staged);
+                return Err(error);
+            }
+        }
+    }
+
+    let mut committed = Vec::new();
+    for (path, temp, backup) in &staged {
+        if let Err(error) = std::fs::rename(path, backup) {
+            rollback_disk_edits(&committed);
+            cleanup_staged(&staged);
+            return Err(error);
+        }
+        if let Err(error) = std::fs::rename(temp, path) {
+            let _ = std::fs::rename(backup, path);
+            rollback_disk_edits(&committed);
+            cleanup_staged(&staged);
+            return Err(error);
+        }
+        committed.push((path.clone(), backup.clone()));
+    }
+    for (_, backup) in committed {
+        let _ = std::fs::remove_file(backup);
+    }
+    Ok(())
+}
+
+fn stage_disk_text_edit(
+    path: &Path,
+    edits: &[ide_lsp::TextEdit],
+    transaction: u64,
+    index: usize,
+) -> std::io::Result<(PathBuf, PathBuf, PathBuf)> {
+    use std::io::Write;
+
+    let original = std::fs::read_to_string(path)?;
+    let updated = apply_text_edits(&original, edits);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = parent.join(format!(
+        ".{name}.rstx-{}-{transaction}-{index}.part",
+        std::process::id()
+    ));
+    let backup = parent.join(format!(
+        ".{name}.rstx-{}-{transaction}-{index}.backup",
+        std::process::id()
+    ));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(updated.as_bytes())?;
+        file.sync_all()?;
+        if let Ok(metadata) = std::fs::metadata(path) {
+            std::fs::set_permissions(&temp, metadata.permissions())?;
+        }
+        Ok((path.to_path_buf(), temp.clone(), backup))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
+}
+
+fn rollback_disk_edits(committed: &[(PathBuf, PathBuf)]) {
+    for (path, backup) in committed.iter().rev() {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::rename(backup, path);
+    }
+}
+
+fn cleanup_staged(staged: &[(PathBuf, PathBuf, PathBuf)]) {
+    for (_, temp, _) in staged {
+        let _ = std::fs::remove_file(temp);
+    }
 }
 
 fn search_workspace(root: &Path, query: &str) -> Vec<(PathBuf, usize, String)> {
@@ -2622,13 +3043,20 @@ fn search_workspace(root: &Path, query: &str) -> Vec<(PathBuf, usize, String)> {
         .build()
         .flatten()
     {
-        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+        if !entry.file_type().is_some_and(|kind| kind.is_file())
+            || entry
+                .metadata()
+                .is_ok_and(|metadata| metadata.len() > 2 * 1024 * 1024)
+        {
             continue;
         }
         if let Ok(content) = std::fs::read_to_string(entry.path()) {
             for (index, line) in content.lines().enumerate() {
                 if line.to_lowercase().contains(query) {
                     results.push((entry.path().to_path_buf(), index + 1, line.to_owned()));
+                    if results.len() == 3_000 {
+                        return results;
+                    }
                 }
             }
         }
@@ -2854,6 +3282,22 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
                 "editor-scroll",
                 line_count,
                 cx.processor(|ide, range: Range<usize>, _, cx| {
+                    if let Some(tab) = ide.active_document() {
+                        let last_line = tab.buffer.line_count().saturating_sub(1);
+                        let start_line = range.start.min(last_line) as u32;
+                        let end_line = range.end.saturating_sub(1).min(last_line) as u32;
+                        let end_character = tab
+                            .buffer
+                            .line(end_line as usize)
+                            .map_or(0, |line| line.encode_utf16().count())
+                            as u32;
+                        ide.request_inlay_hints(
+                            tab.path.clone(),
+                            ide_lsp::Position::new(start_line, 0),
+                            ide_lsp::Position::new(end_line, end_character),
+                            cx,
+                        );
+                    }
                     let Some(tab) = ide.active_document() else {
                         return Vec::new();
                     };
@@ -2869,7 +3313,7 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
                         .filter(|(path, _)| path == &active_path)
                         .map(|(_, line)| *line);
                     let text = tab.buffer.to_string();
-                    let diagnostics = ide
+                    let mut diagnostics = ide
                         .lsp_diagnostics
                         .iter()
                         .filter(|(path, _)| path == &tab.path)
@@ -2896,6 +3340,18 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
                             })
                         })
                         .collect::<Vec<_>>();
+                    if tab
+                        .path
+                        .extension()
+                        .is_some_and(|extension| extension == "toml")
+                    {
+                        diagnostics.extend(ide_editor::validate_toml(&text).into_iter().map(
+                            |error| {
+                                let start = byte_offset_position(&text, error.range.start);
+                                (start.line as usize, error.message, 0xe06c75)
+                            },
+                        ));
+                    }
                     let mut hints = ide
                         .inlay_hints
                         .iter()
@@ -2912,8 +3368,9 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
                         .collect::<Vec<_>>();
                     if let Some((path, line, blame)) = &ide.line_blame
                         && path == &tab.path
+                        && ide.completions.is_empty()
                     {
-                        hints.push((*line, blame.clone(), 0x7f8793));
+                        hints.push((*line, blame.clone(), 0x5c6370));
                     }
                     for dependency in ide
                         .dependencies
@@ -2967,11 +3424,9 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
                                     ide.click_line(line_index, event, cx)
                                 }),
                             )
-                            .on_mouse_move(
-                                cx.listener(move |ide, event, _, _| {
-                                    ide.drag_line(line_index, event)
-                                }),
-                            )
+                            .on_mouse_move(cx.listener(move |ide, event, _, cx| {
+                                ide.drag_line(line_index, event, cx)
+                            }))
                             .on_mouse_up(MouseButton::Left, cx.listener(RustIde::end_selection))
                             .on_mouse_up_out(MouseButton::Left, cx.listener(RustIde::end_selection))
                             .child(
@@ -3152,12 +3607,12 @@ fn render_line(
         );
     }
     for (hint, color) in hints {
-        row = row.child(
-            div()
-                .pl_2()
-                .text_color(rgb(*color))
-                .child((*hint).to_owned()),
-        );
+        let annotation = div().text_color(rgb(*color)).child((*hint).to_owned());
+        row = if *color == 0x5c6370 {
+            row.child(annotation.ml(px(36.)).text_size(px(12.)))
+        } else {
+            row.child(annotation.pl_2())
+        };
     }
     row
 }
@@ -3275,6 +3730,14 @@ fn scan_workspace(root: &Path) -> std::io::Result<Vec<TreeEntry>> {
     Ok(entries)
 }
 
+fn selected_bin(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    if relative.parent()? != Path::new("src/bin") || relative.extension()? != "rs" {
+        return None;
+    }
+    relative.file_stem()?.to_str().map(str::to_owned)
+}
+
 fn icon_key(path: &Path) -> &'static str {
     match path.extension().and_then(|extension| extension.to_str()) {
         Some("rs") => "rust",
@@ -3310,6 +3773,7 @@ fn main() {
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
     application()
         .with_assets(ThemeAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
@@ -3336,9 +3800,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        COMMANDS, apply_text_edits, char_slice, complete_project_paths, dependency_is_current,
-        fuzzy_match, lsp_position_to_char, scan_workspace, search_workspace, string_path_prefix,
+        COMMANDS, apply_disk_text_edits, apply_text_edits, byte_offset_position, char_slice,
+        complete_project_paths, dependency_is_current, fuzzy_match, lsp_position_to_char,
+        scan_workspace, search_workspace, selected_bin, string_path_prefix,
     };
+    use std::path::Path;
 
     #[test]
     fn fuzzy_quick_open_matches_ordered_subsequence() {
@@ -3351,6 +3817,32 @@ mod tests {
         let text = ropey::Rope::from_str("a🦀b\nx");
         assert_eq!(lsp_position_to_char(&text, ide_lsp::Position::new(0, 3)), 2);
         assert_eq!(lsp_position_to_char(&text, ide_lsp::Position::new(1, 1)), 5);
+    }
+
+    #[test]
+    fn byte_offsets_map_to_utf16_lsp_columns() {
+        let source = "🦀x\ny";
+        assert_eq!(
+            byte_offset_position(source, 4),
+            ide_lsp::Position::new(0, 2)
+        );
+        assert_eq!(
+            byte_offset_position(source, source.len()),
+            ide_lsp::Position::new(1, 1)
+        );
+    }
+
+    #[test]
+    fn source_bin_paths_select_the_matching_cargo_target() {
+        let root = Path::new("/workspace");
+        assert_eq!(
+            selected_bin(root, Path::new("/workspace/src/bin/ejercicio_20.rs")),
+            Some("ejercicio_20".to_owned())
+        );
+        assert_eq!(
+            selected_bin(root, Path::new("/workspace/src/main.rs")),
+            None
+        );
     }
 
     #[test]
@@ -3373,6 +3865,54 @@ mod tests {
             },
         ];
         assert_eq!(apply_text_edits(source, &edits), "a🦀c\nnew\n");
+    }
+
+    #[test]
+    fn disk_workspace_edits_update_multiple_files_and_leave_inputs_unchanged_on_prepare_failure() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is after Unix epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rstx-workspace-edit-{nonce}"));
+        std::fs::create_dir_all(&root).expect("temporary workspace");
+        let first = root.join("a.rs");
+        let second = root.join("b.rs");
+        std::fs::write(&first, "fn first() {}\n").expect("first file");
+        std::fs::write(&second, "fn other() {}\n").expect("second file");
+        let edit = |replacement: &str| ide_lsp::TextEdit {
+            range: ide_lsp::Range::new(ide_lsp::Position::new(0, 3), ide_lsp::Position::new(0, 8)),
+            new_text: replacement.to_owned(),
+        };
+        let edits = [
+            (first.clone(), vec![edit("alpha")]),
+            (second.clone(), vec![edit("bravo")]),
+        ]
+        .into_iter()
+        .collect();
+        apply_disk_text_edits(&edits).expect("all file edits should commit");
+        assert_eq!(
+            std::fs::read_to_string(&first).expect("first updated"),
+            "fn alpha() {}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&second).expect("second updated"),
+            "fn bravo() {}\n"
+        );
+
+        std::fs::write(&first, "fn first() {}\n").expect("restore first file");
+        let missing = root.join("missing.rs");
+        let failing = [
+            (first.clone(), vec![edit("alpha")]),
+            (missing, vec![edit("bravo")]),
+        ]
+        .into_iter()
+        .collect();
+        assert!(apply_disk_text_edits(&failing).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&first).expect("first unchanged"),
+            "fn first() {}\n"
+        );
+        std::fs::remove_dir_all(root).expect("remove temporary workspace");
     }
 
     #[test]
@@ -3410,9 +3950,35 @@ mod tests {
         std::fs::create_dir_all(root.join("src")).expect("create source dir");
         std::fs::write(root.join("src/main.rs"), "").expect("create source file");
         std::fs::write(root.join("src/manifest.txt"), "").expect("create matching file");
+        std::fs::write(root.join("src/blocked.txt"), "").expect("create ignored file");
+        std::fs::write(root.join(".gitignore"), "src/blocked.txt\ntarget/\n")
+            .expect("write ignore rules");
         let matches = complete_project_paths(&root, &root.join("src/main.rs"), "ma", 0);
         assert!(matches.contains(&"manifest.txt".to_owned()));
+        let ignored = complete_project_paths(&root, &root.join("src/main.rs"), "bl", 0);
+        assert!(ignored.is_empty());
         std::fs::remove_dir_all(root).expect("remove temporary directory");
+    }
+
+    #[test]
+    fn global_search_respects_ignore_rules_and_skips_large_files() {
+        let root = std::env::temp_dir().join(format!("rustlangide-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("target")).expect("target directory");
+        std::fs::write(root.join(".gitignore"), "ignored.rs\ntarget/\n").expect("ignore rules");
+        std::fs::write(root.join("small.rs"), "needle here\n").expect("small file");
+        std::fs::write(root.join("ignored.rs"), "needle hidden\n").expect("ignored file");
+        std::fs::write(root.join("target/generated.rs"), "needle generated\n")
+            .expect("generated file");
+        std::fs::write(
+            root.join("large.rs"),
+            format!("{}needle\n", "x".repeat(2 * 1024 * 1024)),
+        )
+        .expect("large file");
+        let results = search_workspace(&root, "needle");
+        assert_eq!(results.len(), 1);
+        assert!(results[0].0.ends_with("small.rs"));
+        std::fs::remove_dir_all(root).expect("remove temporary workspace");
     }
 
     #[test]

@@ -1,11 +1,16 @@
-use std::{path::Path, str::FromStr};
+use std::{
+    collections::HashMap,
+    ops::Range as StdRange,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 use anyhow::{Context, Result, bail};
-use lsp_types::{CompletionResponse, GotoDefinitionResponse, Hover};
 pub use lsp_types::{
-    Diagnostic, DiagnosticSeverity, DocumentChanges, InlayHint, OneOf, Position, Range, TextEdit,
-    Uri, WorkspaceEdit,
+    CompletionItem, CompletionItemKind, CompletionResponse, Diagnostic, DiagnosticSeverity,
+    DocumentChanges, InlayHint, OneOf, Position, Range, TextEdit, Uri, WorkspaceEdit,
 };
+use lsp_types::{GotoDefinitionResponse, Hover};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::{
@@ -21,6 +26,16 @@ pub struct LspClient {
     workspace_uri: Uri,
     diagnostics: Vec<(Uri, Vec<Diagnostic>)>,
     notifications: Vec<Value>,
+    open_documents: HashMap<Uri, String>,
+    workspace_updates: Vec<(Uri, String)>,
+    workspace_resource_updates: Vec<WorkspaceResourceUpdate>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkspaceResourceUpdate {
+    Created(Uri),
+    Renamed { old_uri: Uri, new_uri: Uri },
+    Deleted(Uri),
 }
 
 impl LspClient {
@@ -32,14 +47,17 @@ impl LspClient {
     }
 
     pub async fn spawn(server: &Path, workspace: &Path) -> Result<Self> {
-        let mut child = Command::new(server)
-            .arg("--stdio")
+        Self::spawn_command(Command::new(server), workspace).await
+    }
+
+    pub async fn spawn_command(mut command: Command, workspace: &Path) -> Result<Self> {
+        let mut child = command
             .current_dir(workspace)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .with_context(|| format!("could not start language server {}", server.display()))?;
+            .context("could not start language server")?;
         let input = child
             .stdin
             .take()
@@ -73,6 +91,9 @@ impl LspClient {
             workspace_uri: workspace_uri.clone(),
             diagnostics: Vec::new(),
             notifications: Vec::new(),
+            open_documents: HashMap::new(),
+            workspace_updates: Vec::new(),
+            workspace_resource_updates: Vec::new(),
         };
         let root_uri = workspace_uri;
         let _: Value = client
@@ -116,11 +137,17 @@ impl LspClient {
         version: i32,
         text: &str,
     ) -> Result<()> {
-        self.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": language_id, "version": version, "text": text}})).await
+        self.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": language_id, "version": version, "text": text}})).await?;
+        self.open_documents.insert(uri.clone(), text.to_owned());
+        Ok(())
     }
 
     pub async fn did_change(&mut self, uri: &Uri, version: i32, text: &str) -> Result<()> {
-        self.notify("textDocument/didChange", json!({"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": text}]})).await
+        self.notify("textDocument/didChange", json!({"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": text}]})).await?;
+        if let Some(document) = self.open_documents.get_mut(uri) {
+            *document = text.to_owned();
+        }
+        Ok(())
     }
 
     pub async fn did_save(&mut self, uri: &Uri, text: Option<&str>) -> Result<()> {
@@ -184,6 +211,14 @@ impl LspClient {
         std::mem::take(&mut self.notifications)
     }
 
+    pub fn take_workspace_updates(&mut self) -> Vec<(Uri, String)> {
+        std::mem::take(&mut self.workspace_updates)
+    }
+
+    pub fn take_workspace_resource_updates(&mut self) -> Vec<WorkspaceResourceUpdate> {
+        std::mem::take(&mut self.workspace_resource_updates)
+    }
+
     pub async fn poll_notification(&mut self) -> Result<()> {
         let message = self
             .messages
@@ -199,6 +234,25 @@ impl LspClient {
         if message.get("method").is_some() && message.get("id").is_some() {
             let id = message.get("id").cloned().unwrap_or(Value::Null);
             let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+            if method == "workspace/applyEdit" {
+                let result = message
+                    .get("params")
+                    .and_then(|params| params.get("edit"))
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("workspace/applyEdit omitted edit"))
+                    .and_then(|edit| {
+                        serde_json::from_value::<WorkspaceEdit>(edit)
+                            .context("invalid workspace/applyEdit payload")
+                    })
+                    .and_then(|edit| self.apply_workspace_text_edit(edit));
+                let response = match result {
+                    Ok(()) => json!({"applied": true}),
+                    Err(error) => json!({"applied": false, "failureReason": error.to_string()}),
+                };
+                return self
+                    .write_message(&json!({"jsonrpc":"2.0", "id":id, "result":response}))
+                    .await;
+            }
             let result = server_request_result(
                 method,
                 message.get("params").unwrap_or(&Value::Null),
@@ -210,6 +264,98 @@ impl LspClient {
         }
         if !process_diagnostics(&message, &mut self.diagnostics) {
             self.notifications.push(message);
+        }
+        Ok(())
+    }
+
+    fn apply_workspace_text_edit(&mut self, edit: WorkspaceEdit) -> Result<()> {
+        let mut edits_by_uri = HashMap::<String, (Uri, Vec<TextEdit>)>::new();
+        let mut operations = Vec::new();
+        if let Some(changes) = edit.changes {
+            for (uri, edits) in changes {
+                edits_by_uri
+                    .entry(uri.as_str().to_owned())
+                    .or_insert_with(|| (uri, Vec::new()))
+                    .1
+                    .extend(edits);
+            }
+        }
+        if let Some(changes) = edit.document_changes {
+            match changes {
+                DocumentChanges::Edits(documents) => {
+                    for document in documents {
+                        edits_by_uri
+                            .entry(document.text_document.uri.as_str().to_owned())
+                            .or_insert_with(|| (document.text_document.uri, Vec::new()))
+                            .1
+                            .extend(document.edits.into_iter().map(|edit| match edit {
+                                OneOf::Left(edit) => edit,
+                                OneOf::Right(edit) => edit.text_edit,
+                            }));
+                    }
+                }
+                DocumentChanges::Operations(changes) => {
+                    for change in changes {
+                        match change {
+                            lsp_types::DocumentChangeOperation::Edit(document) => {
+                                edits_by_uri
+                                    .entry(document.text_document.uri.as_str().to_owned())
+                                    .or_insert_with(|| (document.text_document.uri, Vec::new()))
+                                    .1
+                                    .extend(document.edits.into_iter().map(|edit| match edit {
+                                        OneOf::Left(edit) => edit,
+                                        OneOf::Right(edit) => edit.text_edit,
+                                    }));
+                            }
+                            lsp_types::DocumentChangeOperation::Op(operation) => {
+                                operations.push(operation);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut disk_updates = Vec::new();
+        let mut open_updates = Vec::new();
+        for (_, (uri, edits)) in edits_by_uri {
+            let path = uri_path(&uri).context("workspace edit URI is not a local file")?;
+            let resolved = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let root = uri_path(&self.workspace_uri).context("invalid workspace root URI")?;
+            if !resolved.starts_with(root) {
+                bail!("workspace edit targets a file outside the workspace")
+            }
+            let (source, is_open) = match self.open_documents.get(&uri) {
+                Some(source) => (source.clone(), true),
+                None => (std::fs::read_to_string(&path)?, false),
+            };
+            let updated = apply_lsp_text_edits(&source, &edits);
+            if is_open {
+                open_updates.push((uri, updated));
+            } else {
+                disk_updates.push((path, updated));
+            }
+        }
+        let root = uri_path(&self.workspace_uri).context("invalid workspace root URI")?;
+        let resource_updates = commit_workspace_edit(&root, &disk_updates, &operations)?;
+        for (uri, text) in open_updates {
+            self.open_documents.insert(uri.clone(), text.clone());
+            self.workspace_updates.push((uri, text));
+        }
+        for update in resource_updates {
+            match &update {
+                WorkspaceResourceUpdate::Created(_) => {}
+                WorkspaceResourceUpdate::Renamed { old_uri, new_uri } => {
+                    if let Some(text) = self.open_documents.remove(old_uri) {
+                        self.open_documents.insert(new_uri.clone(), text.clone());
+                        self.workspace_updates.push((new_uri.clone(), text));
+                    }
+                }
+                WorkspaceResourceUpdate::Deleted(uri) => {
+                    self.open_documents.remove(uri);
+                }
+            }
+            self.workspace_resource_updates.push(update);
         }
         Ok(())
     }
@@ -295,6 +441,312 @@ impl LspClient {
     }
 }
 
+fn apply_lsp_text_edits(source: &str, edits: &[TextEdit]) -> String {
+    let mut edits = edits
+        .iter()
+        .map(|edit| {
+            (
+                lsp_position_to_byte(source, edit.range.start),
+                lsp_position_to_byte(source, edit.range.end),
+                edit.new_text.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    edits.sort_by_key(|(start, end, _)| (std::cmp::Reverse(*start), std::cmp::Reverse(*end)));
+    let mut result = source.to_owned();
+    for (start, end, replacement) in edits {
+        result.replace_range(start..end.max(start), replacement);
+    }
+    result
+}
+
+fn lsp_position_to_byte(source: &str, position: Position) -> usize {
+    let mut line_start = 0;
+    for _ in 0..position.line {
+        let Some(newline) = source[line_start..].find('\n') else {
+            return source.len();
+        };
+        line_start += newline + 1;
+    }
+    let line = source[line_start..]
+        .split_once('\n')
+        .map_or(&source[line_start..], |(line, _)| line);
+    let mut utf16 = 0;
+    for (byte, character) in line.char_indices() {
+        if utf16 + character.len_utf16() > position.character as usize {
+            return line_start + byte;
+        }
+        utf16 += character.len_utf16();
+        if utf16 == position.character as usize {
+            return line_start + byte + character.len_utf8();
+        }
+    }
+    line_start + line.len()
+}
+
+enum WorkspaceUndo {
+    Remove(PathBuf),
+    Restore { backup: PathBuf, original: PathBuf },
+    RenameBack { from: PathBuf, to: PathBuf },
+}
+
+struct StagedWorkspaceParts(Vec<PathBuf>);
+
+impl Drop for StagedWorkspaceParts {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn commit_workspace_edit(
+    root: &Path,
+    text_updates: &[(PathBuf, String)],
+    operations: &[lsp_types::ResourceOp],
+) -> Result<Vec<WorkspaceResourceUpdate>> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TRANSACTION: AtomicU64 = AtomicU64::new(1);
+    let transaction = NEXT_TRANSACTION.fetch_add(1, Ordering::Relaxed);
+    let root = std::fs::canonicalize(root).context("workspace root is unavailable")?;
+    let mut actions = Vec::new();
+    for (path, text) in text_updates {
+        validate_workspace_resource_path(&root, path, false)?;
+        actions.push((path.clone(), text.clone(), false));
+    }
+    let mut updates = Vec::new();
+    let mut resource_actions = Vec::new();
+    for operation in operations {
+        match operation {
+            lsp_types::ResourceOp::Create(create) => {
+                let path = uri_path(&create.uri).context("create URI is not a local file")?;
+                validate_workspace_resource_path(&root, &path, true)?;
+                let options = create.options.as_ref();
+                if path.exists()
+                    && options.is_some_and(|options| options.ignore_if_exists == Some(true))
+                {
+                    continue;
+                }
+                if path.exists() && options.is_none_or(|options| options.overwrite != Some(true)) {
+                    bail!("create target already exists: {}", path.display())
+                }
+                resource_actions.push((path.clone(), None, true));
+                updates.push(WorkspaceResourceUpdate::Created(create.uri.clone()));
+            }
+            lsp_types::ResourceOp::Rename(rename) => {
+                let old =
+                    uri_path(&rename.old_uri).context("rename source URI is not a local file")?;
+                let new =
+                    uri_path(&rename.new_uri).context("rename target URI is not a local file")?;
+                validate_workspace_resource_path(&root, &old, false)?;
+                validate_workspace_resource_path(&root, &new, true)?;
+                let options = rename.options.as_ref();
+                if new.exists()
+                    && options.is_some_and(|options| options.ignore_if_exists == Some(true))
+                {
+                    continue;
+                }
+                if new.exists() && options.is_none_or(|options| options.overwrite != Some(true)) {
+                    bail!("rename target already exists: {}", new.display())
+                }
+                resource_actions.push((
+                    old,
+                    Some(new),
+                    options.is_some_and(|options| options.overwrite == Some(true)),
+                ));
+                updates.push(WorkspaceResourceUpdate::Renamed {
+                    old_uri: rename.old_uri.clone(),
+                    new_uri: rename.new_uri.clone(),
+                });
+            }
+            lsp_types::ResourceOp::Delete(delete) => {
+                let path = uri_path(&delete.uri).context("delete URI is not a local file")?;
+                if !path.exists()
+                    && delete
+                        .options
+                        .as_ref()
+                        .is_some_and(|options| options.ignore_if_not_exists == Some(true))
+                {
+                    continue;
+                }
+                validate_workspace_resource_path(&root, &path, false)?;
+                if path.is_dir()
+                    && !delete
+                        .options
+                        .as_ref()
+                        .is_some_and(|options| options.recursive == Some(true))
+                {
+                    bail!("directory deletion requires the recursive option");
+                }
+                resource_actions.push((path.clone(), None, false));
+                updates.push(WorkspaceResourceUpdate::Deleted(delete.uri.clone()));
+            }
+        }
+    }
+
+    let mut staged = StagedWorkspaceParts(Vec::new());
+    for (index, (path, text, _)) in actions.iter().enumerate() {
+        let parent = path.parent().context("workspace resource has no parent")?;
+        if !parent.is_dir() {
+            bail!(
+                "workspace resource parent does not exist: {}",
+                parent.display()
+            )
+        }
+        let part = parent.join(format!(
+            ".rstx-lsp-{}-{transaction}-{index}.part",
+            std::process::id()
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)?;
+        staged.0.push(part.clone());
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        if let Ok(metadata) = std::fs::metadata(path) {
+            std::fs::set_permissions(&part, metadata.permissions())?;
+        }
+    }
+    let mut resource_parts = Vec::new();
+    for (index, (path, target, create_only)) in resource_actions.iter().enumerate() {
+        if target.is_some() || !create_only {
+            resource_parts.push(None);
+            continue;
+        }
+        let parent = path.parent().context("workspace resource has no parent")?;
+        let part = parent.join(format!(
+            ".rstx-lsp-{}-{transaction}-resource-{index}.part",
+            std::process::id()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)?;
+        staged.0.push(part.clone());
+        file.sync_all()?;
+        resource_parts.push(Some(part));
+    }
+
+    let mut undo = Vec::new();
+    let apply_result = (|| -> Result<()> {
+        for (staged_index, (path, _, _)) in actions.iter().enumerate() {
+            backup_workspace_path(path, transaction, staged_index, &mut undo)?;
+            let part = &staged.0[staged_index];
+            std::fs::rename(part, path)
+                .with_context(|| format!("could not write {}", path.display()))?;
+            undo.push(WorkspaceUndo::Remove(path.clone()));
+        }
+        for ((source, target, overwrite), part) in resource_actions.iter().zip(&resource_parts) {
+            if let Some(target) = target {
+                if target.exists() && *overwrite {
+                    backup_workspace_path(target, transaction, undo.len(), &mut undo)?;
+                }
+                std::fs::rename(source, target)
+                    .with_context(|| format!("could not rename {}", source.display()))?;
+                undo.push(WorkspaceUndo::RenameBack {
+                    from: target.clone(),
+                    to: source.clone(),
+                });
+            } else if *overwrite {
+                backup_workspace_path(source, transaction, undo.len(), &mut undo)?;
+                let part = part
+                    .as_ref()
+                    .context("create operation has no staging file")?;
+                std::fs::rename(part, source)?;
+                undo.push(WorkspaceUndo::Remove(source.clone()));
+            } else {
+                let backup = unique_backup_path(source, transaction, undo.len());
+                std::fs::rename(source, &backup)
+                    .with_context(|| format!("could not remove {}", source.display()))?;
+                undo.push(WorkspaceUndo::Restore {
+                    backup,
+                    original: source.clone(),
+                });
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = apply_result {
+        rollback_workspace_edit(&mut undo);
+        return Err(error);
+    }
+    for action in &undo {
+        if let WorkspaceUndo::Restore { backup, .. } = action {
+            remove_any_path(backup);
+        }
+    }
+    Ok(updates)
+}
+
+fn validate_workspace_resource_path(root: &Path, path: &Path, allow_missing: bool) -> Result<()> {
+    let resolved = if path.exists() {
+        std::fs::canonicalize(path)?
+    } else {
+        if !allow_missing {
+            bail!("workspace resource does not exist: {}", path.display());
+        }
+        let parent = path.parent().context("workspace resource has no parent")?;
+        std::fs::canonicalize(parent)?
+            .join(path.file_name().context("workspace resource has no name")?)
+    };
+    if !resolved.starts_with(root) {
+        bail!("workspace edit targets a resource outside the workspace");
+    }
+    if path.exists() && std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        bail!("workspace resource operations do not follow symlinks");
+    }
+    Ok(())
+}
+
+fn unique_backup_path(path: &Path, transaction: u64, index: usize) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!(
+        ".{name}.rstx-lsp-{}-{transaction}-{index}.backup",
+        std::process::id()
+    ))
+}
+
+fn backup_workspace_path(
+    path: &Path,
+    transaction: u64,
+    index: usize,
+    undo: &mut Vec<WorkspaceUndo>,
+) -> Result<()> {
+    if path.exists() {
+        let backup = unique_backup_path(path, transaction, index);
+        std::fs::rename(path, &backup)?;
+        undo.push(WorkspaceUndo::Restore {
+            backup,
+            original: path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+fn rollback_workspace_edit(undo: &mut Vec<WorkspaceUndo>) {
+    for action in undo.drain(..).rev() {
+        match action {
+            WorkspaceUndo::Remove(path) => remove_any_path(&path),
+            WorkspaceUndo::Restore { backup, original } => {
+                let _ = std::fs::rename(backup, original);
+            }
+            WorkspaceUndo::RenameBack { from, to } => {
+                let _ = std::fs::rename(from, to);
+            }
+        }
+    }
+}
+
+fn remove_any_path(path: &Path) {
+    if path.is_dir() {
+        let _ = std::fs::remove_dir_all(path);
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn process_diagnostics(message: &Value, diagnostics: &mut Vec<(Uri, Vec<Diagnostic>)>) -> bool {
     if message.get("method").and_then(Value::as_str) != Some("textDocument/publishDiagnostics") {
         return false;
@@ -313,12 +765,26 @@ fn server_request_result(method: &str, params: &Value, workspace: &Uri) -> Value
             params
                 .get("items")
                 .and_then(Value::as_array)
-                .map_or_else(Vec::new, |items| vec![Value::Null; items.len()]),
+                .map_or_else(Vec::new, |items| {
+                    items
+                        .iter()
+                        .map(|item| {
+                            match item.get("section").and_then(Value::as_str).unwrap_or("") {
+                                "rust-analyzer" => json!({
+                                    "check": { "command": "check" },
+                                    "cargo": { "buildScripts": { "enable": true }, "features": "all" },
+                                    "procMacro": { "enable": true },
+                                }),
+                                "rust-analyzer.check" => json!({ "command": "check" }),
+                                "rust-analyzer.cargo" => json!({ "buildScripts": { "enable": true }, "features": "all" }),
+                                "rust-analyzer.procMacro" => json!({ "enable": true }),
+                                _ => Value::Null,
+                            }
+                        })
+                        .collect()
+                }),
         ),
         "workspace/workspaceFolders" => json!([{ "uri": workspace, "name": "workspace" }]),
-        "workspace/applyEdit" => {
-            json!({"applied": false, "failureReason": "Workspace edits are applied by the IDE action UI"})
-        }
         "client/registerCapability"
         | "client/unregisterCapability"
         | "window/workDoneProgress/create" => Value::Null,
@@ -371,6 +837,22 @@ pub fn uri_path(uri: &Uri) -> Option<std::path::PathBuf> {
 }
 
 pub fn completion_labels(response: Option<CompletionResponse>) -> Vec<String> {
+    completion_entries(response)
+        .into_iter()
+        .map(|item| item.insert_text)
+        .collect()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompletionEntry {
+    pub label: String,
+    pub insert_text: String,
+    pub tabstops: Vec<StdRange<usize>>,
+    pub kind: String,
+    pub detail: String,
+}
+
+pub fn completion_entries(response: Option<CompletionResponse>) -> Vec<CompletionEntry> {
     let Some(response) = response else {
         return Vec::new();
     };
@@ -382,48 +864,93 @@ pub fn completion_labels(response: Option<CompletionResponse>) -> Vec<String> {
         .into_iter()
         .take(30)
         .map(|item| {
-            item.insert_text.map_or(item.label, |text| {
-                if item.insert_text_format == Some(lsp_types::InsertTextFormat::SNIPPET) {
-                    expand_snippet(&text)
-                } else {
-                    text
-                }
-            })
+            let (insert_text, tabstops) = item.insert_text.map_or_else(
+                || (item.label.clone(), Vec::new()),
+                |text| {
+                    if item.insert_text_format == Some(lsp_types::InsertTextFormat::SNIPPET) {
+                        parse_snippet(&text)
+                    } else {
+                        (text, Vec::new())
+                    }
+                },
+            );
+            CompletionEntry {
+                label: item.label,
+                insert_text,
+                tabstops,
+                kind: completion_kind_name(item.kind),
+                detail: item.detail.unwrap_or_default(),
+            }
         })
         .collect()
 }
 
-fn expand_snippet(snippet: &str) -> String {
-    let mut output = String::new();
-    let mut chars = snippet.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character == '$' {
-            if chars.peek() == Some(&'{') {
-                chars.next();
-                let mut body = String::new();
-                for next in chars.by_ref() {
-                    if next == '}' {
-                        break;
-                    }
-                    body.push(next);
-                }
-                if let Some((_, default)) = body.split_once(':') {
-                    output.push_str(default);
-                }
-            } else {
-                while chars.peek().is_some_and(|next| next.is_ascii_digit()) {
-                    chars.next();
-                }
-            }
-        } else if character == '\\' {
-            if let Some(escaped) = chars.next() {
-                output.push(escaped);
-            }
-        } else {
-            output.push(character);
-        }
+fn completion_kind_name(kind: Option<CompletionItemKind>) -> String {
+    match kind {
+        Some(CompletionItemKind::FUNCTION) => "fn".to_owned(),
+        Some(CompletionItemKind::METHOD) => "method".to_owned(),
+        Some(CompletionItemKind::STRUCT) => "struct".to_owned(),
+        Some(CompletionItemKind::KEYWORD) => "kw".to_owned(),
+        Some(CompletionItemKind::VARIABLE) => "var".to_owned(),
+        Some(CompletionItemKind::MODULE) => "mod".to_owned(),
+        Some(CompletionItemKind::ENUM) => "enum".to_owned(),
+        Some(CompletionItemKind::FIELD) => "field".to_owned(),
+        Some(CompletionItemKind::CONSTANT) => "const".to_owned(),
+        _ => "item".to_owned(),
     }
-    output
+}
+
+pub fn parse_snippet(snippet: &str) -> (String, Vec<StdRange<usize>>) {
+    let mut output = String::new();
+    let mut tabstops = Vec::new();
+    let mut index = 0;
+    while index < snippet.len() {
+        let tail = &snippet[index..];
+        if tail.starts_with("\\$") {
+            output.push('$');
+            index += 2;
+            continue;
+        }
+        if let Some(body) = tail.strip_prefix("${")
+            && let Some(end) = body.find('}')
+        {
+            let placeholder = &body[..end];
+            let (number, default) = placeholder
+                .split_once(':')
+                .map_or((placeholder, ""), |(number, default)| (number, default));
+            if let Ok(number) = number.parse::<u32>() {
+                let start = output.chars().count();
+                output.push_str(default);
+                let finish = output.chars().count();
+                tabstops.push((number, start..finish));
+                index += 2 + end + 1;
+                continue;
+            }
+        }
+        if let Some(after_dollar) = tail.strip_prefix('$') {
+            let digits = after_dollar
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>();
+            if !digits.is_empty() {
+                if let Ok(number) = digits.parse::<u32>() {
+                    let cursor = output.chars().count();
+                    tabstops.push((number, cursor..cursor));
+                }
+                index += 1 + digits.len();
+                continue;
+            }
+        }
+        let character = tail.chars().next().unwrap_or_default();
+        output.push(character);
+        index += character.len_utf8();
+    }
+    tabstops.sort_by_key(|(number, _)| if *number == 0 { u32::MAX } else { *number });
+    tabstops.dedup_by_key(|(number, _)| *number);
+    (
+        output,
+        tabstops.into_iter().map(|(_, range)| range).collect(),
+    )
 }
 
 pub fn definition_path_line(
@@ -505,7 +1032,7 @@ fn text_position(uri: &Uri, position: Position) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::text_position;
+    use super::{Range, TextEdit, text_position};
     use lsp_types::{Position, Uri};
     use serde_json::json;
     use std::str::FromStr;
@@ -550,6 +1077,94 @@ mod tests {
     }
 
     #[test]
+    fn completion_entries_keep_ordered_snippet_tabstops() {
+        let response = lsp_types::CompletionResponse::Array(vec![lsp_types::CompletionItem {
+            label: "function".to_owned(),
+            insert_text: Some("fn ${2:méthode}(${1:arg}: i32) { $0 }".to_owned()),
+            insert_text_format: Some(lsp_types::InsertTextFormat::SNIPPET),
+            ..Default::default()
+        }]);
+        let entry = super::completion_entries(Some(response))
+            .pop()
+            .expect("completion entry");
+        assert_eq!(entry.insert_text, "fn méthode(arg: i32) {  }");
+        assert_eq!(entry.tabstops, [11..14, 3..10, 23..23]);
+    }
+
+    #[test]
+    fn workspace_text_edits_use_utf16_columns_with_unicode() {
+        let source = "a🦀z\n";
+        let edit = TextEdit {
+            range: Range::new(Position::new(0, 1), Position::new(0, 3)),
+            new_text: "x".to_owned(),
+        };
+        assert_eq!(super::apply_lsp_text_edits(source, &[edit]), "axz\n");
+    }
+
+    #[test]
+    fn workspace_resource_operations_create_rename_and_delete_files() {
+        let root = tempfile::tempdir().expect("workspace");
+        let source = root.path().join("old.rs");
+        let removed = root.path().join("remove.rs");
+        let created = root.path().join("new.rs");
+        let renamed = root.path().join("renamed.rs");
+        std::fs::write(&source, "fn old() {}\n").expect("source file");
+        std::fs::write(&removed, "fn remove() {}\n").expect("remove file");
+        let operations = vec![
+            lsp_types::ResourceOp::Create(lsp_types::CreateFile {
+                uri: super::file_uri(&created).expect("create URI"),
+                options: None,
+                annotation_id: None,
+            }),
+            lsp_types::ResourceOp::Rename(lsp_types::RenameFile {
+                old_uri: super::file_uri(&source).expect("source URI"),
+                new_uri: super::file_uri(&renamed).expect("destination URI"),
+                options: None,
+                annotation_id: None,
+            }),
+            lsp_types::ResourceOp::Delete(lsp_types::DeleteFile {
+                uri: super::file_uri(&removed).expect("delete URI"),
+                options: None,
+            }),
+        ];
+        let updates = super::commit_workspace_edit(root.path(), &[], &operations)
+            .expect("resource operations commit");
+        assert!(created.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&renamed).expect("renamed file"),
+            "fn old() {}\n"
+        );
+        assert!(!source.exists());
+        assert!(!removed.exists());
+        assert_eq!(updates.len(), 3);
+    }
+
+    #[test]
+    fn workspace_resource_failure_rolls_back_text_and_prior_file_operations() {
+        let root = tempfile::tempdir().expect("workspace");
+        let source = root.path().join("source.rs");
+        std::fs::write(&source, "fn before() {}\n").expect("source file");
+        let uri = super::file_uri(&source).expect("source URI");
+        let operations = vec![
+            lsp_types::ResourceOp::Delete(lsp_types::DeleteFile {
+                uri: uri.clone(),
+                options: None,
+            }),
+            lsp_types::ResourceOp::Delete(lsp_types::DeleteFile { uri, options: None }),
+        ];
+        let result = super::commit_workspace_edit(
+            root.path(),
+            &[(source.clone(), "fn after() {}\n".to_owned())],
+            &operations,
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(source).expect("restored source"),
+            "fn before() {}\n"
+        );
+    }
+
+    #[test]
     fn async_diagnostic_notifications_are_parsed_without_a_request_response() {
         let notification = json!({
             "jsonrpc": "2.0",
@@ -575,10 +1190,13 @@ mod tests {
         let workspace = Uri::from_str("file:///workspace").expect("workspace URI");
         let result = super::server_request_result(
             "workspace/configuration",
-            &json!({"items":[{}, {}, {}]}),
+            &json!({"items":[{"section":"rust-analyzer"}, {}, {"section":"rust-analyzer.check"}]}),
             &workspace,
         );
-        assert_eq!(result, json!([null, null, null]));
+        assert_eq!(result[0]["check"]["command"], "check");
+        assert_eq!(result[0]["procMacro"]["enable"], true);
+        assert_eq!(result[1], json!(null));
+        assert_eq!(result[2]["command"], "check");
         assert_eq!(
             super::server_request_result("workspace/workspaceFolders", &json!({}), &workspace)[0]["uri"],
             "file:///workspace"

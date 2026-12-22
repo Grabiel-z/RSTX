@@ -69,12 +69,49 @@ fn relative_time(timestamp: i64, now: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::relative_time;
+    use super::{blame_line, relative_time};
 
     #[test]
     fn relative_blame_time_uses_compact_units() {
         assert_eq!(relative_time(940, 1000), "1m ago");
         assert_eq!(relative_time(1000, 1000), "0s ago");
         assert_eq!(relative_time(2000, 1000), "0s ago");
+    }
+
+    #[test]
+    fn blame_reads_author_and_summary_from_a_real_temporary_repository() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let repository = git2::Repository::init(directory.path()).expect("initialize repository");
+        let file = directory.path().join("sample.rs");
+        std::fs::write(&file, "fn main() {}\n").expect("write source file");
+        let mut index = repository.index().expect("repository index");
+        index
+            .add_path(std::path::Path::new("sample.rs"))
+            .expect("stage source");
+        index.write().expect("write index");
+        let tree_id = index.write_tree().expect("write tree");
+        let tree = repository.find_tree(tree_id).expect("find tree");
+        let signature = git2::Signature::new(
+            "RustlangIDE Test",
+            "test@example.invalid",
+            &git2::Time::new(1_700_000_000, 0),
+        )
+        .expect("signature");
+        repository
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "add sample",
+                &tree,
+                &[],
+            )
+            .expect("commit source");
+
+        let blame = blame_line(directory.path(), &file, 1)
+            .expect("blame should succeed")
+            .expect("committed line should have blame");
+        assert_eq!(blame.author, "RustlangIDE Test");
+        assert_eq!(blame.commit_summary, "add sample");
     }
 }
