@@ -1,7 +1,9 @@
 use std::{
     borrow::Cow,
-    collections::HashSet,
+    cell::RefCell,
+    collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher},
     future::Future,
+    hash::{Hash, Hasher},
     ops::Range,
     path::{Path, PathBuf},
 };
@@ -12,7 +14,7 @@ use gpui::{
     UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, div,
     prelude::*, px, rgb, size, svg, uniform_list,
 };
-use gpui::{AssetSource, SharedString};
+use gpui::{AssetSource, Font, SharedString, StyledText, TextRun};
 use gpui_platform::application;
 use ide_cargo::{CargoAction, CargoDiagnostic, CargoEvent};
 use ide_editor::{
@@ -36,6 +38,66 @@ struct HighlightCache {
     revision: u64,
     line_range: Range<usize>,
     spans: Vec<SyntaxSpan>,
+}
+
+const LINE_CACHE_LIMIT: usize = 256;
+
+#[derive(Clone, PartialEq, Eq)]
+struct LineCacheKey {
+    path: PathBuf,
+    revision: u64,
+    font_size_bits: u32,
+    selection: Option<(usize, usize)>,
+    theme: u64,
+    annotations: u64,
+}
+
+#[derive(Clone)]
+struct CachedLine {
+    text: SharedString,
+    runs: Vec<TextRun>,
+    line_start: usize,
+    line_end: usize,
+}
+
+#[derive(Default)]
+struct LineCache {
+    key: Option<LineCacheKey>,
+    entries: HashMap<usize, CachedLine>,
+    order: VecDeque<usize>,
+}
+
+impl LineCache {
+    fn prepare(&mut self, key: LineCacheKey) {
+        if self.key.as_ref() != Some(&key) {
+            self.key = Some(key);
+            self.entries.clear();
+            self.order.clear();
+        }
+    }
+
+    fn get(&self, line_index: usize) -> Option<CachedLine> {
+        self.entries.get(&line_index).cloned()
+    }
+
+    fn insert(&mut self, line_index: usize, line: CachedLine) {
+        if !self.entries.contains_key(&line_index) {
+            while self.entries.len() >= LINE_CACHE_LIMIT {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+            self.order.push_back(line_index);
+        }
+        self.entries.insert(line_index, line);
+    }
+
+    fn clear(&mut self) {
+        self.key = None;
+        self.entries.clear();
+        self.order.clear();
+    }
 }
 
 struct OpenDocument {
@@ -227,6 +289,7 @@ struct RustIde {
     last_hover_position: Option<(PathBuf, u32, u32)>,
     hover_anchor: Option<HoverAnchor>,
     editor_scroll: UniformListScrollHandle,
+    line_cache: RefCell<LineCache>,
     line_blame: Option<(PathBuf, usize, String)>,
     dependencies: Vec<DependencyStatus>,
     path_completions: Vec<String>,
@@ -391,7 +454,6 @@ type LspInlayResult = (
     Vec<ide_lsp::InlayHint>,
     Vec<(PathBuf, Vec<ide_lsp::Diagnostic>)>,
 );
-type RenderAnnotations<'a> = (&'a [(&'a str, u32)], &'a [(usize, &'a str, u32)], f32);
 
 fn run_tokio_runtime<F: Future>(future: F) -> Result<F::Output, String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -700,6 +762,7 @@ impl RustIde {
             last_hover_position: None,
             hover_anchor: None,
             editor_scroll: UniformListScrollHandle::new(),
+            line_cache: RefCell::new(LineCache::default()),
             line_blame: None,
             dependencies: Vec::new(),
             path_completions: Vec::new(),
@@ -2924,6 +2987,7 @@ impl RustIde {
     }
 
     fn release_document_state(&mut self, path: &Path) {
+        self.line_cache.borrow_mut().clear();
         if let Some(sender) = &self.lsp_sender {
             let _ = sender.send(LspCommand::Close {
                 path: path.to_path_buf(),
@@ -5918,7 +5982,7 @@ fn editor_area(
             uniform_list(
                 "editor-scroll",
                 line_count,
-                cx.processor(|ide, range: Range<usize>, _, cx| {
+                cx.processor(|ide, range: Range<usize>, window, cx| {
                     if let Some(tab) = ide.active_document() {
                         let last_line = tab.buffer.line_count().saturating_sub(1);
                         let start_line = range.start.min(last_line) as u32;
@@ -6050,6 +6114,21 @@ fn editor_area(
                             color,
                         ));
                     }
+                    let theme = ide_theme::one_dark_pro();
+                    let mut annotation_hasher = DefaultHasher::new();
+                    diagnostics.len().hash(&mut annotation_hasher);
+                    for (line, message, color) in &diagnostics {
+                        line.hash(&mut annotation_hasher);
+                        message.hash(&mut annotation_hasher);
+                        color.hash(&mut annotation_hasher);
+                    }
+                    hints.len().hash(&mut annotation_hasher);
+                    for (line, byte, hint, color) in &hints {
+                        line.hash(&mut annotation_hasher);
+                        byte.hash(&mut annotation_hasher);
+                        hint.hash(&mut annotation_hasher);
+                        color.hash(&mut annotation_hasher);
+                    }
                     let spans = ide.visible_syntax_spans(range.clone());
                     let Some(tab) = ide.active_document() else {
                         return Vec::new();
@@ -6058,18 +6137,97 @@ fn editor_area(
                     let font_size = ide.font_size;
                     let line_height = (font_size * 1.7).round();
                     let len_chars = rope.len_chars();
-                    let selection = tab.buffer.selection().map(|range| {
+                    let selection_chars = tab.buffer.selection();
+                    let selection = selection_chars.as_ref().map(|range| {
                         rope.char_to_byte(range.start.min(len_chars))
                             ..rope.char_to_byte(range.end.min(len_chars))
                     });
                     let cursor_byte = rope.char_to_byte(tab.buffer.cursor().min(len_chars));
+                    ide.line_cache.borrow_mut().prepare(LineCacheKey {
+                        path: active_path.clone(),
+                        revision: tab.revision,
+                        font_size_bits: font_size.to_bits(),
+                        selection: selection_chars
+                            .as_ref()
+                            .map(|range| (range.start, range.end)),
+                        theme: theme_fingerprint(&theme),
+                        annotations: annotation_hasher.finish(),
+                    });
+                    let font = gpui::font("DejaVu Sans Mono");
+                    let char_advance = {
+                        let font_id = window.text_system().resolve_font(&font);
+                        window
+                            .text_system()
+                            .ch_advance(font_id, px(font_size))
+                            .unwrap_or_else(|_| px(font_size * 0.602))
+                    };
                     let mut rows = Vec::with_capacity(range.len());
                     for line_index in range {
-                        let line = tab.buffer.line(line_index).unwrap_or_default();
-                        let visible = line.trim_end_matches(['\r', '\n']);
-                        let byte_start = rope.line_to_byte(line_index);
-                        let line_end = byte_start + visible.len();
-                        let is_cursor_line = byte_start <= cursor_byte && cursor_byte <= line_end;
+                        let cached = ide.line_cache.borrow().get(line_index);
+                        let prepared = if let Some(prepared) = cached {
+                            prepared
+                        } else {
+                            let line = tab.buffer.line(line_index).unwrap_or_default();
+                            let visible = line.trim_end_matches(['\r', '\n']);
+                            let byte_start = rope.line_to_byte(line_index);
+                            let line_end = byte_start + visible.len();
+                            let prepared = build_prepared_line(
+                                line_index,
+                                visible,
+                                byte_start,
+                                line_end,
+                                &spans,
+                                selection.as_ref(),
+                                &diagnostics,
+                                &hints,
+                                theme,
+                                &font,
+                            );
+                            ide.line_cache
+                                .borrow_mut()
+                                .insert(line_index, prepared.clone());
+                            prepared
+                        };
+                        let is_cursor_line =
+                            prepared.line_start <= cursor_byte && cursor_byte <= prepared.line_end;
+                        let cursor_column = is_cursor_line.then(|| {
+                            let code_chars = rope
+                                .byte_to_char(cursor_byte)
+                                .saturating_sub(rope.byte_to_char(prepared.line_start));
+                            let hint_chars = hints
+                                .iter()
+                                .filter(|(hint_line, byte, ..)| {
+                                    *hint_line == line_index
+                                        && *byte >= prepared.line_start
+                                        && *byte < cursor_byte
+                                })
+                                .map(|(_, _, hint, _)| hint.chars().count())
+                                .sum::<usize>();
+                            code_chars + hint_chars
+                        });
+                        let mut content = div()
+                            .relative()
+                            .flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .whitespace_nowrap()
+                            .font_family("DejaVu Sans Mono")
+                            .text_size(px(font_size))
+                            .line_height(px(line_height))
+                            .child(
+                                StyledText::new(prepared.text.clone())
+                                    .with_runs(prepared.runs.clone()),
+                            );
+                        if let Some(column) = cursor_column {
+                            content = content.child(
+                                div()
+                                    .absolute()
+                                    .left(char_advance * column)
+                                    .top(px(0.))
+                                    .text_color(rgb(0xd7dae0))
+                                    .child("▏"),
+                            );
+                        }
                         let row = div()
                             .id(line_index)
                             .h(px(line_height))
@@ -6130,35 +6288,7 @@ fn editor_area(
                                     .text_color(rgb(0x636d83))
                                     .child((line_index + 1).to_string()),
                             )
-                            .child(render_line(
-                                visible,
-                                byte_start,
-                                line_end,
-                                &spans,
-                                selection.as_ref(),
-                                (byte_start..=line_end)
-                                    .contains(&cursor_byte)
-                                    .then_some(cursor_byte),
-                                (
-                                    diagnostics
-                                        .iter()
-                                        .filter(|(diagnostic_line, _, _)| {
-                                            *diagnostic_line == line_index
-                                        })
-                                        .map(|(_, message, color)| (message.as_str(), *color))
-                                        .collect::<Vec<_>>()
-                                        .as_slice(),
-                                    hints
-                                        .iter()
-                                        .filter(|(hint_line, _, _, _)| *hint_line == line_index)
-                                        .map(|(_, byte, hint, color)| {
-                                            (*byte, hint.as_str(), *color)
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .as_slice(),
-                                    font_size,
-                                ),
-                            ));
+                            .child(content);
                         rows.push(row);
                     }
                     rows
@@ -6182,25 +6312,73 @@ fn editor_area(
     area
 }
 
-fn render_line(
+fn theme_fingerprint(theme: &ide_theme::Theme) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    theme.background.hash(&mut hasher);
+    theme.foreground.hash(&mut hasher);
+    theme.panel.hash(&mut hasher);
+    theme.accent.hash(&mut hasher);
+    theme.keyword.hash(&mut hasher);
+    theme.type_color.hash(&mut hasher);
+    theme.function.hash(&mut hasher);
+    theme.string.hash(&mut hasher);
+    theme.number.hash(&mut hasher);
+    theme.comment.hash(&mut hasher);
+    theme.doc_comment.hash(&mut hasher);
+    theme.todo.hash(&mut hasher);
+    theme.fixme.hash(&mut hasher);
+    theme.question.hash(&mut hasher);
+    theme.emphasis.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn push_text_run(
+    runs: &mut Vec<TextRun>,
+    text: &str,
+    color: u32,
+    background: Option<u32>,
+    font: &Font,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let color: gpui::Hsla = rgb(color).into();
+    let background: Option<gpui::Hsla> = background.map(|background| rgb(background).into());
+    if let Some(last) = runs.last_mut()
+        && last.color == color
+        && last.background_color == background
+    {
+        last.len += text.len();
+        return;
+    }
+    runs.push(TextRun {
+        len: text.len(),
+        font: font.clone(),
+        color,
+        background_color: background,
+        underline: None,
+        strikethrough: None,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_prepared_line(
+    line_index: usize,
     line: &str,
     line_start: usize,
     line_end: usize,
     spans: &[SyntaxSpan],
     selection: Option<&Range<usize>>,
-    cursor_byte: Option<usize>,
-    annotations: RenderAnnotations<'_>,
-) -> impl IntoElement {
-    let (diagnostics, hints, font_size) = annotations;
-    let theme = ide_theme::one_dark_pro();
-    let mut row = div()
-        .flex()
-        .flex_1()
-        .whitespace_nowrap()
-        .font_family("DejaVu Sans Mono")
-        .text_size(px(font_size))
-        .line_height(px((font_size * 1.7).round()));
-    let mut offset = line_start;
+    diagnostics: &[(usize, String, u32)],
+    hints: &[(usize, usize, String, u32)],
+    theme: ide_theme::Theme,
+    font: &Font,
+) -> CachedLine {
+    let line_hints = hints
+        .iter()
+        .filter(|(hint_line, _, _, _)| *hint_line == line_index)
+        .map(|(_, byte, hint, color)| (*byte, hint.as_str(), *color))
+        .collect::<Vec<_>>();
     let selected_start = selection.map_or(usize::MAX, |range| range.start);
     let selected_end = selection.map_or(usize::MAX, |range| range.end);
     let first_span = spans.partition_point(|span| span.range.end <= line_start);
@@ -6222,43 +6400,32 @@ fn render_line(
         boundaries.push(selection.start.clamp(line_start, line_end));
         boundaries.push(selection.end.clamp(line_start, line_end));
     }
-    if let Some(cursor) = cursor_byte {
-        boundaries.push(cursor);
-    }
-    for (byte, _, _) in hints {
-        if *byte >= line_start && *byte <= line_end {
+    for (byte, _, _) in &line_hints {
+        if *byte >= line_start && *byte < line_end {
             boundaries.push(*byte);
         }
     }
     boundaries.sort_unstable();
     boundaries.dedup();
-    if line.is_empty() {
-        if cursor_byte == Some(line_start) {
-            row = row.child(div().text_color(rgb(0xd7dae0)).child("▏"));
-        }
-        return row;
-    }
+    let mut text = String::with_capacity(line.len() + 32);
+    let mut runs = Vec::new();
     for pair in boundaries.windows(2) {
         let start = pair[0];
         let end = pair[1];
         if start >= end {
             continue;
         }
+        for (hint_byte, hint, color) in &line_hints {
+            if *hint_byte == start && *hint_byte >= line_start && *hint_byte < line_end {
+                text.push_str(hint);
+                push_text_run(&mut runs, hint, *color, None, font);
+            }
+        }
         let left = start.saturating_sub(line_start);
         let right = end.saturating_sub(line_start);
-        let text = line.get(left..right).unwrap_or("");
-        if cursor_byte == Some(start) {
-            row = row.child(div().text_color(rgb(0xd7dae0)).child("▏"));
-        }
-        for (hint_byte, hint, color) in hints {
-            if *hint_byte == start {
-                let annotation = div().text_color(rgb(*color)).child((*hint).to_owned());
-                row = if *color == 0x5c6370 {
-                    row.child(annotation.ml(px(36.)).text_size(px(12.)))
-                } else {
-                    row.child(annotation.pl_1().pr_1().text_size(px(font_size - 1.0)))
-                };
-            }
+        let segment = line.get(left..right).unwrap_or("");
+        if segment.is_empty() {
+            continue;
         }
         let kind = relevant
             .iter()
@@ -6266,47 +6433,36 @@ fn render_line(
             .map_or(TokenKind::Plain, |span| span.kind);
         let color = token_color(kind, theme);
         let selected = start < selected_end && end > selected_start;
-        row = row.child(
-            div()
-                .text_color(rgb(color))
-                .bg(if selected {
-                    rgb(0x3e4451)
-                } else {
-                    rgb(0x282c34)
-                })
-                .child(text.to_string()),
-        );
-        offset = end;
-    }
-    if offset < line_end {
-        row = row.child(
-            div()
-                .text_color(rgb(theme.foreground))
-                .child(line.get(offset - line_start..).unwrap_or("").to_owned()),
+        text.push_str(segment);
+        push_text_run(
+            &mut runs,
+            segment,
+            color,
+            selected.then_some(0x3e4451),
+            font,
         );
     }
-    if cursor_byte == Some(line_end) {
-        row = row.child(div().text_color(rgb(0xd7dae0)).child("▏"));
-    }
-    for (message, color) in diagnostics {
-        row = row.child(
-            div()
-                .pl_3()
-                .text_color(rgb(*color))
-                .child(format!("// {message}")),
-        );
-    }
-    for (hint_byte, hint, color) in hints {
-        if *hint_byte >= line_end {
-            let annotation = div().text_color(rgb(*color)).child((*hint).to_owned());
-            row = if *color == 0x5c6370 {
-                row.child(annotation.ml(px(36.)).text_size(px(12.)))
-            } else {
-                row.child(annotation.pl_1().pr_1().text_size(px(font_size - 1.0)))
-            };
+    for (diagnostic_line, message, color) in diagnostics {
+        if *diagnostic_line == line_index {
+            let annotation = format!("  // {message}");
+            text.push_str(&annotation);
+            push_text_run(&mut runs, &annotation, *color, None, font);
         }
     }
-    row
+    for (hint_byte, hint, color) in &line_hints {
+        if *hint_byte >= line_end {
+            let margin = if *color == 0x5c6370 { "     " } else { " " };
+            let annotation = format!("{margin}{hint}");
+            text.push_str(&annotation);
+            push_text_run(&mut runs, &annotation, *color, None, font);
+        }
+    }
+    CachedLine {
+        text: SharedString::from(text),
+        runs,
+        line_start,
+        line_end,
+    }
 }
 
 fn token_color(kind: TokenKind, theme: ide_theme::Theme) -> u32 {
