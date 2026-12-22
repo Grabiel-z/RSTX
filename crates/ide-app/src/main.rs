@@ -8,14 +8,16 @@ use std::{
 
 use gpui::{
     App, AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, QuitMode, Render, TaskExt, Window,
-    WindowBounds, WindowControlArea, WindowOptions, div, prelude::*, px, rgb, size, svg,
-    uniform_list,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, QuitMode, Render, TaskExt,
+    UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, div,
+    prelude::*, px, rgb, size, svg, uniform_list,
 };
 use gpui::{AssetSource, SharedString};
 use gpui_platform::application;
 use ide_cargo::{CargoAction, CargoDiagnostic, CargoEvent};
-use ide_editor::{EditorBuffer, SourceLanguage, SyntaxDocument, SyntaxSpan, TokenKind};
+use ide_editor::{
+    BufferChange, EditorBuffer, SourceLanguage, SyntaxDocument, SyntaxSpan, TokenKind,
+};
 use ide_lsp::LspClient;
 use ide_toolchain::{DataDirectories, install_codelldb, install_rust_analyzer};
 use ignore::WalkBuilder;
@@ -31,6 +33,20 @@ struct OpenDocument {
     path: PathBuf,
     buffer: EditorBuffer,
     syntax: SyntaxDocument,
+    revision: u64,
+}
+
+impl OpenDocument {
+    fn update_syntax(&mut self, old: &str, new: &str, change: &BufferChange) {
+        self.syntax.update(old, new, change);
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HoverAnchor {
+    line: usize,
+    local_x: f32,
 }
 
 struct RustIde {
@@ -78,6 +94,8 @@ struct RustIde {
     hover_text: Option<String>,
     hover_generation: u64,
     last_hover_position: Option<(PathBuf, u32, u32)>,
+    hover_anchor: Option<HoverAnchor>,
+    editor_scroll: UniformListScrollHandle,
     line_blame: Option<(PathBuf, usize, String)>,
     dependencies: Vec<DependencyStatus>,
     path_completions: Vec<String>,
@@ -513,6 +531,8 @@ impl RustIde {
             hover_text: None,
             hover_generation: 0,
             last_hover_position: None,
+            hover_anchor: None,
+            editor_scroll: UniformListScrollHandle::new(),
             line_blame: None,
             dependencies: Vec::new(),
             path_completions: Vec::new(),
@@ -633,6 +653,7 @@ impl RustIde {
                                 path: path.clone(),
                                 buffer: EditorBuffer::new(&text),
                                 syntax,
+                                revision: 0,
                             });
                             if path.file_name().is_some_and(|name| name == "Cargo.toml") {
                                 ide.load_dependency_status(&path, &text, cx);
@@ -726,7 +747,7 @@ impl RustIde {
                                     let old = tab.buffer.to_string();
                                     let change =
                                         tab.buffer.replace(0..tab.buffer.text().len_chars(), &text);
-                                    tab.syntax.update(&old, &text, &change);
+                                    tab.update_syntax(&old, &text, &change);
                                     tab.buffer.mark_saved();
                                     true
                                 } else {
@@ -801,7 +822,7 @@ impl RustIde {
                                 let old = tab.buffer.to_string();
                                 let change =
                                     tab.buffer.replace(0..tab.buffer.text().len_chars(), &text);
-                                tab.syntax.update(&old, &text, &change);
+                                tab.update_syntax(&old, &text, &change);
                             }
                         }
                     }
@@ -1480,38 +1501,38 @@ impl RustIde {
         let old = tab.buffer.to_string();
         let change = tab.buffer.replace_selection(replacement);
         let new = tab.buffer.to_string();
-        tab.syntax.update(&old, &new, &change);
+        tab.update_syntax(&old, &new, &change);
     }
 
-    fn sync_lsp(&mut self, cx: &mut Context<Self>, request_completion: bool) {
+    fn sync_lsp(&mut self, cx: &mut Context<Self>, request_completion: bool, text_changed: bool) {
         let Some(tab) = self.active_document() else {
             return;
         };
         let path = tab.path.clone();
-        let text = tab.buffer.to_string();
         let cursor = tab.buffer.cursor();
-        let prefix = tab.buffer.text().slice(..cursor).to_string();
-        let line = prefix.bytes().filter(|byte| *byte == b'\n').count() as u32;
-        let character = prefix
-            .rsplit('\n')
-            .next()
-            .map_or(0, |tail| tail.encode_utf16().count()) as u32;
-        self.completion_anchor = (306.0 + character as f32 * 7.8, 56.0 + line as f32 * 22.0);
-        self.update_path_completions(path.clone(), prefix, cx);
+        let position = cursor_lsp_position(&tab.buffer);
+        let text = text_changed.then(|| tab.buffer.to_string());
+        self.completion_anchor = (
+            306.0 + position.character as f32 * 7.8,
+            56.0 + position.line as f32 * 22.0,
+        );
+        self.update_path_completions(path.clone(), cursor, cx);
         let Some(sender) = self.lsp_sender.clone() else {
             return;
         };
-        let _ = sender.send(LspCommand::Change {
-            path: path.clone(),
-            text,
-        });
+        if let Some(text) = text {
+            let _ = sender.send(LspCommand::Change {
+                path: path.clone(),
+                text,
+            });
+        }
         if request_completion {
             self.completion_generation += 1;
             let generation = self.completion_generation;
             let (reply, response) = tokio::sync::oneshot::channel();
             let _ = sender.send(LspCommand::Complete {
                 path: path.clone(),
-                position: ide_lsp::Position::new(line, character),
+                position,
                 reply,
             });
             cx.spawn(async move |this, cx| {
@@ -1535,8 +1556,12 @@ impl RustIde {
         }
     }
 
-    fn update_path_completions(&mut self, path: PathBuf, prefix: String, cx: &mut Context<Self>) {
-        let Some((start, typed)) = string_path_prefix(&prefix) else {
+    fn update_path_completions(&mut self, path: PathBuf, cursor: usize, cx: &mut Context<Self>) {
+        let prefix = self
+            .active_document()
+            .filter(|tab| tab.path == path)
+            .and_then(|tab| string_path_prefix_in_line(tab.buffer.text(), cursor));
+        let Some((start, typed)) = prefix else {
             self.path_completions.clear();
             return;
         };
@@ -1623,14 +1648,7 @@ impl RustIde {
             return;
         };
         let path = tab.path.clone();
-        let prefix = tab.buffer.text().slice(..tab.buffer.cursor()).to_string();
-        let position = ide_lsp::Position::new(
-            prefix.bytes().filter(|byte| *byte == b'\n').count() as u32,
-            prefix
-                .rsplit('\n')
-                .next()
-                .map_or(0, |tail| tail.encode_utf16().count()) as u32,
-        );
+        let position = cursor_lsp_position(&tab.buffer);
         let Some(sender) = self.lsp_sender.clone() else {
             return;
         };
@@ -1654,14 +1672,7 @@ impl RustIde {
             return;
         };
         let path = tab.path.clone();
-        let prefix = tab.buffer.text().slice(..tab.buffer.cursor()).to_string();
-        let position = ide_lsp::Position::new(
-            prefix.bytes().filter(|byte| *byte == b'\n').count() as u32,
-            prefix
-                .rsplit('\n')
-                .next()
-                .map_or(0, |tail| tail.encode_utf16().count()) as u32,
-        );
+        let position = cursor_lsp_position(&tab.buffer);
         let Some(sender) = self.lsp_sender.clone() else {
             return;
         };
@@ -1692,14 +1703,7 @@ impl RustIde {
             return;
         };
         let path = tab.path.clone();
-        let prefix = tab.buffer.text().slice(..tab.buffer.cursor()).to_string();
-        let position = ide_lsp::Position::new(
-            prefix.bytes().filter(|byte| *byte == b'\n').count() as u32,
-            prefix
-                .rsplit('\n')
-                .next()
-                .map_or(0, |tail| tail.encode_utf16().count()) as u32,
-        );
+        let position = cursor_lsp_position(&tab.buffer);
         let diagnostics = self
             .lsp_diagnostics
             .iter()
@@ -1741,13 +1745,8 @@ impl RustIde {
             return;
         };
         let path = tab.path.clone();
-        let prefix = tab.buffer.text().slice(..tab.buffer.cursor()).to_string();
-        let line = prefix.bytes().filter(|byte| *byte == b'\n').count() as u32;
-        let character = prefix
-            .rsplit('\n')
-            .next()
-            .map_or(0, |tail| tail.encode_utf16().count()) as u32;
-        self.request_hover_at(path, line, character, cx);
+        let position = cursor_lsp_position(&tab.buffer);
+        self.request_hover_at(path, position.line, position.character, cx);
     }
 
     fn request_hover_at(
@@ -1764,6 +1763,57 @@ impl RustIde {
         self.hover_generation = self.hover_generation.wrapping_add(1);
         let generation = self.hover_generation;
         self.hover_text = None;
+        self.send_hover_request(path, line, character, generation, cx);
+    }
+
+    fn schedule_hover_at(
+        &mut self,
+        path: PathBuf,
+        line: u32,
+        character: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let position = (path, line, character);
+        if self.last_hover_position.as_ref() == Some(&position) {
+            return;
+        }
+        self.last_hover_position = Some(position.clone());
+        self.hover_generation = self.hover_generation.wrapping_add(1);
+        let generation = self.hover_generation;
+        if self.hover_text.take().is_some() {
+            cx.notify();
+        }
+        let (path, line, character) = position;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(220))
+                .await;
+            this.update(cx, |ide, cx| {
+                if ide.hover_generation == generation
+                    && matches!(
+                        ide.last_hover_position.as_ref(),
+                        Some((current_path, current_line, current_character))
+                            if current_path == &path
+                                && *current_line == line
+                                && *current_character == character
+                    )
+                {
+                    ide.send_hover_request(path, line, character, generation, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn send_hover_request(
+        &mut self,
+        path: PathBuf,
+        line: u32,
+        character: u32,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
         let position = ide_lsp::Position::new(line, character);
         let Some(sender) = self.lsp_sender.clone() else {
             return;
@@ -1936,7 +1986,7 @@ impl RustIde {
                             let old = tab.buffer.to_string();
                             let new = apply_text_edits(&old, &edits);
                             let change = tab.buffer.replace(0..tab.buffer.text().len_chars(), &new);
-                            tab.syntax.update(&old, &new, &change);
+                            tab.update_syntax(&old, &new, &change);
                             changed_documents.push((path, new));
                         }
                     }
@@ -1961,16 +2011,18 @@ impl RustIde {
         };
         let old = tab.buffer.to_string();
         let cursor = tab.buffer.cursor();
-        let prefix = tab.buffer.text().slice(..cursor).to_string();
-        let start = prefix
-            .char_indices()
-            .rev()
-            .take_while(|(_, character)| character.is_alphanumeric() || *character == '_')
-            .count();
-        let insertion_start = cursor.saturating_sub(start);
+        let mut insertion_start = cursor;
+        while insertion_start > 0 {
+            let character = tab.buffer.text().char(insertion_start - 1);
+            if character.is_alphanumeric() || character == '_' {
+                insertion_start -= 1;
+            } else {
+                break;
+            }
+        }
         let change = tab.buffer.replace(insertion_start..cursor, insert_text);
         let new = tab.buffer.to_string();
-        tab.syntax.update(&old, &new, &change);
+        tab.update_syntax(&old, &new, &change);
         self.snippet_tabstops = tabstops.to_vec();
         self.snippet_index = 0;
         self.snippet_start = insertion_start;
@@ -2036,13 +2088,12 @@ impl RustIde {
         };
         let old = tab.buffer.to_string();
         let cursor = tab.buffer.cursor();
-        let prefix = tab.buffer.text().slice(..cursor).to_string();
-        let Some((start, _)) = string_path_prefix(&prefix) else {
+        let Some((start, _)) = string_path_prefix_in_line(tab.buffer.text(), cursor) else {
             return;
         };
         let change = tab.buffer.replace(start..cursor, label);
         let new = tab.buffer.to_string();
-        tab.syntax.update(&old, &new, &change);
+        tab.update_syntax(&old, &new, &change);
         self.path_completions.clear();
     }
 
@@ -2054,13 +2105,13 @@ impl RustIde {
             let old = tab.buffer.to_string();
             let change = tab.buffer.replace_selection("");
             let new = tab.buffer.to_string();
-            tab.syntax.update(&old, &new, &change);
+            tab.update_syntax(&old, &new, &change);
         } else if tab.buffer.cursor() > 0 {
             let old = tab.buffer.to_string();
             let cursor = tab.buffer.cursor();
             let change = tab.buffer.replace(cursor - 1..cursor, "");
             let new = tab.buffer.to_string();
-            tab.syntax.update(&old, &new, &change);
+            tab.update_syntax(&old, &new, &change);
         }
     }
 
@@ -2194,6 +2245,7 @@ impl RustIde {
             self.find_next_occurrence(shift, cx);
             return;
         }
+        let revision_before = self.active_document().map_or(0, |tab| tab.revision);
         self.hover_generation = self.hover_generation.wrapping_add(1);
         self.last_hover_position = None;
         self.hover_text = None;
@@ -2286,7 +2338,7 @@ impl RustIde {
                         old_end_char: old.chars().count(),
                         new_end_char: new.chars().count(),
                     };
-                    tab.syntax.update(&old, &new, &change);
+                    tab.update_syntax(&old, &new, &change);
                 }
             }
         } else if command && key.eq_ignore_ascii_case("y") {
@@ -2299,7 +2351,7 @@ impl RustIde {
                         old_end_char: old.chars().count(),
                         new_end_char: new.chars().count(),
                     };
-                    tab.syntax.update(&old, &new, &change);
+                    tab.update_syntax(&old, &new, &change);
                 }
             }
         } else if command && key.eq_ignore_ascii_case("a") {
@@ -2344,7 +2396,7 @@ impl RustIde {
                 let old = tab.buffer.to_string();
                 let change = tab.buffer.replace(cursor..cursor + 1, "");
                 let new = tab.buffer.to_string();
-                tab.syntax.update(&old, &new, &change);
+                tab.update_syntax(&old, &new, &change);
             }
         } else if matches!(key, "left" | "right" | "up" | "down" | "home" | "end") {
             if let Some(tab) = self.active_document_mut() {
@@ -2380,11 +2432,15 @@ impl RustIde {
                         .chars()
                         .any(|ch| ch.is_alphanumeric() || ch == '.' || ch == ':')
                 });
-        self.sync_lsp(cx, completion_trigger);
+        let text_changed = self
+            .active_document()
+            .is_some_and(|tab| tab.revision != revision_before);
+        self.sync_lsp(cx, completion_trigger, text_changed);
         cx.notify();
     }
 
     fn click_line(&mut self, line: usize, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let sidebar_open = self.sidebar_open;
         if let Some(tab) = self.active_document_mut() {
             let prefix_chars = tab
                 .buffer
@@ -2396,6 +2452,10 @@ impl RustIde {
             tab.buffer.move_cursor(target, event.modifiers.shift);
             self.selecting = true;
         }
+        self.hover_anchor = Some(HoverAnchor {
+            line,
+            local_x: f32::from(event.position.x) - editor_left_inset(sidebar_open),
+        });
         if event.modifiers.control || event.modifiers.platform {
             self.go_to_definition(cx);
             return;
@@ -2408,29 +2468,28 @@ impl RustIde {
         let mut hover = None;
         let selecting = self.selecting;
         if let Some(tab) = self.active_document_mut() {
-            let prefix_chars = tab
-                .buffer
-                .text()
-                .line_to_char(line.min(tab.buffer.line_count() - 1));
-            let line_text = tab.buffer.line(line).unwrap_or_default();
+            let line_index = line.min(tab.buffer.line_count().saturating_sub(1));
+            let line_text = tab.buffer.line(line_index).unwrap_or_default();
             let relative_x = ((event.position.x - px(306.)) / px(8.)).max(0.) as usize;
             let character = relative_x.min(line_text.chars().count());
             if selecting {
+                let prefix_chars = tab.buffer.text().line_to_char(line_index);
                 tab.buffer.move_cursor(prefix_chars + character, true);
             } else {
-                let text_before = tab.buffer.text().slice(..prefix_chars).to_string();
-                let hover_line = text_before.bytes().filter(|byte| *byte == b'\n').count() as u32;
                 let hover_column = line_text
                     .chars()
                     .take(character)
-                    .collect::<String>()
-                    .encode_utf16()
-                    .count() as u32;
-                hover = Some((tab.path.clone(), hover_line, hover_column));
+                    .map(char::len_utf16)
+                    .sum::<usize>() as u32;
+                hover = Some((tab.path.clone(), line_index as u32, hover_column));
             }
         }
         if let Some((path, line, character)) = hover {
-            self.request_hover_at(path, line, character, cx);
+            self.hover_anchor = Some(HoverAnchor {
+                line: line as usize,
+                local_x: f32::from(event.position.x) - editor_left_inset(self.sidebar_open),
+            });
+            self.schedule_hover_at(path, line, character, cx);
         }
     }
 
@@ -2470,6 +2529,7 @@ impl RustIde {
                     path,
                     buffer: EditorBuffer::new(""),
                     syntax,
+                    revision: 0,
                 });
                 self.active = Some(self.tabs.len() - 1);
                 self.status = format!("New file {name}");
@@ -2565,7 +2625,7 @@ impl RustIde {
         if let Some(tab) = self.active_document_mut() {
             let old = tab.buffer.to_string();
             let change = tab.buffer.replace(0..tab.buffer.text().len_chars(), &text);
-            tab.syntax.update(&old, &text, &change);
+            tab.update_syntax(&old, &text, &change);
             tab.buffer.mark_saved();
             self.status = "Reverted file".to_owned();
         }
@@ -2614,7 +2674,7 @@ impl RustIde {
         let new = lines.join("\n");
         if new != old {
             let change = tab.buffer.replace(0..tab.buffer.text().len_chars(), &new);
-            tab.syntax.update(&old, &new, &change);
+            tab.update_syntax(&old, &new, &change);
         }
         cx.notify();
     }
@@ -2860,7 +2920,7 @@ impl RustIde {
                             old_end_char: old.chars().count(),
                             new_end_char: new.chars().count(),
                         };
-                        tab.syntax.update(&old, &new, &change);
+                        tab.update_syntax(&old, &new, &change);
                     }
                 }
                 cx.notify();
@@ -2898,7 +2958,7 @@ impl RustIde {
             "edit.toggle_comment" => self.toggle_comment(cx),
             "edit.format" => self.run_cargo(CargoAction::Fmt, cx),
             "edit.completions" => {
-                self.sync_lsp(cx, true);
+                self.sync_lsp(cx, true, false);
                 cx.notify();
             }
             "selection.all" => {
@@ -3093,7 +3153,7 @@ fn command_version(program: &Path, args: &[&str]) -> Option<String> {
 }
 
 impl Render for RustIde {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = ide_theme::one_dark_pro();
         div()
             .size_full()
@@ -3111,11 +3171,10 @@ impl Render for RustIde {
                     }
                 }),
             )
-            .child(main_area(self, cx))
+            .child(main_area(self, window, cx))
             .child(completion_popup(self, cx))
             .child(path_completion_popup(self, cx))
             .child(quick_fixes_popup(self, cx))
-            .child(hover_popup(self))
             .child(menu_overlay(self, cx))
     }
 }
@@ -3268,26 +3327,502 @@ fn quick_fixes_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoE
     popup.into_any_element()
 }
 
-fn hover_popup(ide: &RustIde) -> impl IntoElement {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HoverBlock {
+    Code { language: String, code: String },
+    Rule,
+    Paragraph(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HoverInline {
+    Text(String),
+    Code(String),
+    Link(String),
+}
+
+fn parse_hover_markdown(source: &str) -> Vec<HoverBlock> {
+    let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
+    let mut blocks = Vec::new();
+    let mut paragraph = Vec::new();
+    let mut code_language = String::new();
+    let mut code_lines = Vec::new();
+    let mut in_code = false;
+    for line in normalized.lines() {
+        let trimmed = line.trim();
+        if in_code {
+            if trimmed.starts_with("```") {
+                blocks.push(HoverBlock::Code {
+                    language: std::mem::take(&mut code_language),
+                    code: code_lines.join("\n"),
+                });
+                code_lines.clear();
+                in_code = false;
+            } else {
+                code_lines.push(line.to_owned());
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            flush_hover_paragraph(&mut paragraph, &mut blocks);
+            in_code = true;
+            code_language = trimmed
+                .trim_start_matches('`')
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            continue;
+        }
+        if is_hover_separator(trimmed) {
+            flush_hover_paragraph(&mut paragraph, &mut blocks);
+            blocks.push(HoverBlock::Rule);
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush_hover_paragraph(&mut paragraph, &mut blocks);
+            continue;
+        }
+        paragraph.push(trimmed.to_owned());
+    }
+    if in_code {
+        blocks.push(HoverBlock::Code {
+            language: code_language,
+            code: code_lines.join("\n"),
+        });
+    }
+    flush_hover_paragraph(&mut paragraph, &mut blocks);
+    blocks
+}
+
+fn flush_hover_paragraph(paragraph: &mut Vec<String>, blocks: &mut Vec<HoverBlock>) {
+    if !paragraph.is_empty() {
+        blocks.push(HoverBlock::Paragraph(paragraph.join(" ")));
+        paragraph.clear();
+    }
+}
+
+fn is_hover_separator(line: &str) -> bool {
+    line.len() >= 3
+        && (line.chars().all(|character| character == '-')
+            || line.chars().all(|character| character == '*')
+            || line.chars().all(|character| character == '_'))
+}
+
+fn parse_hover_inline(text: &str) -> Vec<HoverInline> {
+    let mut spans = Vec::new();
+    let mut plain = String::new();
+    let mut index = 0usize;
+    while index < text.len() {
+        let rest = &text[index..];
+        if rest.starts_with('\\')
+            && let Some(character) = rest[1..].chars().next()
+        {
+            plain.push(character);
+            index += 1 + character.len_utf8();
+            continue;
+        }
+        if rest.starts_with('`') {
+            let ticks = rest.bytes().take_while(|byte| *byte == b'`').count();
+            let closing = "`".repeat(ticks);
+            let after = &rest[ticks..];
+            if let Some(end) = after.find(&closing) {
+                let code = &after[..end];
+                push_hover_plain(&mut spans, &mut plain);
+                if !code.is_empty() {
+                    spans.push(HoverInline::Code(code.trim().to_owned()));
+                }
+                index += ticks + end + ticks;
+                continue;
+            }
+        }
+        if rest.starts_with('[')
+            && let Some((label, consumed)) = parse_hover_link(rest)
+        {
+            push_hover_plain(&mut spans, &mut plain);
+            if !label.is_empty() {
+                spans.push(HoverInline::Link(label.to_owned()));
+            }
+            index += consumed;
+            continue;
+        }
+        let Some(character) = rest.chars().next() else {
+            break;
+        };
+        plain.push(character);
+        index += character.len_utf8();
+    }
+    push_hover_plain(&mut spans, &mut plain);
+    spans
+}
+
+fn push_hover_plain(spans: &mut Vec<HoverInline>, plain: &mut String) {
+    if !plain.is_empty() {
+        spans.push(HoverInline::Text(std::mem::take(plain)));
+    }
+}
+
+fn parse_hover_link(source: &str) -> Option<(&str, usize)> {
+    let label_end = source.find("](")?;
+    let label = &source[1..label_end];
+    if label.is_empty() || label.contains('\n') {
+        return None;
+    }
+    let url_start = label_end + 2;
+    let url_end = source[url_start..].find(')')? + url_start;
+    if source[url_start..url_end].trim().is_empty() {
+        return None;
+    }
+    Some((label, url_end + 1))
+}
+
+fn split_hover_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    for character in text.chars() {
+        if character == '\n' || character == '\r' {
+            if in_word {
+                tokens.push(std::mem::take(&mut current));
+                in_word = false;
+            } else {
+                current.push(' ');
+            }
+            continue;
+        }
+        current.push(character);
+        if character.is_whitespace() {
+            if in_word {
+                tokens.push(std::mem::take(&mut current));
+                in_word = false;
+            }
+        } else {
+            in_word = true;
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn hover_paragraph(paragraph: &str) -> gpui::AnyElement {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .text_size(px(12.5))
+        .line_height(px(18.))
+        .text_color(rgb(0xabb2bf));
+    for inline in parse_hover_inline(paragraph) {
+        match inline {
+            HoverInline::Text(text) => {
+                for token in split_hover_tokens(&text) {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_color(rgb(0xabb2bf))
+                            .child(token),
+                    );
+                }
+            }
+            HoverInline::Link(label) => {
+                for token in split_hover_tokens(&label) {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_color(rgb(0x61afef))
+                            .child(token),
+                    );
+                }
+            }
+            HoverInline::Code(code) => {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .px(px(4.))
+                        .rounded(px(3.))
+                        .bg(rgb(0x2c313a))
+                        .font_family("DejaVu Sans Mono")
+                        .text_size(px(11.5))
+                        .text_color(rgb(0xd7dae0))
+                        .child(code),
+                );
+            }
+        }
+    }
+    row.into_any_element()
+}
+
+fn hover_code_line(
+    line: &str,
+    line_start: usize,
+    line_end: usize,
+    spans: &[SyntaxSpan],
+    theme: ide_theme::Theme,
+) -> impl IntoElement {
+    let mut row = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .whitespace_nowrap()
+        .min_h(px(18.))
+        .font_family("DejaVu Sans Mono")
+        .text_size(px(12.))
+        .line_height(px(18.));
+    if line.is_empty() {
+        return row.child(div().child(" "));
+    }
+    let first_span = spans.partition_point(|span| span.range.end <= line_start);
+    let relevant = spans[first_span..]
+        .iter()
+        .take_while(|span| span.range.start < line_end)
+        .collect::<Vec<_>>();
+    let mut boundaries = relevant
+        .iter()
+        .flat_map(|span| {
+            [
+                span.range.start.max(line_start),
+                span.range.end.min(line_end),
+            ]
+        })
+        .collect::<Vec<_>>();
+    boundaries.extend([line_start, line_end]);
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    for pair in boundaries.windows(2) {
+        let start = pair[0];
+        let end = pair[1];
+        if start >= end {
+            continue;
+        }
+        let segment = line
+            .get(start - line_start..end - line_start)
+            .unwrap_or_default();
+        let kind = relevant
+            .iter()
+            .find(|span| span.range.start <= start && span.range.end >= end)
+            .map_or(TokenKind::Plain, |span| span.kind);
+        let color = token_color(kind, theme);
+        row = row.child(div().text_color(rgb(color)).child(segment.to_owned()));
+    }
+    row
+}
+
+fn hover_code_block(
+    index: usize,
+    language: &str,
+    code: &str,
+    theme: ide_theme::Theme,
+) -> gpui::AnyElement {
+    let source_language = match language.to_ascii_lowercase().as_str() {
+        "toml" => SourceLanguage::Toml,
+        "" | "rust" | "rs" => SourceLanguage::Rust,
+        _ => SourceLanguage::PlainText,
+    };
+    let spans = SyntaxDocument::new(source_language, code)
+        .map(|syntax| syntax.spans(code))
+        .unwrap_or_default();
+    let mut block = div()
+        .id(("hover-code", index))
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .px(px(8.))
+        .py(px(6.))
+        .rounded(px(4.))
+        .bg(rgb(0x282c34))
+        .overflow_x_scroll()
+        .font_family("DejaVu Sans Mono")
+        .text_size(px(12.))
+        .line_height(px(18.));
+    let mut line_start = 0usize;
+    for line in code.split('\n') {
+        let line_end = line_start + line.len();
+        block = block.child(hover_code_line(line, line_start, line_end, &spans, theme));
+        line_start = line_end + 1;
+    }
+    block.into_any_element()
+}
+
+const MENU_BAR_HEIGHT: f32 = 27.0;
+const TOP_BAR_HEIGHT: f32 = 33.0;
+const BOTTOM_PANEL_HEIGHT: f32 = 150.0;
+const STATUS_BAR_HEIGHT: f32 = 22.0;
+const EXPLORER_WIDTH: f32 = 220.0;
+const EDITOR_TAB_STRIP_HEIGHT: f32 = 1.0;
+const HOVER_GAP: f32 = 6.0;
+const HOVER_EDGE_MARGIN: f32 = 8.0;
+const HOVER_POPUP_WIDTH: f32 = 520.0;
+const HOVER_POPUP_MAX_HEIGHT: f32 = 340.0;
+
+fn editor_left_inset(sidebar_open: bool) -> f32 {
+    if sidebar_open { EXPLORER_WIDTH } else { 0.0 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HoverPopupVertical {
+    Above { bottom_offset: f32 },
+    Below { top_offset: f32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HoverPopupPlacement {
+    left: f32,
+    vertical: HoverPopupVertical,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HoverPopupGeometry {
+    line: usize,
+    line_height: f32,
+    scroll_y: f32,
+    editor_width: f32,
+    editor_height: f32,
+    local_mouse_x: f32,
+    popup_width: f32,
+    popup_height: f32,
+}
+
+fn hover_popup_placement(geometry: HoverPopupGeometry) -> HoverPopupPlacement {
+    let token_top =
+        EDITOR_TAB_STRIP_HEIGHT + geometry.line as f32 * geometry.line_height + geometry.scroll_y;
+    let token_bottom = token_top + geometry.line_height;
+    let left = geometry.local_mouse_x.clamp(
+        HOVER_EDGE_MARGIN,
+        (geometry.editor_width - geometry.popup_width - HOVER_EDGE_MARGIN).max(HOVER_EDGE_MARGIN),
+    );
+    let space_above = token_top - HOVER_GAP;
+    let vertical = if space_above >= geometry.popup_height {
+        HoverPopupVertical::Above {
+            bottom_offset: geometry.editor_height - space_above,
+        }
+    } else {
+        HoverPopupVertical::Below {
+            top_offset: token_bottom + HOVER_GAP,
+        }
+    };
+    HoverPopupPlacement { left, vertical }
+}
+
+fn hover_popup_estimated_height(blocks: &[HoverBlock]) -> f32 {
+    const PADDING: f32 = 20.0;
+    const BLOCK_GAP: f32 = 4.0;
+    const LINE_HEIGHT: f32 = 18.0;
+    const CODE_PADDING: f32 = 12.0;
+    const RULE_HEIGHT: f32 = 13.0;
+    const PARAGRAPH_CHARS_PER_LINE: usize = 78;
+    let mut height = PADDING;
+    for (index, block) in blocks.iter().enumerate() {
+        if index > 0 {
+            height += BLOCK_GAP;
+        }
+        height += match block {
+            HoverBlock::Rule => RULE_HEIGHT,
+            HoverBlock::Paragraph(paragraph) => {
+                let lines = paragraph
+                    .chars()
+                    .count()
+                    .div_ceil(PARAGRAPH_CHARS_PER_LINE)
+                    .max(1);
+                lines as f32 * LINE_HEIGHT
+            }
+            HoverBlock::Code { code, .. } => {
+                let lines = code.lines().count().max(1);
+                lines as f32 * LINE_HEIGHT + CODE_PADDING
+            }
+        };
+    }
+    height.min(HOVER_POPUP_MAX_HEIGHT)
+}
+
+fn hover_popup(ide: &RustIde, window: &Window) -> impl IntoElement {
     let Some(text) = &ide.hover_text else {
         return div().into_any_element();
     };
-    div()
+    let theme = ide_theme::one_dark_pro();
+    let blocks = parse_hover_markdown(text);
+    let popup_height = hover_popup_estimated_height(&blocks);
+    let anchor = ide.hover_anchor.unwrap_or_else(|| {
+        let line = ide.active_document().map_or(0, |tab| {
+            let rope = tab.buffer.text();
+            rope.char_to_line(tab.buffer.cursor().min(rope.len_chars()))
+        });
+        HoverAnchor {
+            line,
+            local_x: HOVER_EDGE_MARGIN,
+        }
+    });
+    let viewport = window.viewport_size();
+    let editor_width = f32::from(viewport.width) - editor_left_inset(ide.sidebar_open);
+    let editor_height = f32::from(viewport.height)
+        - MENU_BAR_HEIGHT
+        - TOP_BAR_HEIGHT
+        - if ide.panel_open {
+            BOTTOM_PANEL_HEIGHT
+        } else {
+            0.0
+        }
+        - if ide.status_bar_open {
+            STATUS_BAR_HEIGHT
+        } else {
+            0.0
+        };
+    let line_height = (ide.font_size * 1.7).round();
+    let scroll_y = f32::from(ide.editor_scroll.0.borrow().base_handle.offset().y);
+    let placement = hover_popup_placement(HoverPopupGeometry {
+        line: anchor.line,
+        line_height,
+        scroll_y,
+        editor_width,
+        editor_height,
+        local_mouse_x: anchor.local_x,
+        popup_width: HOVER_POPUP_WIDTH,
+        popup_height,
+    });
+    let mut popup = div()
+        .id("hover-popup-content")
         .absolute()
-        .top(px(150.))
-        .left(px(600.))
-        .w(px(430.))
-        .max_h(px(220.))
-        .overflow_hidden()
-        .px_3()
-        .py_2()
-        .bg(rgb(0x1e2228))
+        .left(px(placement.left));
+    popup = match placement.vertical {
+        HoverPopupVertical::Above { bottom_offset } => popup.bottom(px(bottom_offset)),
+        HoverPopupVertical::Below { top_offset } => popup.top(px(top_offset)),
+    };
+    popup = popup
+        .min_w(px(180.))
+        .max_w(px(HOVER_POPUP_WIDTH))
+        .max_h(px(HOVER_POPUP_MAX_HEIGHT))
+        .overflow_y_scroll()
+        .overflow_x_hidden()
+        .p(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .bg(rgb(0x21252b))
         .border_1()
-        .border_color(rgb(0x5c6370))
-        .text_sm()
-        .text_color(rgb(0xd7dae0))
-        .child(text.clone())
-        .into_any_element()
+        .border_color(rgb(0x3e4451))
+        .rounded(px(6.))
+        .shadow_lg()
+        .text_size(px(12.5))
+        .text_color(rgb(0xabb2bf));
+    for (index, block) in blocks.into_iter().enumerate() {
+        match block {
+            HoverBlock::Rule => {
+                popup = popup.child(div().flex_none().h(px(1.)).my(px(6.)).bg(rgb(0x3e4451)));
+            }
+            HoverBlock::Paragraph(paragraph) => {
+                popup = popup.child(hover_paragraph(&paragraph));
+            }
+            HoverBlock::Code { language, code } => {
+                popup = popup.child(hover_code_block(index, &language, &code, theme));
+            }
+        }
+    }
+    popup.into_any_element()
 }
 
 fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
@@ -3822,6 +4357,28 @@ fn string_path_prefix(prefix: &str) -> Option<(usize, String)> {
     }
     let replace_start = quote.0 + quote.1.len_utf8();
     Some((prefix[..replace_start].chars().count(), tail.to_owned()))
+}
+
+fn string_path_prefix_in_line(rope: &ropey::Rope, cursor: usize) -> Option<(usize, String)> {
+    let cursor = cursor.min(rope.len_chars());
+    let line = rope.char_to_line(cursor);
+    let line_start = rope.line_to_char(line);
+    let prefix = rope.slice(line_start..cursor).to_string();
+    let (start, typed) = string_path_prefix(&prefix)?;
+    Some((line_start + start, typed))
+}
+
+fn cursor_lsp_position(buffer: &EditorBuffer) -> ide_lsp::Position {
+    let rope = buffer.text();
+    let cursor = buffer.cursor().min(rope.len_chars());
+    let line = rope.char_to_line(cursor);
+    let line_start = rope.line_to_char(line);
+    let character = rope
+        .slice(line_start..cursor)
+        .chars()
+        .map(char::len_utf16)
+        .sum::<usize>() as u32;
+    ide_lsp::Position::new(line as u32, character)
 }
 
 fn complete_project_paths(
@@ -4617,7 +5174,11 @@ fn menu_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> gpui::AnyElemen
     panel.into_any_element()
 }
 
-fn main_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
+fn main_area(
+    ide: &mut RustIde,
+    window: &mut Window,
+    cx: &mut Context<RustIde>,
+) -> impl IntoElement {
     let mut layout = div().flex_1().flex().flex_col().overflow_hidden();
     layout = layout.child(menu_bar(ide, cx));
     layout = layout.child(top_bar(ide, cx));
@@ -4625,7 +5186,7 @@ fn main_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
     if ide.sidebar_open {
         body = body.child(explorer(ide, cx));
     }
-    layout = layout.child(body.child(editor_area(ide, cx)));
+    layout = layout.child(body.child(editor_area(ide, window, cx)));
     layout = layout.child(bottom_panel(ide, cx));
     if ide.status_bar_open {
         layout = layout.child(status_bar(ide, cx));
@@ -4796,8 +5357,13 @@ fn is_hidden_by_collapsed(ide: &RustIde, path: &Path) -> bool {
         .any(|collapsed| path != collapsed && path.starts_with(collapsed))
 }
 
-fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
+fn editor_area(
+    ide: &mut RustIde,
+    window: &mut Window,
+    cx: &mut Context<RustIde>,
+) -> impl IntoElement {
     let mut area = div()
+        .relative()
         .flex_1()
         .flex()
         .flex_col()
@@ -4854,7 +5420,7 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
                         .as_ref()
                         .filter(|(path, _)| path == &active_path)
                         .map(|(_, line)| *line);
-                    let text = tab.buffer.to_string();
+                    let rope = tab.buffer.text();
                     let mut diagnostics = ide
                         .lsp_diagnostics
                         .iter()
@@ -4887,6 +5453,7 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
                         .extension()
                         .is_some_and(|extension| extension == "toml")
                     {
+                        let text = tab.buffer.to_string();
                         diagnostics.extend(ide_editor::validate_toml(&text).into_iter().map(
                             |error| {
                                 let start = byte_offset_position(&text, error.range.start);
@@ -4894,7 +5461,6 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
                             },
                         ));
                     }
-                    let rope = tab.buffer.text();
                     let mut hints = if ide.inlay_hints_enabled {
                         ide.inlay_hints
                             .iter()
@@ -4902,7 +5468,7 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
                             .flat_map(|(_, hints)| {
                                 hints.iter().map(|hint| {
                                     let character = lsp_position_to_char(rope, hint.position);
-                                    let byte = char_to_byte(&text, character);
+                                    let byte = rope.char_to_byte(character.min(rope.len_chars()));
                                     (
                                         hint.position.line as usize,
                                         byte,
@@ -4957,16 +5523,30 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
                     }
                     let font_size = ide.font_size;
                     let line_height = (font_size * 1.7).round();
-                    let spans = tab.syntax.spans(&text);
+                    let len_chars = rope.len_chars();
+                    let last_line = tab.buffer.line_count().saturating_sub(1);
+                    let spans = if range.start < range.end {
+                        let first_visible = range.start.min(last_line);
+                        let last_visible = range.end.saturating_sub(1).min(last_line);
+                        let start_byte = rope.line_to_byte(first_visible);
+                        let end_char = (rope.line_to_char(last_visible)
+                            + rope.line(last_visible).len_chars())
+                        .min(len_chars);
+                        let end_byte = rope.char_to_byte(end_char);
+                        tab.syntax.spans_in_rope_range(rope, start_byte..end_byte)
+                    } else {
+                        Vec::new()
+                    };
                     let selection = tab.buffer.selection().map(|range| {
-                        char_to_byte(&text, range.start)..char_to_byte(&text, range.end)
+                        rope.char_to_byte(range.start.min(len_chars))
+                            ..rope.char_to_byte(range.end.min(len_chars))
                     });
-                    let cursor_byte = char_to_byte(&text, tab.buffer.cursor());
+                    let cursor_byte = rope.char_to_byte(tab.buffer.cursor().min(len_chars));
                     let mut rows = Vec::with_capacity(range.len());
                     for line_index in range {
                         let line = tab.buffer.line(line_index).unwrap_or_default();
                         let visible = line.trim_end_matches(['\r', '\n']);
-                        let byte_start = tab.buffer.text().line_to_byte(line_index);
+                        let byte_start = rope.line_to_byte(line_index);
                         let line_end = byte_start + visible.len();
                         let is_cursor_line = byte_start <= cursor_byte && cursor_byte <= line_end;
                         let row = div()
@@ -5063,6 +5643,7 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
                     rows
                 }),
             )
+            .track_scroll(&ide.editor_scroll)
             .flex_1(),
         );
     } else {
@@ -5076,6 +5657,7 @@ fn editor_area(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement
                 .child("Open a file from the explorer"),
         );
     }
+    area = area.child(hover_popup(ide, window));
     area
 }
 
@@ -5100,9 +5682,10 @@ fn render_line(
     let mut offset = line_start;
     let selected_start = selection.map_or(usize::MAX, |range| range.start);
     let selected_end = selection.map_or(usize::MAX, |range| range.end);
-    let relevant = spans
+    let first_span = spans.partition_point(|span| span.range.end <= line_start);
+    let relevant = spans[first_span..]
         .iter()
-        .filter(|span| span.range.start < line_end && span.range.end > line_start)
+        .take_while(|span| span.range.start < line_end)
         .collect::<Vec<_>>();
     let mut boundaries = relevant
         .iter()
@@ -5226,13 +5809,15 @@ fn status_bar(ide: &RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
     let location = ide.active_document().map_or_else(
         || "Ln 1, Col 1".to_owned(),
         |tab| {
-            let prefix = tab.buffer.text().slice(..tab.buffer.cursor()).to_string();
-            let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
-            let column = prefix
-                .rsplit('\n')
-                .next()
-                .map_or(1, |last| last.chars().count() + 1);
-            format!("Ln {line}, Col {column}")
+            let rope = tab.buffer.text();
+            let cursor = tab.buffer.cursor().min(rope.len_chars());
+            let line = rope.char_to_line(cursor);
+            let line_start = rope.line_to_char(line);
+            format!(
+                "Ln {}, Col {}",
+                line + 1,
+                cursor.saturating_sub(line_start) + 1
+            )
         },
     );
     let ra = if ide.lsp_sender.is_some() {
@@ -5454,11 +6039,107 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        COMMANDS, apply_disk_text_edits, apply_text_edits, byte_offset_position, char_slice,
-        complete_project_paths, dependency_is_current, fuzzy_match, lsp_position_to_char,
-        scan_workspace, search_workspace, selected_bin, string_path_prefix,
+        COMMANDS, HoverBlock, HoverInline, HoverPopupGeometry, HoverPopupVertical,
+        apply_disk_text_edits, apply_text_edits, byte_offset_position, char_slice,
+        complete_project_paths, dependency_is_current, fuzzy_match, hover_popup_placement,
+        lsp_position_to_char, parse_hover_inline, parse_hover_markdown, scan_workspace,
+        search_workspace, selected_bin, split_hover_tokens, string_path_prefix,
     };
     use std::path::Path;
+
+    #[test]
+    fn hover_markdown_parses_code_rules_and_paragraphs() {
+        let source = "```rust\npub fn demo() -> i32 {\n    1\n}\n```\n\n---\n\nReturns `Result` with [docs](https://example.com).\n\n***\n\nSecond paragraph\nwith wrap.";
+        assert_eq!(
+            parse_hover_markdown(source),
+            vec![
+                HoverBlock::Code {
+                    language: "rust".to_owned(),
+                    code: "pub fn demo() -> i32 {\n    1\n}".to_owned(),
+                },
+                HoverBlock::Rule,
+                HoverBlock::Paragraph(
+                    "Returns `Result` with [docs](https://example.com).".to_owned()
+                ),
+                HoverBlock::Rule,
+                HoverBlock::Paragraph("Second paragraph with wrap.".to_owned()),
+            ]
+        );
+        assert_eq!(
+            parse_hover_markdown("```\nlet x = 1;\n```"),
+            vec![HoverBlock::Code {
+                language: String::new(),
+                code: "let x = 1;".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn hover_inline_parses_code_links_and_escapes() {
+        assert_eq!(
+            parse_hover_inline("Use `Result<T>` and [the docs](https://doc.rust-lang.org)."),
+            vec![
+                HoverInline::Text("Use ".to_owned()),
+                HoverInline::Code("Result<T>".to_owned()),
+                HoverInline::Text(" and ".to_owned()),
+                HoverInline::Link("the docs".to_owned()),
+                HoverInline::Text(".".to_owned()),
+            ]
+        );
+        assert_eq!(
+            parse_hover_inline(r"literal \`tick\`"),
+            vec![HoverInline::Text("literal `tick`".to_owned())]
+        );
+    }
+
+    #[test]
+    fn hover_tokens_preserve_spacing_for_wrapping() {
+        assert_eq!(
+            split_hover_tokens("Returns the value."),
+            vec!["Returns ", "the ", "value."]
+        );
+        assert_eq!(split_hover_tokens(" of the"), vec![" of ", "the"]);
+    }
+
+    #[test]
+    fn hover_popup_sits_above_token_and_flips_below_near_top() {
+        let geometry = |line: usize, scroll_y: f32, editor_width: f32, local_mouse_x: f32| {
+            HoverPopupGeometry {
+                line,
+                line_height: 22.0,
+                scroll_y,
+                editor_width,
+                editor_height: 800.0,
+                local_mouse_x,
+                popup_width: 520.0,
+                popup_height: 120.0,
+            }
+        };
+        let above = hover_popup_placement(geometry(10, 0.0, 1000.0, 300.0));
+        assert_eq!(above.left, 300.0);
+        assert_eq!(
+            above.vertical,
+            HoverPopupVertical::Above {
+                bottom_offset: 585.0
+            }
+        );
+        let scrolled = hover_popup_placement(geometry(16, -220.0, 1000.0, 300.0));
+        assert_eq!(
+            scrolled.vertical,
+            HoverPopupVertical::Above {
+                bottom_offset: 673.0
+            }
+        );
+        let flipped = hover_popup_placement(geometry(0, 0.0, 1000.0, 300.0));
+        assert_eq!(
+            flipped.vertical,
+            HoverPopupVertical::Below { top_offset: 29.0 }
+        );
+        let right_edge = hover_popup_placement(geometry(10, 0.0, 1000.0, 990.0));
+        assert_eq!(right_edge.left, 472.0);
+        let left_edge = hover_popup_placement(geometry(10, 0.0, 400.0, -15.0));
+        assert_eq!(left_edge.left, 8.0);
+    }
 
     #[test]
     fn fuzzy_quick_open_matches_ordered_subsequence() {

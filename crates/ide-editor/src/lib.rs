@@ -297,51 +297,132 @@ impl SyntaxDocument {
         let Some(tree) = self.tree.as_mut() else {
             return;
         };
-        let start_byte = byte_for_char(old_text, change.start_char);
-        let old_end_byte = byte_for_char(old_text, change.old_end_char);
-        let new_end_byte = byte_for_char(new_text, change.new_end_char);
+        let (start_byte, start_position) = byte_and_point_for_char(old_text, change.start_char);
+        let old_end_byte = advance_byte(
+            old_text,
+            start_byte,
+            change.old_end_char.saturating_sub(change.start_char),
+        );
+        let old_end_position = advance_point(
+            start_position,
+            old_text.get(start_byte..old_end_byte).unwrap_or_default(),
+        );
+        let new_end_byte = advance_byte(
+            new_text,
+            start_byte,
+            change.new_end_char.saturating_sub(change.start_char),
+        );
+        let new_end_position = advance_point(
+            start_position,
+            new_text.get(start_byte..new_end_byte).unwrap_or_default(),
+        );
         let edit = InputEdit {
             start_byte,
             old_end_byte,
             new_end_byte,
-            start_position: point_for_byte(old_text, start_byte),
-            old_end_position: point_for_byte(old_text, old_end_byte),
-            new_end_position: point_for_byte(new_text, new_end_byte),
+            start_position,
+            old_end_position,
+            new_end_position,
         };
         tree.edit(&edit);
         self.tree = self.parser.parse(new_text, self.tree.as_ref());
     }
 
     pub fn spans(&self, text: &str) -> Vec<SyntaxSpan> {
+        self.spans_in_range(text, 0..text.len())
+    }
+
+    pub fn spans_in_range(&self, text: &str, range: Range<usize>) -> Vec<SyntaxSpan> {
+        self.collect_spans_in_range(range, &|node_range| comment_kind(&text[node_range]))
+    }
+
+    pub fn spans_in_rope_range(&self, rope: &Rope, range: Range<usize>) -> Vec<SyntaxSpan> {
+        self.collect_spans_in_range(range, &|node_range| {
+            let slice = rope.byte_slice(node_range);
+            comment_kind(&slice.to_string())
+        })
+    }
+
+    fn collect_spans_in_range(
+        &self,
+        range: Range<usize>,
+        comment_style: &dyn Fn(Range<usize>) -> TokenKind,
+    ) -> Vec<SyntaxSpan> {
         let Some(tree) = self.tree.as_ref() else {
             return Vec::new();
         };
+        if range.start >= range.end {
+            return Vec::new();
+        }
         let mut spans = Vec::new();
-        collect_spans(tree.root_node(), text, self.language, &mut spans);
-        spans.sort_by_key(|span| span.range.start);
+        collect_spans(
+            tree.root_node(),
+            self.language,
+            &range,
+            comment_style,
+            &mut spans,
+        );
         spans
     }
 }
 
-fn byte_for_char(text: &str, char_index: usize) -> usize {
-    text.char_indices()
-        .nth(char_index)
-        .map_or(text.len(), |(byte, _)| byte)
+fn byte_and_point_for_char(text: &str, char_index: usize) -> (usize, Point) {
+    let mut byte = 0usize;
+    let mut row = 0usize;
+    let mut column = 0usize;
+    for (index, character) in text.chars().enumerate() {
+        if index >= char_index {
+            break;
+        }
+        let length = character.len_utf8();
+        byte += length;
+        if character == '\n' {
+            row += 1;
+            column = 0;
+        } else {
+            column += length;
+        }
+    }
+    (byte, Point::new(row, column))
 }
 
-fn point_for_byte(text: &str, byte_index: usize) -> Point {
-    let prefix = &text[..byte_index.min(text.len())];
-    let row = prefix.bytes().filter(|byte| *byte == b'\n').count();
-    let column = prefix.rsplit('\n').next().map_or(0, str::len);
+fn advance_byte(text: &str, start_byte: usize, chars: usize) -> usize {
+    if chars == 0 {
+        return start_byte.min(text.len());
+    }
+    let Some(rest) = text.get(start_byte..) else {
+        return text.len();
+    };
+    rest.char_indices()
+        .nth(chars)
+        .map_or(text.len(), |(offset, _)| start_byte + offset)
+}
+
+fn advance_point(start: Point, text: &str) -> Point {
+    let mut row = start.row;
+    let mut column = start.column;
+    for character in text.chars() {
+        if character == '\n' {
+            row += 1;
+            column = 0;
+        } else {
+            column += character.len_utf8();
+        }
+    }
     Point::new(row, column)
 }
 
 fn collect_spans(
     node: tree_sitter::Node<'_>,
-    text: &str,
     language: SourceLanguage,
+    visible: &Range<usize>,
+    comment_style: &dyn Fn(Range<usize>) -> TokenKind,
     output: &mut Vec<SyntaxSpan>,
 ) {
+    let node_range = node.byte_range();
+    if node_range.end <= visible.start || node_range.start >= visible.end {
+        return;
+    }
     let kind = node.kind();
     let is_function_name = kind == "identifier"
         && node.parent().is_some_and(|parent| {
@@ -351,7 +432,7 @@ fn collect_spans(
                     .is_some_and(|name| name.id() == node.id())
         });
     let span_kind = match kind {
-        "line_comment" | "block_comment" => Some(comment_kind(&text[node.byte_range()])),
+        "line_comment" | "block_comment" => Some(comment_style(node_range.clone())),
         "string_literal" | "string" | "quoted_string" => Some(TokenKind::String),
         "integer_literal" | "float_literal" | "integer" | "float" => Some(TokenKind::Number),
         "type_identifier" | "primitive_type" | "type" => Some(TokenKind::Type),
@@ -366,13 +447,13 @@ fn collect_spans(
     };
     if let Some(kind) = span_kind {
         output.push(SyntaxSpan {
-            range: node.byte_range(),
+            range: node_range,
             kind,
         });
     } else {
         for index in 0..node.child_count() {
             if let Some(child) = node.child(index) {
-                collect_spans(child, text, language, output);
+                collect_spans(child, language, visible, comment_style, output);
             }
         }
     }
@@ -502,6 +583,28 @@ mod tests {
         assert!(syntax.spans(after).iter().any(|span| {
             span.kind == TokenKind::Function && &after[span.range.clone()] == "bravo"
         }));
+    }
+
+    #[test]
+    fn spans_in_range_matches_full_spans_sorted() {
+        let source = "fn alpha() -> i32 {\n    let value = 42;\n    // TODO: demo\n    value\n}\n\nfn beta() {\n    println!(\"hi\");\n}\n";
+        let syntax = SyntaxDocument::new(SourceLanguage::Rust, source).expect("Rust grammar");
+        let all = syntax.spans(source);
+        assert!(
+            all.windows(2)
+                .all(|pair| pair[0].range.start < pair[1].range.start)
+        );
+        let rope = ropey::Rope::from_str(source);
+        let start = rope.line_to_byte(1);
+        let end = rope.line_to_byte(5);
+        let expected = all
+            .iter()
+            .filter(|span| span.range.start < end && span.range.end > start)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(!expected.is_empty());
+        assert_eq!(syntax.spans_in_range(source, start..end), expected);
+        assert_eq!(syntax.spans_in_rope_range(&rope, start..end), expected);
     }
 
     #[test]

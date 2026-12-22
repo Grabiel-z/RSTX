@@ -24,3 +24,12 @@ gpui_platform = { version = "0.3", features = ["font-kit", "wayland"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 rfd = "0.15"
+
+[profile.dev.package.tree-sitter]
+opt-level = 3
+
+[profile.dev.package.tree-sitter-rust]
+opt-level = 3
+
+[profile.dev.package.tree-sitter-toml-ng]
+opt-level = 3
