@@ -8,7 +8,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 pub use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionResponse, Diagnostic, DiagnosticSeverity,
-    DocumentChanges, InlayHint, OneOf, Position, Range, TextEdit, Uri, WorkspaceEdit,
+    DocumentChanges, InlayHint, NumberOrString, OneOf, Position, Range, TextEdit, Uri,
+    WorkspaceEdit,
 };
 use lsp_types::{GotoDefinitionResponse, Hover};
 use serde::de::DeserializeOwned;
@@ -102,6 +103,9 @@ impl LspClient {
                 json!({
                     "processId": std::process::id(),
                     "rootUri": root_uri,
+                    "initializationOptions": {
+                        "lru": { "capacity": 64 }
+                    },
                     "capabilities": {
                         "textDocument": {
                             "completion": { "completionItem": { "snippetSupport": true } },
@@ -156,6 +160,18 @@ impl LspClient {
             json!({"textDocument": {"uri": uri}, "text": text}),
         )
         .await
+    }
+
+    pub async fn did_close(&mut self, uri: &Uri) -> Result<()> {
+        self.notify(
+            "textDocument/didClose",
+            json!({"textDocument": {"uri": uri}}),
+        )
+        .await?;
+        self.open_documents.remove(uri);
+        self.diagnostics
+            .retain(|(diagnostic_uri, _)| diagnostic_uri != uri);
+        Ok(())
     }
 
     pub async fn hover(&mut self, uri: &Uri, position: Position) -> Result<Option<Hover>> {

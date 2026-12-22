@@ -33,6 +33,7 @@ pub struct CargoDiagnostic {
     pub line: Option<u32>,
     pub column: Option<u32>,
     pub severity: Option<String>,
+    pub code: Option<String>,
     pub message: String,
 }
 
@@ -174,6 +175,14 @@ pub fn parse_diagnostic(line: &str) -> Option<CargoDiagnostic> {
             .get("level")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        code: message
+            .get("code")
+            .and_then(|code| {
+                code.get("code")
+                    .and_then(Value::as_str)
+                    .or_else(|| code.as_str())
+            })
+            .map(str::to_owned),
         message: message
             .get("message")
             .and_then(Value::as_str)
@@ -246,7 +255,7 @@ mod tests {
 
     #[test]
     fn parses_primary_compiler_span() {
-        let line = r#"{"reason":"compiler-message","message":{"level":"error","message":"mismatch","spans":[{"file_name":"src/lib.rs","line_start":8,"column_start":3,"is_primary":true}]}}"#;
+        let line = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0308","explanation":null},"message":"mismatch","spans":[{"file_name":"src/lib.rs","line_start":8,"column_start":3,"is_primary":true}]}}"#;
         assert_eq!(
             parse_diagnostic(line),
             Some(CargoDiagnostic {
@@ -254,6 +263,7 @@ mod tests {
                 line: Some(8),
                 column: Some(3),
                 severity: Some("error".to_owned()),
+                code: Some("E0308".to_owned()),
                 message: "mismatch".to_owned(),
             })
         );

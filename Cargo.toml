@@ -7,6 +7,7 @@ members = [
     "crates/ide-dap",
     "crates/ide-cargo",
     "crates/ide-git",
+    "crates/ide-i18n",
     "crates/ide-theme",
     "crates/ide-toolchain",
 ]
@@ -24,6 +25,13 @@ gpui_platform = { version = "0.3", features = ["font-kit", "wayland"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 rfd = "0.15"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
 
 [profile.dev.package.tree-sitter]
 opt-level = 3

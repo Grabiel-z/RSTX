@@ -18,6 +18,7 @@ use ide_cargo::{CargoAction, CargoDiagnostic, CargoEvent};
 use ide_editor::{
     BufferChange, EditorBuffer, SourceLanguage, SyntaxDocument, SyntaxSpan, TokenKind,
 };
+use ide_i18n::{I18n, Language};
 use ide_lsp::LspClient;
 use ide_toolchain::{DataDirectories, install_codelldb, install_rust_analyzer};
 use ignore::WalkBuilder;
@@ -47,6 +48,59 @@ impl OpenDocument {
 struct HoverAnchor {
     line: usize,
     local_x: f32,
+}
+
+const INLAY_HINT_MARGIN_LINES: u32 = 20;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InlayWindow {
+    path: PathBuf,
+    start_line: u32,
+    end_line: u32,
+    fingerprint: u64,
+    start: ide_lsp::Position,
+    end: ide_lsp::Position,
+}
+
+fn default_font_size() -> f32 {
+    13.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct Preferences {
+    #[serde(default = "default_font_size")]
+    font_size: f32,
+    #[serde(default)]
+    format_on_save: bool,
+    #[serde(default = "default_true")]
+    inlay_hints: bool,
+    #[serde(default = "default_true")]
+    save_all_on_build: bool,
+    #[serde(default)]
+    language: Language,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            font_size: default_font_size(),
+            format_on_save: false,
+            inlay_hints: true,
+            save_all_on_build: true,
+            language: Language::default(),
+        }
+    }
+}
+
+fn load_preferences(root: &Path) -> Preferences {
+    std::fs::read_to_string(root.join("settings.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Preferences>(&text).ok())
+        .unwrap_or_default()
 }
 
 struct RustIde {
@@ -87,11 +141,13 @@ struct RustIde {
     execution_location: Option<(PathBuf, usize)>,
     completion_generation: u64,
     inlay_generation: u64,
-    last_inlay_window: Option<(PathBuf, u32, u32, u64)>,
+    last_inlay_window: Option<InlayWindow>,
+    pending_inlay_window: Option<InlayWindow>,
     command_index: usize,
     quick_fixes: Vec<ide_lsp::QuickFix>,
     inlay_hints: Vec<(PathBuf, Vec<ide_lsp::InlayHint>)>,
     hover_text: Option<String>,
+    hover_blocks: Vec<HoverBlock>,
     hover_generation: u64,
     last_hover_position: Option<(PathBuf, u32, u32)>,
     hover_anchor: Option<HoverAnchor>,
@@ -110,6 +166,7 @@ struct RustIde {
     format_on_save: bool,
     inlay_hints_enabled: bool,
     font_size: f32,
+    i18n: I18n,
     recent: Vec<PathBuf>,
     modal_lines: Vec<String>,
 }
@@ -129,19 +186,19 @@ enum MenuId {
 }
 
 impl MenuId {
-    fn label(self) -> &'static str {
-        match self {
-            MenuId::File => "File",
-            MenuId::Edit => "Edit",
-            MenuId::Selection => "Selection",
-            MenuId::Find => "Find",
-            MenuId::View => "View",
-            MenuId::Goto => "Goto",
-            MenuId::Tools => "Tools",
-            MenuId::Project => "Project",
-            MenuId::Preferences => "Preferences",
-            MenuId::Help => "Help",
-        }
+    fn label(self, i18n: &I18n) -> &str {
+        i18n.t(match self {
+            MenuId::File => "menu.file",
+            MenuId::Edit => "menu.edit",
+            MenuId::Selection => "menu.selection",
+            MenuId::Find => "menu.find",
+            MenuId::View => "menu.view",
+            MenuId::Goto => "menu.goto",
+            MenuId::Tools => "menu.tools",
+            MenuId::Project => "menu.project",
+            MenuId::Preferences => "menu.preferences",
+            MenuId::Help => "menu.help",
+        })
     }
 }
 
@@ -299,6 +356,9 @@ enum LspCommand {
     Save {
         path: PathBuf,
         text: String,
+    },
+    Close {
+        path: PathBuf,
     },
     Complete {
         path: PathBuf,
@@ -486,6 +546,7 @@ const COMMANDS: &[&str] = &[
 impl RustIde {
     fn new(root: PathBuf, toolchain: DataDirectories, cx: &mut Context<Self>) -> Self {
         let recent = load_recent(&toolchain.root);
+        let preferences = load_preferences(&toolchain.root);
         let ide = Self {
             focus_handle: cx.focus_handle(),
             selecting: false,
@@ -525,10 +586,12 @@ impl RustIde {
             completion_generation: 0,
             inlay_generation: 0,
             last_inlay_window: None,
+            pending_inlay_window: None,
             command_index: 0,
             quick_fixes: Vec::new(),
             inlay_hints: Vec::new(),
             hover_text: None,
+            hover_blocks: Vec::new(),
             hover_generation: 0,
             last_hover_position: None,
             hover_anchor: None,
@@ -543,10 +606,11 @@ impl RustIde {
             status_bar_open: true,
             minimap_open: false,
             word_wrap: false,
-            save_all_on_build: true,
-            format_on_save: false,
-            inlay_hints_enabled: true,
-            font_size: 13.0,
+            save_all_on_build: preferences.save_all_on_build,
+            format_on_save: preferences.format_on_save,
+            inlay_hints_enabled: preferences.inlay_hints,
+            font_size: preferences.font_size,
+            i18n: I18n::new(preferences.language),
             recent,
             modal_lines: Vec::new(),
         };
@@ -757,31 +821,19 @@ impl RustIde {
                                 false
                             };
                         if path == ide.toolchain.root.join("settings.json")
-                            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+                            && let Ok(preferences) = serde_json::from_str::<Preferences>(&text)
                         {
-                            if let Some(size) =
-                                value.get("font_size").and_then(serde_json::Value::as_f64)
-                            {
-                                ide.font_size = size as f32;
+                            ide.font_size = preferences.font_size;
+                            ide.format_on_save = preferences.format_on_save;
+                            if ide.inlay_hints_enabled != preferences.inlay_hints {
+                                ide.inlay_hints_enabled = preferences.inlay_hints;
+                                ide.last_inlay_window = None;
+                                ide.pending_inlay_window = None;
+                                ide.inlay_generation = ide.inlay_generation.wrapping_add(1);
                             }
-                            if let Some(flag) = value
-                                .get("format_on_save")
-                                .and_then(serde_json::Value::as_bool)
-                            {
-                                ide.format_on_save = flag;
-                            }
-                            if let Some(flag) = value
-                                .get("inlay_hints")
-                                .and_then(serde_json::Value::as_bool)
-                            {
-                                ide.inlay_hints_enabled = flag;
-                            }
-                            if let Some(flag) = value
-                                .get("save_all_on_build")
-                                .and_then(serde_json::Value::as_bool)
-                            {
-                                ide.save_all_on_build = flag;
-                            }
+                            ide.save_all_on_build = preferences.save_all_on_build;
+                            ide.i18n.set_language(preferences.language);
+                            ide.refresh_hover_translation();
                         }
                         ide.status = format!(
                             "Saved {} ({format_status})",
@@ -857,7 +909,16 @@ impl RustIde {
                                             .retain(|entry| !entry.path.starts_with(&deleted));
                                         let active_path =
                                             ide.active_document().map(|tab| tab.path.clone());
+                                        let removed_paths = ide
+                                            .tabs
+                                            .iter()
+                                            .filter(|tab| tab.path.starts_with(&deleted))
+                                            .map(|tab| tab.path.clone())
+                                            .collect::<Vec<_>>();
                                         ide.tabs.retain(|tab| !tab.path.starts_with(&deleted));
+                                        for path in removed_paths {
+                                            ide.release_document_state(&path);
+                                        }
                                         ide.active = active_path
                                             .and_then(|path| {
                                                 ide.tabs.iter().position(|tab| tab.path == path)
@@ -953,6 +1014,11 @@ impl RustIde {
                         LspCommand::Save { path, text } => {
                             if let Ok(uri) = ide_lsp::file_uri(&path) {
                                 let _ = client.did_save(&uri, Some(&text)).await;
+                            }
+                        }
+                        LspCommand::Close { path } => {
+                            if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                let _ = client.did_close(&uri).await;
                             }
                         }
                         LspCommand::Complete { path, position, reply } => {
@@ -1590,45 +1656,102 @@ impl RustIde {
         end: ide_lsp::Position,
         cx: &mut Context<Self>,
     ) {
-        let fingerprint = self
-            .tabs
-            .iter()
-            .find(|tab| tab.path == path)
-            .map(|tab| {
-                let rope = tab.buffer.text();
-                let first = (start.line as usize).min(rope.len_lines().saturating_sub(1));
-                let last = (end.line as usize).min(rope.len_lines().saturating_sub(1));
-                let source = rope
-                    .slice(rope.line_to_char(first)..rope.line_to_char(last.saturating_add(1)))
-                    .to_string();
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                std::hash::Hash::hash(&source, &mut hasher);
-                std::hash::Hasher::finish(&hasher)
-            })
-            .unwrap_or_default();
-        let window = (path.clone(), start.line, end.line, fingerprint);
-        if self.last_inlay_window.as_ref() == Some(&window) {
+        if !self.inlay_hints_enabled {
             return;
         }
-        self.last_inlay_window = Some(window);
+        let Some(tab) = self.tabs.iter().find(|tab| tab.path == path) else {
+            return;
+        };
+        let last_line = tab.buffer.line_count().saturating_sub(1) as u32;
+        let mut start_line = start
+            .line
+            .saturating_sub(INLAY_HINT_MARGIN_LINES)
+            .min(last_line);
+        let mut end_line = end
+            .line
+            .saturating_add(INLAY_HINT_MARGIN_LINES)
+            .min(last_line);
+        if let Some(pending) = self
+            .pending_inlay_window
+            .as_ref()
+            .filter(|pending| pending.path == path)
+        {
+            start_line = start_line.min(pending.start_line);
+            end_line = end_line.max(pending.end_line);
+        }
+        let end_character = if end_line == end.line {
+            end.character
+        } else {
+            tab.buffer
+                .line(end_line as usize)
+                .map_or(0, |line| line.encode_utf16().count()) as u32
+        };
+        let start = ide_lsp::Position::new(start_line, 0);
+        let end = ide_lsp::Position::new(end_line, end_character);
+        let rope = tab.buffer.text();
+        let source = rope
+            .slice(rope.line_to_char(start_line as usize)..rope.line_to_char(end_line as usize + 1))
+            .to_string();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&source, &mut hasher);
+        let fingerprint = std::hash::Hasher::finish(&hasher);
+        let window = InlayWindow {
+            path: path.clone(),
+            start_line,
+            end_line,
+            fingerprint,
+            start,
+            end,
+        };
+        if self.last_inlay_window.as_ref() == Some(&window) {
+            if self
+                .pending_inlay_window
+                .as_ref()
+                .is_some_and(|pending| pending.path == path)
+            {
+                self.pending_inlay_window = None;
+                self.inlay_generation = self.inlay_generation.wrapping_add(1);
+            }
+            return;
+        }
+        if self.pending_inlay_window.as_ref() == Some(&window) {
+            return;
+        }
+        self.pending_inlay_window = Some(window);
         let Some(sender) = self.lsp_sender.clone() else {
             return;
         };
         self.inlay_generation = self.inlay_generation.wrapping_add(1);
         let generation = self.inlay_generation;
-        let (reply, response) = tokio::sync::oneshot::channel();
-        let _ = sender.send(LspCommand::InlayHints {
-            path: path.clone(),
-            start,
-            end,
-            reply,
-        });
         cx.spawn(async move |this, cx| {
-            if let Ok((hints, diagnostics)) = response.await {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(150))
+                .await;
+            let request = this
+                .update(cx, |ide, _| {
+                    if ide.inlay_generation != generation {
+                        return None;
+                    }
+                    let pending = ide.pending_inlay_window.take()?;
+                    ide.last_inlay_window = Some(pending.clone());
+                    let (reply, response) = tokio::sync::oneshot::channel();
+                    let _ = sender.send(LspCommand::InlayHints {
+                        path: pending.path.clone(),
+                        start: pending.start,
+                        end: pending.end,
+                        reply,
+                    });
+                    Some((pending.path, response))
+                })
+                .ok()
+                .flatten();
+            if let Some((path, response)) = request
+                && let Ok((hints, diagnostics)) = response.await
+            {
                 this.update(cx, |ide, cx| {
                     if ide.inlay_generation == generation {
                         ide.inlay_hints.retain(|(hint_path, _)| hint_path != &path);
-                        ide.inlay_hints.push((path, hints));
+                        ide.inlay_hints.push((path.clone(), hints));
                         for (path, diagnostics) in diagnostics {
                             ide.lsp_diagnostics
                                 .retain(|(old_path, _)| old_path != &path);
@@ -1749,6 +1872,22 @@ impl RustIde {
         self.request_hover_at(path, position.line, position.character, cx);
     }
 
+    fn set_hover_text(&mut self, text: Option<String>) {
+        self.hover_blocks.clear();
+        if let Some(text) = &text {
+            let translated = self.i18n.translate_hover(text);
+            self.hover_blocks = parse_hover_markdown(&translated);
+        }
+        self.hover_text = text;
+    }
+
+    fn refresh_hover_translation(&mut self) {
+        if self.hover_text.is_some() {
+            let text = self.hover_text.clone();
+            self.set_hover_text(text);
+        }
+    }
+
     fn request_hover_at(
         &mut self,
         path: PathBuf,
@@ -1762,7 +1901,7 @@ impl RustIde {
         self.last_hover_position = Some((path.clone(), line, character));
         self.hover_generation = self.hover_generation.wrapping_add(1);
         let generation = self.hover_generation;
-        self.hover_text = None;
+        self.set_hover_text(None);
         self.send_hover_request(path, line, character, generation, cx);
     }
 
@@ -1780,13 +1919,14 @@ impl RustIde {
         self.last_hover_position = Some(position.clone());
         self.hover_generation = self.hover_generation.wrapping_add(1);
         let generation = self.hover_generation;
-        if self.hover_text.take().is_some() {
+        if self.hover_text.is_some() {
+            self.set_hover_text(None);
             cx.notify();
         }
         let (path, line, character) = position;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(220))
+                .timer(std::time::Duration::from_millis(150))
                 .await;
             this.update(cx, |ide, cx| {
                 if ide.hover_generation == generation
@@ -1828,7 +1968,7 @@ impl RustIde {
             if let Ok(text) = response.await {
                 this.update(cx, |ide, cx| {
                     if ide.hover_generation == generation {
-                        ide.hover_text = text;
+                        ide.set_hover_text(text);
                         cx.notify();
                     }
                 })
@@ -2248,7 +2388,7 @@ impl RustIde {
         let revision_before = self.active_document().map_or(0, |tab| tab.revision);
         self.hover_generation = self.hover_generation.wrapping_add(1);
         self.last_hover_position = None;
-        self.hover_text = None;
+        self.set_hover_text(None);
         self.line_blame = None;
         if self.completions.is_empty() && key != "tab" {
             self.snippet_tabstops.clear();
@@ -2595,23 +2735,95 @@ impl RustIde {
         cx.notify();
     }
 
+    fn release_document_state(&mut self, path: &Path) {
+        if let Some(sender) = &self.lsp_sender {
+            let _ = sender.send(LspCommand::Close {
+                path: path.to_path_buf(),
+            });
+        }
+        self.lsp_diagnostics
+            .retain(|(diagnostic_path, _)| diagnostic_path != path);
+        self.inlay_hints.retain(|(hint_path, _)| hint_path != path);
+        self.dependencies
+            .retain(|dependency| dependency.path != path);
+        if self
+            .last_inlay_window
+            .as_ref()
+            .is_some_and(|window| window.path == path)
+        {
+            self.last_inlay_window = None;
+        }
+        if self
+            .pending_inlay_window
+            .as_ref()
+            .is_some_and(|window| window.path == path)
+        {
+            self.pending_inlay_window = None;
+        }
+        if self
+            .last_hover_position
+            .as_ref()
+            .is_some_and(|(hover_path, _, _)| hover_path == path)
+        {
+            self.last_hover_position = None;
+            self.set_hover_text(None);
+            self.hover_anchor = None;
+        }
+        if self
+            .pending_line
+            .as_ref()
+            .is_some_and(|(pending_path, _)| pending_path == path)
+        {
+            self.pending_line = None;
+        }
+        if self
+            .line_blame
+            .as_ref()
+            .is_some_and(|(blame_path, _, _)| blame_path == path)
+        {
+            self.line_blame = None;
+        }
+        if self.active_document().is_none_or(|tab| tab.path != path) {
+            self.quick_fixes.clear();
+            self.completions.clear();
+            self.path_completions.clear();
+        }
+        self.inlay_generation = self.inlay_generation.wrapping_add(1);
+        self.hover_generation = self.hover_generation.wrapping_add(1);
+    }
+
+    fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let path = self.tabs.remove(index).path;
+        self.release_document_state(&path);
+        self.active = match self.active {
+            None => None,
+            Some(_) if self.tabs.is_empty() => None,
+            Some(active) if active > index => Some(active - 1),
+            Some(active) if active == index => Some(index.min(self.tabs.len() - 1)),
+            Some(active) => Some(active),
+        };
+        cx.notify();
+    }
+
     fn close_active_tab(&mut self, cx: &mut Context<Self>) {
         if let Some(index) = self.active
             && index < self.tabs.len()
         {
-            self.tabs.remove(index);
-            self.active = if self.tabs.is_empty() {
-                None
-            } else {
-                Some(index.min(self.tabs.len() - 1))
-            };
-            cx.notify();
+            self.close_tab(index, cx);
         }
     }
 
     fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
-        self.tabs.clear();
+        let paths = self.tabs.drain(..).map(|tab| tab.path).collect::<Vec<_>>();
+        for path in &paths {
+            self.release_document_state(path);
+        }
         self.active = None;
+        self.set_hover_text(None);
+        self.hover_anchor = None;
         cx.notify();
     }
 
@@ -2780,12 +2992,13 @@ impl RustIde {
     }
 
     fn persist_preferences(&self) {
-        let settings = serde_json::json!({
-            "font_size": self.font_size,
-            "format_on_save": self.format_on_save,
-            "inlay_hints": self.inlay_hints_enabled,
-            "save_all_on_build": self.save_all_on_build,
-        });
+        let settings = Preferences {
+            font_size: self.font_size,
+            format_on_save: self.format_on_save,
+            inlay_hints: self.inlay_hints_enabled,
+            save_all_on_build: self.save_all_on_build,
+            language: self.i18n.language(),
+        };
         if let Ok(text) = serde_json::to_string_pretty(&settings) {
             let _ = std::fs::write(self.toolchain.root.join("settings.json"), text);
         }
@@ -2808,11 +3021,15 @@ impl RustIde {
     }
 
     fn show_toolchain_status(&mut self, cx: &mut Context<Self>) {
+        let available = self.i18n.t("toolchain.available").to_owned();
+        let not_installed = self.i18n.t("toolchain.not_installed").to_owned();
+        let installed = self.i18n.t("toolchain.installed").to_owned();
+        let unavailable = self.i18n.t("toolchain.unavailable").to_owned();
         let analyzer = self.toolchain.rust_analyzer_path();
         let analyzer_line = if analyzer.is_file() {
-            command_version(&analyzer, &["--version"]).unwrap_or_else(|| "available".to_owned())
+            command_version(&analyzer, &["--version"]).unwrap_or(available)
         } else {
-            "not installed".to_owned()
+            not_installed.clone()
         };
         let adapter = self
             .toolchain
@@ -2825,20 +3042,20 @@ impl RustIde {
                 "codelldb"
             });
         let lldb_line = if adapter.is_file() {
-            "installed".to_owned()
+            installed
         } else {
-            "not installed".to_owned()
+            not_installed
         };
-        let cargo_line = command_version(Path::new("cargo"), &["--version"])
-            .unwrap_or_else(|| "unavailable".to_owned());
-        let rustc_line = command_version(Path::new("rustc"), &["--version"])
-            .unwrap_or_else(|| "unavailable".to_owned());
+        let cargo_line =
+            command_version(Path::new("cargo"), &["--version"]).unwrap_or(unavailable.clone());
+        let rustc_line = command_version(Path::new("rustc"), &["--version"]).unwrap_or(unavailable);
+        let data_dir_label = self.i18n.t("toolchain.data_dir").to_owned();
         self.modal_lines = vec![
             format!("rust-analyzer: {analyzer_line}"),
             format!("CodeLLDB: {lldb_line}"),
             format!("cargo: {cargo_line}"),
             format!("rustc: {rustc_line}"),
-            format!("data_dir: {}", self.toolchain.root.display()),
+            format!("{data_dir_label}: {}", self.toolchain.root.display()),
         ];
         self.modal = Some(Modal::Status);
         self.query.clear();
@@ -2848,7 +3065,7 @@ impl RustIde {
     fn show_keyboard_shortcuts(&mut self, cx: &mut Context<Self>) {
         self.modal_lines = KEYBOARD_SHORTCUTS
             .iter()
-            .map(|(keys, action)| format!("{keys:<20} {action}"))
+            .map(|(keys, action)| format!("{keys:<20} {}", self.i18n.t(action)))
             .collect();
         self.modal = Some(Modal::Shortcuts);
         self.query.clear();
@@ -2858,10 +3075,10 @@ impl RustIde {
     fn show_about(&mut self, cx: &mut Context<Self>) {
         self.modal_lines = vec![
             format!("RSTX (RustlangIDE) {}", env!("CARGO_PKG_VERSION")),
-            "Native Rust editor built with GPUI.".to_owned(),
-            "Open source under Apache-2.0.".to_owned(),
-            "Includes Material Icon Theme assets (MIT).".to_owned(),
-            "Third-party crates retain their own licenses.".to_owned(),
+            self.i18n.t("about.line1").to_owned(),
+            self.i18n.t("about.line2").to_owned(),
+            self.i18n.t("about.line3").to_owned(),
+            self.i18n.t("about.line4").to_owned(),
         ];
         self.modal = Some(Modal::About);
         self.query.clear();
@@ -3093,6 +3310,21 @@ impl RustIde {
             }
             "prefs.inlay_hints" => {
                 self.inlay_hints_enabled = !self.inlay_hints_enabled;
+                self.last_inlay_window = None;
+                self.pending_inlay_window = None;
+                self.inlay_generation = self.inlay_generation.wrapping_add(1);
+                self.persist_preferences();
+                cx.notify();
+            }
+            "prefs.language.es" => {
+                self.i18n.set_language(Language::Es);
+                self.refresh_hover_translation();
+                self.persist_preferences();
+                cx.notify();
+            }
+            "prefs.language.en" => {
+                self.i18n.set_language(Language::En);
+                self.refresh_hover_translation();
                 self.persist_preferences();
                 cx.notify();
             }
@@ -3105,42 +3337,42 @@ impl RustIde {
 }
 
 const KEYBOARD_SHORTCUTS: &[(&str, &str)] = &[
-    ("Ctrl+N", "New File"),
-    ("Ctrl+O", "Open File"),
-    ("Ctrl+S", "Save"),
-    ("Ctrl+Shift+S", "Save As"),
-    ("Ctrl+W", "Close File"),
-    ("Ctrl+Q", "Quit"),
-    ("Ctrl+Z", "Undo"),
-    ("Ctrl+Y", "Redo"),
-    ("Ctrl+X", "Cut"),
-    ("Ctrl+C", "Copy"),
-    ("Ctrl+V", "Paste"),
-    ("Ctrl+/", "Toggle Comment"),
-    ("Ctrl+Shift+I", "Format Document"),
-    ("Ctrl+Space", "Show Completions"),
-    ("Ctrl+A", "Select All"),
-    ("Ctrl+L", "Expand Selection to Line"),
-    ("Ctrl+D", "Expand Selection to Word"),
-    ("Esc", "Single Selection / Close"),
-    ("Ctrl+F", "Find"),
-    ("F3", "Find Next"),
-    ("Shift+F3", "Find Previous"),
-    ("Ctrl+H", "Replace"),
-    ("Ctrl+Shift+F", "Find in Files"),
-    ("Ctrl+B", "Toggle Side Bar"),
-    ("Ctrl+J", "Toggle Bottom Panel"),
-    ("F11", "Toggle Full Screen"),
-    ("Ctrl+P", "Goto Anything"),
-    ("F12", "Goto Definition"),
-    ("Shift+F12", "Goto Reference"),
-    ("Ctrl+G", "Goto Line"),
-    ("Ctrl+M", "Matching Bracket"),
-    ("Ctrl+Shift+P", "Command Palette"),
-    ("Ctrl+Alt+P", "Switch Project"),
-    ("Ctrl+=", "Increase Font"),
-    ("Ctrl+-", "Decrease Font"),
-    ("Ctrl+0", "Reset Font"),
+    ("Ctrl+N", "shortcut.new_file"),
+    ("Ctrl+O", "shortcut.open_file"),
+    ("Ctrl+S", "shortcut.save"),
+    ("Ctrl+Shift+S", "shortcut.save_as"),
+    ("Ctrl+W", "shortcut.close_file"),
+    ("Ctrl+Q", "shortcut.quit"),
+    ("Ctrl+Z", "shortcut.undo"),
+    ("Ctrl+Y", "shortcut.redo"),
+    ("Ctrl+X", "shortcut.cut"),
+    ("Ctrl+C", "shortcut.copy"),
+    ("Ctrl+V", "shortcut.paste"),
+    ("Ctrl+/", "shortcut.toggle_comment"),
+    ("Ctrl+Shift+I", "shortcut.format_document"),
+    ("Ctrl+Space", "shortcut.show_completions"),
+    ("Ctrl+A", "shortcut.select_all"),
+    ("Ctrl+L", "shortcut.expand_line"),
+    ("Ctrl+D", "shortcut.expand_word"),
+    ("Esc", "shortcut.single_selection"),
+    ("Ctrl+F", "shortcut.find"),
+    ("F3", "shortcut.find_next"),
+    ("Shift+F3", "shortcut.find_previous"),
+    ("Ctrl+H", "shortcut.replace"),
+    ("Ctrl+Shift+F", "shortcut.find_in_files"),
+    ("Ctrl+B", "shortcut.toggle_sidebar"),
+    ("Ctrl+J", "shortcut.toggle_panel"),
+    ("F11", "shortcut.full_screen"),
+    ("Ctrl+P", "shortcut.goto_anything"),
+    ("F12", "shortcut.goto_definition"),
+    ("Shift+F12", "shortcut.goto_reference"),
+    ("Ctrl+G", "shortcut.goto_line"),
+    ("Ctrl+M", "shortcut.matching_bracket"),
+    ("Ctrl+Shift+P", "shortcut.command_palette"),
+    ("Ctrl+Alt+P", "shortcut.switch_project"),
+    ("Ctrl+=", "shortcut.increase_font"),
+    ("Ctrl+-", "shortcut.decrease_font"),
+    ("Ctrl+0", "shortcut.reset_font"),
 ];
 
 fn command_version(program: &Path, args: &[&str]) -> Option<String> {
@@ -3307,7 +3539,7 @@ fn quick_fixes_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoE
                 .py_1()
                 .text_xs()
                 .text_color(rgb(0xe5c07b))
-                .child("QUICK FIXES"),
+                .child(ide.i18n.t("quick_fixes.title").to_owned()),
         );
     for (index, fix) in ide.quick_fixes.iter().enumerate() {
         let title = fix.title.clone();
@@ -3741,12 +3973,12 @@ fn hover_popup_estimated_height(blocks: &[HoverBlock]) -> f32 {
 }
 
 fn hover_popup(ide: &RustIde, window: &Window) -> impl IntoElement {
-    let Some(text) = &ide.hover_text else {
+    if ide.hover_text.is_none() {
         return div().into_any_element();
-    };
+    }
     let theme = ide_theme::one_dark_pro();
-    let blocks = parse_hover_markdown(text);
-    let popup_height = hover_popup_estimated_height(&blocks);
+    let blocks = &ide.hover_blocks;
+    let popup_height = hover_popup_estimated_height(blocks);
     let anchor = ide.hover_anchor.unwrap_or_else(|| {
         let line = ide.active_document().map_or(0, |tab| {
             let rope = tab.buffer.text();
@@ -3809,16 +4041,16 @@ fn hover_popup(ide: &RustIde, window: &Window) -> impl IntoElement {
         .shadow_lg()
         .text_size(px(12.5))
         .text_color(rgb(0xabb2bf));
-    for (index, block) in blocks.into_iter().enumerate() {
+    for (index, block) in blocks.iter().enumerate() {
         match block {
             HoverBlock::Rule => {
                 popup = popup.child(div().flex_none().h(px(1.)).my(px(6.)).bg(rgb(0x3e4451)));
             }
             HoverBlock::Paragraph(paragraph) => {
-                popup = popup.child(hover_paragraph(&paragraph));
+                popup = popup.child(hover_paragraph(paragraph));
             }
             HoverBlock::Code { language, code } => {
-                popup = popup.child(hover_code_block(index, &language, &code, theme));
+                popup = popup.child(hover_code_block(index, language, code, theme));
             }
         }
     }
@@ -3876,13 +4108,7 @@ fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
                     cx.listener(move |ide, _, _, cx| {
                         if let Some(index) = ide.tabs.iter().position(|tab| tab.path == close_path)
                         {
-                            ide.tabs.remove(index);
-                            ide.active = if ide.tabs.is_empty() {
-                                None
-                            } else {
-                                Some(index.min(ide.tabs.len() - 1))
-                            };
-                            cx.notify();
+                            ide.close_tab(index, cx);
                         }
                     }),
                 ),
@@ -3909,14 +4135,20 @@ fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
             .h_full()
             .window_control_area(WindowControlArea::Drag),
     )
-    .child(cargo_button(ide, cx, "Run", "run", CargoAction::Run))
+    .child(cargo_button(
+        ide,
+        cx,
+        "toolbar.run",
+        "run",
+        CargoAction::Run,
+    ))
     .child(debug_button(
         ide,
         cx,
         if ide.debug_status == "Debugging" {
-            "Continue"
+            "toolbar.continue"
         } else {
-            "Debug"
+            "toolbar.debug"
         },
         if ide.debug_status == "Debugging" {
             DebugButton::Continue
@@ -3924,12 +4156,24 @@ fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
             DebugButton::Start
         },
     ))
-    .child(cargo_button(ide, cx, "Check", "check", CargoAction::Check))
-    .child(cargo_button(ide, cx, "Test", "test", CargoAction::Test))
-    .child(debug_button(ide, cx, "Over", DebugButton::Next))
-    .child(debug_button(ide, cx, "Into", DebugButton::StepIn))
-    .child(debug_button(ide, cx, "Out", DebugButton::StepOut))
-    .child(debug_button(ide, cx, "Stop", DebugButton::Stop))
+    .child(cargo_button(
+        ide,
+        cx,
+        "toolbar.check",
+        "check",
+        CargoAction::Check,
+    ))
+    .child(cargo_button(
+        ide,
+        cx,
+        "toolbar.test",
+        "test",
+        CargoAction::Test,
+    ))
+    .child(debug_button(ide, cx, "toolbar.over", DebugButton::Next))
+    .child(debug_button(ide, cx, "toolbar.into", DebugButton::StepIn))
+    .child(debug_button(ide, cx, "toolbar.out", DebugButton::StepOut))
+    .child(debug_button(ide, cx, "toolbar.stop", DebugButton::Stop))
     .child(
         div()
             .id("panel-toggle")
@@ -3947,7 +4191,7 @@ fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
                     .items_center()
                     .gap_1()
                     .child(toolbar_icon("panel"))
-                    .child("Panel"),
+                    .child(ide.i18n.t("toolbar.panel").to_owned()),
             )
             .on_click(cx.listener(|ide, _, _, cx| {
                 ide.panel_open = !ide.panel_open;
@@ -3969,14 +4213,15 @@ enum DebugButton {
 fn debug_button(
     ide: &mut RustIde,
     cx: &mut Context<RustIde>,
-    label: &'static str,
+    key: &'static str,
     action: DebugButton,
 ) -> gpui::AnyElement {
     if !matches!(action, DebugButton::Start) && ide.debug_status != "Debugging" {
         return div().into_any_element();
     }
+    let label = ide.i18n.t(key).to_owned();
     div()
-        .id(format!("debug-{label}"))
+        .id(format!("debug-{key}"))
         .mx_1()
         .px_2()
         .py_1()
@@ -4012,14 +4257,15 @@ fn debug_button(
 }
 
 fn cargo_button(
-    _ide: &mut RustIde,
+    ide: &mut RustIde,
     cx: &mut Context<RustIde>,
-    label: &'static str,
+    key: &'static str,
     icon: &'static str,
     action: CargoAction,
 ) -> impl IntoElement {
+    let label = ide.i18n.t(key).to_owned();
     div()
-        .id(format!("cargo-{label}"))
+        .id(format!("cargo-{icon}"))
         .mx_1()
         .px_2()
         .py_1()
@@ -4068,27 +4314,42 @@ fn bottom_panel(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElemen
                 .gap_4()
                 .text_xs()
                 .text_color(rgb(0x9da5b4))
-                .child(div().cursor_pointer().child("CARGO OUTPUT").on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|ide, _, _, cx| {
-                        ide.panel_tab = PanelTab::Output;
-                        cx.notify();
-                    }),
-                ))
-                .child(div().cursor_pointer().child("PROBLEMS").on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|ide, _, _, cx| {
-                        ide.panel_tab = PanelTab::Problems;
-                        cx.notify();
-                    }),
-                ))
-                .child(div().cursor_pointer().child("DEBUG").on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|ide, _, _, cx| {
-                        ide.panel_tab = PanelTab::Debug;
-                        cx.notify();
-                    }),
-                ))
+                .child(
+                    div()
+                        .cursor_pointer()
+                        .child(ide.i18n.t("panel.output").to_owned())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|ide, _, _, cx| {
+                                ide.panel_tab = PanelTab::Output;
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .cursor_pointer()
+                        .child(ide.i18n.t("panel.problems").to_owned())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|ide, _, _, cx| {
+                                ide.panel_tab = PanelTab::Problems;
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .cursor_pointer()
+                        .child(ide.i18n.t("panel.debug").to_owned())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|ide, _, _, cx| {
+                                ide.panel_tab = PanelTab::Debug;
+                                cx.notify();
+                            }),
+                        ),
+                )
                 .child(div().flex_1())
                 .child(
                     div()
@@ -4108,34 +4369,29 @@ fn bottom_panel(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElemen
     if ide.panel_tab == PanelTab::Problems {
         for problem in &ide.problems {
             let problem = problem.clone();
-            let label = format!(
-                "{}:{}:{}: {}",
-                problem.file.as_deref().unwrap_or("cargo"),
-                problem.line.unwrap_or(0),
-                problem.column.unwrap_or(0),
-                problem.message
-            );
-            panel = panel.child(
-                div()
-                    .px_3()
-                    .text_xs()
-                    .hover(|style| style.bg(rgb(0x2c313a)))
-                    .child(label)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |ide, _, _, cx| {
-                            if let Some(file) = problem.file.as_ref() {
-                                let path = PathBuf::from(file);
-                                let path = if path.is_absolute() {
-                                    path
-                                } else {
-                                    ide.root.join(path)
-                                };
-                                ide.open_file_at(path, problem.line.unwrap_or(1) as usize, cx);
-                            }
-                        }),
-                    ),
-            );
+            let (label, tip) = problem_label(&ide.i18n, &problem);
+            let mut row = div()
+                .px_3()
+                .text_xs()
+                .hover(|style| style.bg(rgb(0x2c313a)))
+                .child(label);
+            if let Some(tip) = tip {
+                row = row.child(div().text_color(rgb(0x7f8793)).child(tip));
+            }
+            panel = panel.child(row.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |ide, _, _, cx| {
+                    if let Some(file) = problem.file.as_ref() {
+                        let path = PathBuf::from(file);
+                        let path = if path.is_absolute() {
+                            path
+                        } else {
+                            ide.root.join(path)
+                        };
+                        ide.open_file_at(path, problem.line.unwrap_or(1) as usize, cx);
+                    }
+                }),
+            ));
         }
         return panel.into_any_element();
     }
@@ -4162,14 +4418,12 @@ fn bottom_panel(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElemen
     } else {
         ide.problems
             .iter()
-            .map(|p| {
-                format!(
-                    "{}:{}:{}: {}",
-                    p.file.as_deref().unwrap_or("cargo"),
-                    p.line.unwrap_or(0),
-                    p.column.unwrap_or(0),
-                    p.message
-                )
+            .flat_map(|problem| {
+                let (label, tip) = problem_label(&ide.i18n, problem);
+                match tip {
+                    Some(tip) => vec![label, tip],
+                    None => vec![label],
+                }
             })
             .collect()
     };
@@ -4183,7 +4437,7 @@ fn bottom_panel(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElemen
                 .pt_2()
                 .text_xs()
                 .text_color(rgb(0xc678dd))
-                .child("CALL STACK"),
+                .child(ide.i18n.t("panel.call_stack").to_owned()),
         );
         for frame in ide.debug_stack.iter().take(8) {
             panel = panel.child(div().px_3().text_xs().child(frame.clone()));
@@ -4194,7 +4448,7 @@ fn bottom_panel(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElemen
                 .pt_2()
                 .text_xs()
                 .text_color(rgb(0xc678dd))
-                .child("LOCAL VARIABLES"),
+                .child(ide.i18n.t("panel.local_variables").to_owned()),
         );
         for variable in ide.debug_variables.iter().take(24) {
             panel = panel.child(div().px_3().text_xs().child(variable.clone()));
@@ -4203,11 +4457,51 @@ fn bottom_panel(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElemen
     panel.into_any_element()
 }
 
+fn localized_diagnostic(i18n: &I18n, diagnostic: &ide_lsp::Diagnostic) -> String {
+    if i18n.language() == Language::Es
+        && let Some(ide_lsp::NumberOrString::String(code)) = diagnostic.code.as_ref()
+        && let Some(translation) = i18n.explain_diagnostic(code)
+    {
+        return format!("{}: {}", translation.title, diagnostic.message);
+    }
+    diagnostic.message.clone()
+}
+
+fn problem_label(i18n: &I18n, problem: &CargoDiagnostic) -> (String, Option<String>) {
+    let location = format!(
+        "{}:{}:{}",
+        problem.file.as_deref().unwrap_or("cargo"),
+        problem.line.unwrap_or(0),
+        problem.column.unwrap_or(0)
+    );
+    if i18n.language() == Language::Es
+        && let Some(code) = problem.code.as_deref()
+        && let Some(translation) = i18n.explain_diagnostic(code)
+    {
+        return (
+            format!("{location}: {}: {}", translation.title, problem.message),
+            Some(format!("    {code}: {}", translation.tip)),
+        );
+    }
+    (format!("{location}: {}", problem.message), None)
+}
+
 fn modal_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
     let Some(modal) = ide.modal else {
         return div().into_any_element();
     };
     let query = ide.query.to_lowercase();
+    let title = match modal {
+        Modal::QuickOpen => format!("{}: {}", ide.i18n.t("modal.quick_open"), ide.query),
+        Modal::Find => format!("{}: {}", ide.i18n.t("modal.find"), ide.query),
+        Modal::Search => format!("{}: {}", ide.i18n.t("modal.search"), ide.query),
+        Modal::Replace => format!("{}: {}", ide.i18n.t("modal.replace"), ide.query),
+        Modal::Commands => format!("{}: {}", ide.i18n.t("modal.commands"), ide.query),
+        Modal::GotoLine => format!("{}: {}", ide.i18n.t("modal.goto_line"), ide.query),
+        Modal::Status => ide.i18n.t("modal.status").to_owned(),
+        Modal::Shortcuts => ide.i18n.t("modal.shortcuts").to_owned(),
+        Modal::About => ide.i18n.t("modal.about").to_owned(),
+    };
     let mut panel = div()
         .absolute()
         .top(px(65.))
@@ -4227,17 +4521,7 @@ fn modal_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoEleme
                 .py_2()
                 .text_sm()
                 .text_color(rgb(0xd7dae0))
-                .child(match modal {
-                    Modal::QuickOpen => format!("Open file: {}", ide.query),
-                    Modal::Find => format!("Find: {}", ide.query),
-                    Modal::Search => format!("Search: {}", ide.query),
-                    Modal::Replace => format!("Replace: {}", ide.query),
-                    Modal::Commands => format!("Commands: {}", ide.query),
-                    Modal::GotoLine => format!("Goto line: {}", ide.query),
-                    Modal::Status => "Toolchain & Indexing Status".to_owned(),
-                    Modal::Shortcuts => "Keyboard Shortcuts".to_owned(),
-                    Modal::About => "About RSTX".to_owned(),
-                }),
+                .child(title),
         );
     if matches!(modal, Modal::Status | Modal::Shortcuts | Modal::About) {
         for line in &ide.modal_lines {
@@ -4257,16 +4541,18 @@ fn modal_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoEleme
                 .py_2()
                 .text_xs()
                 .text_color(rgb(0x7f8793))
-                .child("Press Esc to close"),
+                .child(ide.i18n.t("modal.close_hint").to_owned()),
         );
     } else if modal == Modal::Commands {
         let matching = COMMANDS
             .iter()
-            .filter(|command| fuzzy_match(command, &query))
+            .filter(|command| {
+                fuzzy_match(ide.i18n.t(command), &query) || fuzzy_match(command, &query)
+            })
             .enumerate()
             .collect::<Vec<_>>();
         for (index, command) in matching {
-            let command = *command;
+            let translation = ide.i18n.t(command).to_owned();
             panel = panel.child(
                 div()
                     .px_3()
@@ -4277,7 +4563,7 @@ fn modal_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoEleme
                     } else {
                         rgb(0x1e2228)
                     })
-                    .child(command)
+                    .child(translation)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |ide, _, _, cx| {
@@ -4640,25 +4926,32 @@ fn menu_entry(
 }
 
 fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
+    let t = |key: &'static str| ide.i18n.t(key);
     match menu {
         MenuId::File => vec![
-            menu_entry("New File", "Ctrl+N", "file.new", true, None),
-            menu_entry("Open File...", "Ctrl+O", "file.open", true, None),
-            menu_entry("Open Folder...", "", "file.open_folder", true, None),
+            menu_entry(t("file.new"), "Ctrl+N", "file.new", true, None),
+            menu_entry(t("file.open"), "Ctrl+O", "file.open", true, None),
+            menu_entry(t("file.open_folder"), "", "file.open_folder", true, None),
             MenuEntry::Submenu {
-                label: "Open Recent".to_owned(),
+                label: t("file.open_recent").to_owned(),
                 key: "recent",
             },
             MenuEntry::Separator,
-            menu_entry("Save", "Ctrl+S", "file.save", true, None),
-            menu_entry("Save As...", "Ctrl+Shift+S", "file.save_as", true, None),
-            menu_entry("Save All", "", "file.save_all", true, None),
+            menu_entry(t("file.save"), "Ctrl+S", "file.save", true, None),
+            menu_entry(
+                t("file.save_as"),
+                "Ctrl+Shift+S",
+                "file.save_as",
+                true,
+                None,
+            ),
+            menu_entry(t("file.save_all"), "", "file.save_all", true, None),
             MenuEntry::Separator,
-            menu_entry("Close File", "Ctrl+W", "file.close", true, None),
-            menu_entry("Close All Files", "", "file.close_all", true, None),
-            menu_entry("Revert File", "", "file.revert", true, None),
+            menu_entry(t("file.close"), "Ctrl+W", "file.close", true, None),
+            menu_entry(t("file.close_all"), "", "file.close_all", true, None),
+            menu_entry(t("file.revert"), "", "file.revert", true, None),
             MenuEntry::Separator,
-            menu_entry("Quit", "Ctrl+Q", "file.quit", true, None),
+            menu_entry(t("file.quit"), "Ctrl+Q", "file.quit", true, None),
         ],
         MenuId::Edit => {
             let undo_enabled = ide
@@ -4666,29 +4959,29 @@ fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
                 .is_some_and(|tab| tab.buffer.is_modified());
             let has_document = ide.active_document().is_some();
             vec![
-                menu_entry("Undo", "Ctrl+Z", "edit.undo", undo_enabled, None),
-                menu_entry("Redo", "Ctrl+Y", "edit.redo", undo_enabled, None),
+                menu_entry(t("edit.undo"), "Ctrl+Z", "edit.undo", undo_enabled, None),
+                menu_entry(t("edit.redo"), "Ctrl+Y", "edit.redo", undo_enabled, None),
                 MenuEntry::Separator,
-                menu_entry("Cut", "Ctrl+X", "edit.cut", has_document, None),
-                menu_entry("Copy", "Ctrl+C", "edit.copy", has_document, None),
-                menu_entry("Paste", "Ctrl+V", "edit.paste", has_document, None),
+                menu_entry(t("edit.cut"), "Ctrl+X", "edit.cut", has_document, None),
+                menu_entry(t("edit.copy"), "Ctrl+C", "edit.copy", has_document, None),
+                menu_entry(t("edit.paste"), "Ctrl+V", "edit.paste", has_document, None),
                 MenuEntry::Separator,
                 menu_entry(
-                    "Toggle Comment",
+                    t("edit.toggle_comment"),
                     "Ctrl+/",
                     "edit.toggle_comment",
                     has_document,
                     None,
                 ),
                 menu_entry(
-                    "Format Document",
+                    t("edit.format"),
                     "Ctrl+Shift+I",
                     "edit.format",
                     has_document,
                     None,
                 ),
                 menu_entry(
-                    "Show Completions",
+                    t("edit.completions"),
                     "Ctrl+Space",
                     "edit.completions",
                     has_document,
@@ -4699,23 +4992,29 @@ fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
         MenuId::Selection => {
             let has_document = ide.active_document().is_some();
             vec![
-                menu_entry("Select All", "Ctrl+A", "selection.all", has_document, None),
                 menu_entry(
-                    "Expand Selection to Line",
+                    t("selection.all"),
+                    "Ctrl+A",
+                    "selection.all",
+                    has_document,
+                    None,
+                ),
+                menu_entry(
+                    t("selection.line"),
                     "Ctrl+L",
                     "selection.line",
                     has_document,
                     None,
                 ),
                 menu_entry(
-                    "Expand Selection to Word",
+                    t("selection.word"),
                     "Ctrl+D",
                     "selection.word",
                     has_document,
                     None,
                 ),
                 menu_entry(
-                    "Single Selection",
+                    t("selection.single"),
                     "Esc",
                     "selection.single",
                     has_document,
@@ -4724,14 +5023,14 @@ fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
             ]
         }
         MenuId::Find => vec![
-            menu_entry("Find...", "Ctrl+F", "find.open", true, None),
-            menu_entry("Find Next", "F3", "find.next", true, None),
-            menu_entry("Find Previous", "Shift+F3", "find.prev", true, None),
+            menu_entry(t("find.open"), "Ctrl+F", "find.open", true, None),
+            menu_entry(t("find.next"), "F3", "find.next", true, None),
+            menu_entry(t("find.prev"), "Shift+F3", "find.prev", true, None),
             MenuEntry::Separator,
-            menu_entry("Replace...", "Ctrl+H", "find.replace", true, None),
+            menu_entry(t("find.replace"), "Ctrl+H", "find.replace", true, None),
             MenuEntry::Separator,
             menu_entry(
-                "Find in Files...",
+                t("find.in_files"),
                 "Ctrl+Shift+F",
                 "find.in_files",
                 true,
@@ -4740,28 +5039,28 @@ fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
         ],
         MenuId::View => vec![
             menu_entry(
-                "Toggle Side Bar",
+                t("view.sidebar"),
                 "Ctrl+B",
                 "view.sidebar",
                 true,
                 Some(ide.sidebar_open),
             ),
             menu_entry(
-                "Toggle Minimap",
+                t("view.minimap"),
                 "",
                 "view.minimap",
                 true,
                 Some(ide.minimap_open),
             ),
             menu_entry(
-                "Toggle Status Bar",
+                t("view.status_bar"),
                 "",
                 "view.status_bar",
                 true,
                 Some(ide.status_bar_open),
             ),
             menu_entry(
-                "Toggle Bottom Panel",
+                t("view.panel"),
                 "Ctrl+J",
                 "view.panel",
                 true,
@@ -4769,33 +5068,33 @@ fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
             ),
             MenuEntry::Separator,
             menu_entry(
-                "Toggle Word Wrap",
+                t("view.word_wrap"),
                 "",
                 "view.word_wrap",
                 true,
                 Some(ide.word_wrap),
             ),
-            menu_entry("Enter Full Screen", "F11", "view.fullscreen", true, None),
+            menu_entry(t("view.fullscreen"), "F11", "view.fullscreen", true, None),
         ],
         MenuId::Goto => vec![
-            menu_entry("Goto Anything...", "Ctrl+P", "goto.anything", true, None),
+            menu_entry(t("goto.anything"), "Ctrl+P", "goto.anything", true, None),
             menu_entry(
-                "Goto Definition...",
+                t("goto.definition"),
                 "F12",
                 "goto.definition",
                 ide.lsp_sender.is_some(),
                 None,
             ),
             menu_entry(
-                "Goto Reference...",
+                t("goto.reference"),
                 "Shift+F12",
                 "goto.reference",
                 ide.lsp_sender.is_some(),
                 None,
             ),
-            menu_entry("Goto Line...", "Ctrl+G", "goto.line", true, None),
+            menu_entry(t("goto.line"), "Ctrl+G", "goto.line", true, None),
             menu_entry(
-                "Jump to Matching Bracket",
+                t("goto.bracket"),
                 "Ctrl+M",
                 "goto.bracket",
                 ide.active_document().is_some(),
@@ -4804,20 +5103,20 @@ fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
         ],
         MenuId::Tools => vec![
             menu_entry(
-                "Command Palette...",
+                t("tools.palette"),
                 "Ctrl+Shift+P",
                 "tools.palette",
                 true,
                 None,
             ),
             MenuEntry::Separator,
-            menu_entry("Cargo Run", "", "cargo.run", true, None),
-            menu_entry("Cargo Check", "", "cargo.check", true, None),
-            menu_entry("Cargo Test", "", "cargo.test", true, None),
-            menu_entry("Cargo Clippy", "", "cargo.clippy", true, None),
-            menu_entry("Start Debug", "", "debug.start", true, None),
+            menu_entry(t("cargo.run"), "", "cargo.run", true, None),
+            menu_entry(t("cargo.check"), "", "cargo.check", true, None),
+            menu_entry(t("cargo.test"), "", "cargo.test", true, None),
+            menu_entry(t("cargo.clippy"), "", "cargo.clippy", true, None),
+            menu_entry(t("debug.start"), "", "debug.start", true, None),
             menu_entry(
-                "Save All on Build",
+                t("tools.save_all_on_build"),
                 "",
                 "tools.save_all_on_build",
                 true,
@@ -4826,31 +5125,35 @@ fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
         ],
         MenuId::Project => vec![
             menu_entry(
-                "Switch Project / Open Folder...",
+                t("project.switch"),
                 "Ctrl+Alt+P",
                 "project.switch",
                 true,
                 None,
             ),
-            menu_entry("Refresh Folders", "", "project.refresh", true, None),
+            menu_entry(t("project.refresh"), "", "project.refresh", true, None),
         ],
         MenuId::Preferences => vec![
-            menu_entry("Settings", "", "prefs.settings", true, None),
+            menu_entry(t("prefs.settings"), "", "prefs.settings", true, None),
             MenuEntry::Separator,
             MenuEntry::Submenu {
-                label: "Font".to_owned(),
+                label: t("prefs.font").to_owned(),
                 key: "font",
+            },
+            MenuEntry::Submenu {
+                label: t("prefs.language").to_owned(),
+                key: "language",
             },
             MenuEntry::Separator,
             menu_entry(
-                "Toggle Format on Save",
+                t("prefs.format_on_save"),
                 "",
                 "prefs.format_on_save",
                 true,
                 Some(ide.format_on_save),
             ),
             menu_entry(
-                "Toggle Inlay Hints",
+                t("prefs.inlay_hints"),
                 "",
                 "prefs.inlay_hints",
                 true,
@@ -4858,16 +5161,10 @@ fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
             ),
         ],
         MenuId::Help => vec![
-            menu_entry(
-                "Toolchain & Indexing Status...",
-                "",
-                "help.status",
-                true,
-                None,
-            ),
-            menu_entry("Keyboard Shortcuts", "", "help.shortcuts", true, None),
+            menu_entry(t("help.status"), "", "help.status", true, None),
+            menu_entry(t("help.shortcuts"), "", "help.shortcuts", true, None),
             MenuEntry::Separator,
-            menu_entry("About RSTX", "", "help.about", true, None),
+            menu_entry(t("help.about"), "", "help.about", true, None),
         ],
     }
 }
@@ -4889,7 +5186,7 @@ fn submenu_entries(key: &str, ide: &RustIde) -> Vec<MenuEntry> {
                 entries.push(MenuEntry::Separator);
             }
             entries.push(menu_entry(
-                "Clear Items",
+                ide.i18n.t("file.open_recent.clear"),
                 "",
                 "file.open_recent.clear",
                 true,
@@ -4898,21 +5195,55 @@ fn submenu_entries(key: &str, ide: &RustIde) -> Vec<MenuEntry> {
             entries
         }
         "font" => vec![
-            menu_entry("Larger", "Ctrl+=", "prefs.font_larger", true, None),
-            menu_entry("Smaller", "Ctrl+-", "prefs.font_smaller", true, None),
-            menu_entry("Reset Size", "Ctrl+0", "prefs.font_reset", true, None),
+            menu_entry(
+                ide.i18n.t("prefs.font.larger"),
+                "Ctrl+=",
+                "prefs.font_larger",
+                true,
+                None,
+            ),
+            menu_entry(
+                ide.i18n.t("prefs.font.smaller"),
+                "Ctrl+-",
+                "prefs.font_smaller",
+                true,
+                None,
+            ),
+            menu_entry(
+                ide.i18n.t("prefs.font.reset"),
+                "Ctrl+0",
+                "prefs.font_reset",
+                true,
+                None,
+            ),
+        ],
+        "language" => vec![
+            menu_entry(
+                ide.i18n.t("prefs.language.es"),
+                "",
+                "prefs.language.es",
+                true,
+                Some(ide.i18n.language() == Language::Es),
+            ),
+            menu_entry(
+                ide.i18n.t("prefs.language.en"),
+                "",
+                "prefs.language.en",
+                true,
+                Some(ide.i18n.language() == Language::En),
+            ),
         ],
         _ => Vec::new(),
     }
 }
 
-fn menu_left(menu: MenuId) -> f32 {
+fn menu_left(menu: MenuId, i18n: &I18n) -> f32 {
     let mut left = 4.0;
     for item in MENU_IDS {
         if *item == menu {
             return left;
         }
-        left += item.label().len() as f32 * 6.8 + 16.0;
+        left += item.label(i18n).chars().count() as f32 * 6.8 + 16.0;
     }
     4.0
 }
@@ -4929,7 +5260,7 @@ fn menu_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
         .text_size(px(12.));
     for menu in MENU_IDS {
         let active = ide.open_menu == Some(*menu);
-        let label = menu.label();
+        let label = menu.label(&ide.i18n).to_owned();
         bar = bar.child(
             div()
                 .id(format!("menu-{label}"))
@@ -5086,7 +5417,7 @@ fn menu_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> gpui::AnyElemen
         .id("menu-dropdown")
         .absolute()
         .top(px(27.))
-        .left(px(menu_left(open)))
+        .left(px(menu_left(open, &ide.i18n)))
         .w(px(290.))
         .flex()
         .flex_col()
@@ -5217,7 +5548,7 @@ fn explorer(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
                 .items_center()
                 .text_xs()
                 .text_color(rgb(0x9da5b4))
-                .child("FOLDERS"),
+                .child(ide.i18n.t("explorer.folders").to_owned()),
         )
         .child(
             div()
@@ -5234,7 +5565,7 @@ fn explorer(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
                 .py_2()
                 .text_sm()
                 .text_color(rgb(0x7f8793))
-                .child("Reading files…"),
+                .child(ide.i18n.t("explorer.reading").to_owned()),
         );
     }
     for entry in &ide.entries {
@@ -5442,7 +5773,7 @@ fn editor_area(
                                 };
                                 (
                                     diagnostic.range.start.line as usize,
-                                    diagnostic.message.clone(),
+                                    localized_diagnostic(&ide.i18n, diagnostic),
                                     color,
                                 )
                             })
@@ -5654,7 +5985,7 @@ fn editor_area(
                 .items_center()
                 .justify_center()
                 .text_color(rgb(0x7f8793))
-                .child("Open a file from the explorer"),
+                .child(ide.i18n.t("editor.open_hint").to_owned()),
         );
     }
     area = area.child(hover_popup(ide, window));
@@ -5807,30 +6138,46 @@ fn token_color(kind: TokenKind, theme: ide_theme::Theme) -> u32 {
 
 fn status_bar(ide: &RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
     let location = ide.active_document().map_or_else(
-        || "Ln 1, Col 1".to_owned(),
+        || {
+            format!(
+                "{} 1, {} 1",
+                ide.i18n.t("status.ln"),
+                ide.i18n.t("status.col")
+            )
+        },
         |tab| {
             let rope = tab.buffer.text();
             let cursor = tab.buffer.cursor().min(rope.len_chars());
             let line = rope.char_to_line(cursor);
             let line_start = rope.line_to_char(line);
             format!(
-                "Ln {}, Col {}",
+                "{} {}, {} {}",
+                ide.i18n.t("status.ln"),
                 line + 1,
+                ide.i18n.t("status.col"),
                 cursor.saturating_sub(line_start) + 1
             )
         },
     );
     let ra = if ide.lsp_sender.is_some() {
-        "RA: Ready"
+        ide.i18n.t("status.ra_ready").to_owned()
     } else if ide.tool_status.contains("Downloading") {
-        "RA: Downloading…"
+        ide.i18n.t("status.ra_downloading").to_owned()
     } else {
-        "RA: Offline"
+        ide.i18n.t("status.ra_offline").to_owned()
     };
     let lldb = if ide.debug_sender.is_some() {
-        "LLDB: Ready"
+        ide.i18n.t("status.lldb_ready").to_owned()
     } else {
-        "LLDB: Offline"
+        ide.i18n.t("status.lldb_offline").to_owned()
+    };
+    let language_label = match ide
+        .active_document()
+        .map(|tab| SourceLanguage::from_path(&tab.path))
+    {
+        Some(SourceLanguage::Rust) => "Rust".to_owned(),
+        Some(SourceLanguage::Toml) => "TOML".to_owned(),
+        _ => ide.i18n.t("status.plain_text").to_owned(),
     };
     div()
         .h(px(22.))
@@ -5865,19 +6212,18 @@ fn status_bar(ide: &RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
                 .text_size(px(11.))
                 .cursor_pointer()
                 .text_color(rgb(0xe5c07b))
-                .child(if ide.tool_error { "Retry download" } else { "" })
+                .child(if ide.tool_error {
+                    ide.i18n.t("status.retry_download").to_owned()
+                } else {
+                    String::new()
+                })
                 .on_click(cx.listener(|ide, _, _, cx| ide.retry_toolchain(cx))),
         )
         .child(div().flex_1())
         .child(format!(
-            "Spaces: 4   UTF-8   {}",
-            ide.active_document().map_or("Plain Text", |tab| {
-                match SourceLanguage::from_path(&tab.path) {
-                    SourceLanguage::Rust => "Rust",
-                    SourceLanguage::Toml => "TOML",
-                    SourceLanguage::PlainText => "Plain Text",
-                }
-            })
+            "{}   UTF-8   {}",
+            ide.i18n.t("status.spaces"),
+            language_label
         ))
 }
 

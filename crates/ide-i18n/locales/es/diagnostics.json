@@ -1,0 +1,122 @@
+{
+  "E0308": {
+    "title": "Tipos incompatibles",
+    "tip": "Revisa el tipo esperado y el encontrado; convierte el valor o ajusta la firma."
+  },
+  "E0382": {
+    "title": "Uso de un valor movido",
+    "tip": "Presta el valor con & o clónalo antes de volver a usarlo."
+  },
+  "E0502": {
+    "title": "Préstamo mutable con un préstamo inmutable activo",
+    "tip": "Mueve o termina el préstamo anterior antes de pedir el mutable."
+  },
+  "E0505": {
+    "title": "No se puede mover un valor mientras está prestado",
+    "tip": "Espera a que el préstamo termine o clona el valor."
+  },
+  "E0506": {
+    "title": "No se puede asignar a un valor prestado",
+    "tip": "Libera el préstamo antes de reasignar la variable."
+  },
+  "E0507": {
+    "title": "No se puede mover un valor prestado",
+    "tip": "Toma el valor por referencia o usa clone para quedarte con una copia."
+  },
+  "E0597": {
+    "title": "El valor no vive lo suficiente",
+    "tip": "Amplía la vida del dato guardándolo en una variable externa o devuélvelo."
+  },
+  "E0596": {
+    "title": "No se puede pedir préstamo mutable",
+    "tip": "Declara la variable como mut o pasa una referencia mutable."
+  },
+  "E0499": {
+    "title": "Más de un préstamo mutable a la vez",
+    "tip": "Termina un préstamo mutable antes de crear el siguiente."
+  },
+  "E0106": {
+    "title": "Falta el tiempo de vida en el tipo",
+    "tip": "Añade un parámetro de tiempo de vida o usa una referencia concreta."
+  },
+  "E0277": {
+    "title": "Trait o límite no satisfecho",
+    "tip": "Implementa el trait necesario o corrige el tipo para que cumpla el límite."
+  },
+  "E0425": {
+    "title": "Nombre no encontrado en el ámbito",
+    "tip": "Declara la variable o importa el elemento antes de usarlo."
+  },
+  "E0412": {
+    "title": "Tipo no encontrado",
+    "tip": "Revisa la ortografía del tipo o añade el use correspondiente."
+  },
+  "E0433": {
+    "title": "Ruta o módulo no encontrado",
+    "tip": "Verifica la ruta del módulo y que el crate esté declarado en Cargo.toml."
+  },
+  "E0432": {
+    "title": "Import no resuelto",
+    "tip": "Comprueba la ruta del use y que el elemento sea público."
+  },
+  "E0599": {
+    "title": "Método o función asociada no encontrada",
+    "tip": "Importa el trait que la define o revisa el tipo del receptor."
+  },
+  "E0609": {
+    "title": "El tipo no tiene ese campo",
+    "tip": "Revisa el nombre del campo y que la estructura sea la correcta."
+  },
+  "E0061": {
+    "title": "Número de argumentos incorrecto",
+    "tip": "Ajusta los argumentos de la llamada a la firma de la función."
+  },
+  "E0063": {
+    "title": "Faltan campos en la estructura",
+    "tip": "Añade todos los campos obligatorios o usa ..Default::default()."
+  },
+  "E0303": {
+    "title": "Patrón de longitud incorrecta",
+    "tip": "Ajusta el patrón al número de elementos del tipo desempaquetado."
+  },
+  "E0515": {
+    "title": "No se puede devolver una referencia a un valor local",
+    "tip": "Devuelve el valor propietario o usa un tiempo de vida adecuado."
+  },
+  "E0716": {
+    "title": "Valor temporal destruido mientras se usa",
+    "tip": "Guarda el valor temporal en una variable let antes de referenciarlo."
+  },
+  "E0621": {
+    "title": "Falta un tiempo de vida explícito",
+    "tip": "Añade los tiempos de vida necesarios a la firma de la función."
+  },
+  "E0133": {
+    "title": "Operación insegura fuera de bloque unsafe",
+    "tip": "Envuelve la operación en un bloque unsafe o usa una alternativa segura."
+  },
+  "E0282": {
+    "title": "No se puede inferir el tipo",
+    "tip": "Anota el tipo con una variable tipada o un turbofish ::<T>."
+  },
+  "E0369": {
+    "title": "Operador no válido para el tipo",
+    "tip": "Implementa el trait del operador o revisa los tipos de los operandos."
+  },
+  "E0503": {
+    "title": "Uso de un valor prestado mutuamente",
+    "tip": "Termina el préstamo mutable antes de leer el valor."
+  },
+  "E0658": {
+    "title": "Característica inestable",
+    "tip": "Usa una alternativa estable o compila con la nightly y el atributo necesario."
+  },
+  "E0004": {
+    "title": "Patrón no cubre todos los casos",
+    "tip": "Añade los casos que faltan o un brazo _ para cubrir el resto."
+  },
+  "E0271": {
+    "title": "Tipos asociados incompatibles",
+    "tip": "Alinea el tipo asociado en la implementación con el esperado por el trait."
+  }
+}

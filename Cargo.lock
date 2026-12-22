@@ -2659,6 +2659,7 @@ dependencies = [
  "ide-dap",
  "ide-editor",
  "ide-git",
+ "ide-i18n",
  "ide-lsp",
  "ide-theme",
  "ide-toolchain",
@@ -2706,6 +2707,14 @@ version = "1.0.0"
 dependencies = [
  "git2",
  "tempfile",
+]
+
+[[package]]
+name = "ide-i18n"
+version = "1.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
