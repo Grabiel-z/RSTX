@@ -14,15 +14,17 @@ use std::{
 
 use gpui::{
     App, AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, QuitMode, Render, TaskExt,
-    UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, div,
-    prelude::*, px, rgb, size, svg, uniform_list,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, QuitMode, Render, ScrollStrategy,
+    TaskExt, UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, div,
+    prelude::*, px, rgb, rgba, size, svg, uniform_list,
 };
 use gpui::{AssetSource, Font, SharedString, StyledText, TextRun};
 use gpui_platform::application;
 use ide_cargo::{CargoAction, CargoDiagnostic, CargoEvent};
 use ide_editor::{
-    BufferChange, EditorBuffer, SourceLanguage, SyntaxDocument, SyntaxSpan, TokenKind,
+    BufferChange, EditorBuffer, FoldRange, SourceLanguage, SyntaxDocument, SyntaxSpan, TokenKind,
+    actual_to_visible_line, fold_range_for_line, hidden_line_ranges, visible_line_count,
+    visible_to_actual_line,
 };
 use ide_i18n::{I18n, Language};
 use ide_lsp::LspClient;
@@ -52,7 +54,7 @@ struct LineCacheKey {
     path: PathBuf,
     revision: u64,
     font_size_bits: u32,
-    selection: Option<(usize, usize)>,
+    selections: Vec<(usize, usize)>,
     theme: u64,
     annotations: u64,
 }
@@ -117,6 +119,9 @@ struct OpenDocument {
     large_file_mode: bool,
     highlight_cache: HighlightCache,
     last_lsp_change: Option<(ide_lsp::Range, String)>,
+    fold_ranges: Vec<FoldRange>,
+    fold_version: u64,
+    folded_lines: HashSet<usize>,
 }
 
 impl OpenDocument {
@@ -143,7 +148,24 @@ impl OpenDocument {
                 spans: Vec::new(),
             },
             last_lsp_change: None,
+            fold_ranges: Vec::new(),
+            fold_version: u64::MAX,
+            folded_lines: HashSet::new(),
         }
+    }
+
+    fn ensure_fold_ranges(&mut self) {
+        if self.fold_version == self.syntax_version {
+            return;
+        }
+        self.fold_ranges = self.syntax.fold_ranges();
+        self.fold_version = self.syntax_version;
+        let fold_ranges = &self.fold_ranges;
+        self.folded_lines.retain(|line| {
+            fold_ranges
+                .iter()
+                .any(|range| range.start_line == *line && range.end_line > range.start_line)
+        });
     }
 
     fn safe_mode(&self) -> bool {
@@ -156,6 +178,7 @@ impl OpenDocument {
 
     fn record_edit(&mut self, old_rope: &Rope, change: &BufferChange) -> bool {
         self.revision = self.revision.wrapping_add(1);
+        self.folded_lines.clear();
         let new_rope = self.buffer.text().clone();
         let edit = ide_editor::input_edit_for_change(old_rope, &new_rope, change);
         self.last_lsp_change = self
@@ -789,7 +812,7 @@ impl RustIde {
             snippet_tabstops: Vec::new(),
             snippet_index: 0,
             snippet_start: 0,
-            completion_anchor: (306.0, 56.0),
+            completion_anchor: (320.0, 56.0),
             lsp_diagnostics: Vec::new(),
             search_results: Vec::new(),
             search_generation: 0,
@@ -1889,6 +1912,17 @@ impl RustIde {
         .detach();
     }
 
+    fn commit_edit(
+        &mut self,
+        index: usize,
+        old_rope: &Rope,
+        change: &BufferChange,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_tab_edit(index, old_rope, change, cx);
+        self.sync_lsp(cx, false, true);
+    }
+
     fn finish_tab_edit(
         &mut self,
         index: usize,
@@ -1975,6 +2009,27 @@ impl RustIde {
         self.finish_tab_edit(index, &old_rope, &change, cx);
     }
 
+    fn type_character_active(&mut self, character: &str, cx: &mut Context<Self>) {
+        let Some(index) = self.active else {
+            return;
+        };
+        if self.tabs.get(index).is_none_or(|tab| tab.binary) {
+            return;
+        }
+        let edit = {
+            let Some(tab) = self.tabs.get_mut(index) else {
+                return;
+            };
+            let old_rope = tab.buffer.text().clone();
+            tab.buffer
+                .type_character(character)
+                .map(|change| (old_rope, change))
+        };
+        if let Some((old_rope, change)) = edit {
+            self.finish_tab_edit(index, &old_rope, &change, cx);
+        }
+    }
+
     fn undo_redo_active(&mut self, redo: bool, cx: &mut Context<Self>) {
         let Some(index) = self.active else {
             return;
@@ -2051,7 +2106,7 @@ impl RustIde {
             )
         };
         self.completion_anchor = (
-            306.0 + position.character as f32 * 7.8,
+            320.0 + position.character as f32 * 7.8,
             56.0 + position.line as f32 * 22.0,
         );
         self.update_path_completions(path.clone(), cursor, cx);
@@ -2816,15 +2871,7 @@ impl RustIde {
                 return;
             };
             let old_rope = tab.buffer.text().clone();
-            let change = if tab.buffer.selection().is_some() {
-                Some(tab.buffer.replace_selection(""))
-            } else if tab.buffer.cursor() > 0 {
-                let cursor = tab.buffer.cursor();
-                Some(tab.buffer.replace(cursor - 1..cursor, ""))
-            } else {
-                None
-            };
-            change.map(|change| (old_rope, change))
+            tab.buffer.backspace().map(|change| (old_rope, change))
         };
         if let Some((old_rope, change)) = edit {
             self.finish_tab_edit(index, &old_rope, &change, cx);
@@ -2926,24 +2973,19 @@ impl RustIde {
             cx.notify();
             return;
         }
+        if command && shift && key.eq_ignore_ascii_case("d") {
+            self.duplicate_line_active(cx);
+            return;
+        }
         if command && key.eq_ignore_ascii_case("d") {
             if let Some(tab) = self.active_document_mut() {
-                let text = tab.buffer.to_string();
-                let chars = text.chars().collect::<Vec<_>>();
-                let cursor = tab.buffer.cursor().min(chars.len());
-                let is_word = |character: char| character.is_alphanumeric() || character == '_';
-                let mut start = cursor;
-                while start > 0 && is_word(chars[start - 1]) {
-                    start -= 1;
-                }
-                let mut end = cursor;
-                while end < chars.len() && is_word(chars[end]) {
-                    end += 1;
-                }
-                tab.buffer.move_cursor(start, false);
-                tab.buffer.move_cursor(end, true);
+                tab.buffer.select_word_or_next_occurrence();
             }
             cx.notify();
+            return;
+        }
+        if alt && !command && matches!(key, "up" | "down") {
+            self.move_lines_active(key == "up", cx);
             return;
         }
         if command && (key == "=" || key == "+") {
@@ -3057,19 +3099,17 @@ impl RustIde {
                 tab.buffer.move_cursor(0, true);
             }
         } else if command && key.eq_ignore_ascii_case("c") {
-            if let Some(text) = self.active_document().and_then(|tab| {
-                tab.buffer
-                    .selection()
-                    .map(|range| char_slice(&tab.buffer.to_string(), range))
-            }) {
+            if let Some(text) = self
+                .active_document()
+                .and_then(|tab| tab.buffer.selected_text())
+            {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
             }
         } else if command && key.eq_ignore_ascii_case("x") {
-            if let Some(text) = self.active_document().and_then(|tab| {
-                tab.buffer
-                    .selection()
-                    .map(|range| char_slice(&tab.buffer.to_string(), range))
-            }) {
+            if let Some(text) = self
+                .active_document()
+                .and_then(|tab| tab.buffer.selected_text())
+            {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                 self.edit_active("", cx);
             }
@@ -3086,34 +3126,24 @@ impl RustIde {
             let Some(index) = self.active else {
                 return;
             };
-            let has_selection = self
-                .tabs
-                .get(index)
-                .is_some_and(|tab| tab.buffer.selection().is_some());
-            if has_selection {
-                self.edit_active("", cx);
-            } else {
-                let edit = {
-                    let Some(tab) = self.tabs.get_mut(index) else {
-                        return;
-                    };
-                    if tab.binary {
-                        None
-                    } else {
-                        let cursor = tab.buffer.cursor();
-                        if cursor < tab.buffer.text().len_chars() {
-                            let old_rope = tab.buffer.text().clone();
-                            let change = tab.buffer.replace(cursor..cursor + 1, "");
-                            Some((old_rope, change))
-                        } else {
-                            None
-                        }
-                    }
-                };
-                if let Some((old_rope, change)) = edit {
-                    self.finish_tab_edit(index, &old_rope, &change, cx);
-                }
+            if self.tabs.get(index).is_none_or(|tab| tab.binary) {
+                return;
             }
+            let edit = {
+                let Some(tab) = self.tabs.get_mut(index) else {
+                    return;
+                };
+                let old_rope = tab.buffer.text().clone();
+                tab.buffer.delete_forward().map(|change| (old_rope, change))
+            };
+            if let Some((old_rope, change)) = edit {
+                self.finish_tab_edit(index, &old_rope, &change, cx);
+            }
+        } else if key == "escape" {
+            if let Some(tab) = self.active_document_mut() {
+                tab.buffer.collapse_cursors();
+            }
+            self.quick_fixes.clear();
         } else if matches!(key, "left" | "right" | "up" | "down" | "home" | "end") {
             if let Some(tab) = self.active_document_mut() {
                 match key {
@@ -3136,7 +3166,7 @@ impl RustIde {
             && !character.is_empty()
             && character.chars().all(|ch| !ch.is_control())
         {
-            self.edit_active(character, cx);
+            self.type_character_active(character, cx);
         }
         let completion_trigger = (command && key.eq_ignore_ascii_case("space"))
             || event
@@ -3163,10 +3193,15 @@ impl RustIde {
                 .text()
                 .line_to_char(line.min(tab.buffer.line_count() - 1));
             let line_text = tab.buffer.line(line).unwrap_or_default();
-            let relative_x = ((event.position.x - px(306.)) / px(8.)).max(0.) as usize;
+            let relative_x = ((event.position.x - px(320.)) / px(8.)).max(0.) as usize;
             let target = prefix_chars + relative_x.min(line_text.chars().count());
-            tab.buffer.move_cursor(target, event.modifiers.shift);
-            self.selecting = true;
+            if event.modifiers.alt {
+                tab.buffer.toggle_cursor_at(target);
+                self.selecting = false;
+            } else {
+                tab.buffer.move_cursor(target, event.modifiers.shift);
+                self.selecting = true;
+            }
         }
         self.hover_anchor = Some(HoverAnchor {
             line,
@@ -3187,7 +3222,7 @@ impl RustIde {
         if let Some(tab) = self.active_document_mut() {
             let line_index = line.min(tab.buffer.line_count().saturating_sub(1));
             let line_text = tab.buffer.line(line_index).unwrap_or_default();
-            let relative_x = ((event.position.x - px(306.)) / px(8.)).max(0.) as usize;
+            let relative_x = ((event.position.x - px(320.)) / px(8.)).max(0.) as usize;
             let character = relative_x.min(line_text.chars().count());
             if selecting {
                 let prefix_chars = tab.buffer.text().line_to_char(line_index);
@@ -3500,53 +3535,101 @@ impl RustIde {
         if self.tabs.get(index).is_none_or(|tab| tab.binary) {
             return;
         }
-        let (old_rope, old, start_line, end_line) = {
-            let Some(tab) = self.tabs.get(index) else {
+        let edit = {
+            let Some(tab) = self.tabs.get_mut(index) else {
                 return;
             };
             let old_rope = tab.buffer.text().clone();
-            let old = old_rope.to_string();
-            let cursor = tab.buffer.cursor();
-            let (start, end) = if let Some(selection) = tab.buffer.selection() {
-                (selection.start, selection.end)
-            } else {
-                (cursor, cursor)
-            };
-            let line_count = old_rope.len_lines();
-            let start_line = old_rope
-                .char_to_line(start.min(old_rope.len_chars()))
-                .min(line_count - 1);
-            let end_line = old_rope
-                .char_to_line(end.min(old_rope.len_chars()))
-                .min(line_count - 1);
-            (old_rope, old, start_line, end_line)
+            tab.buffer
+                .toggle_line_comment()
+                .map(|change| (old_rope, change))
         };
-        let mut lines = old.split('\n').map(str::to_owned).collect::<Vec<_>>();
-        let all_commented = (start_line..=end_line).all(|index| {
-            lines
-                .get(index)
-                .is_some_and(|line| line.trim_start().starts_with("//"))
-        });
-        for index in start_line..=end_line {
-            let Some(line) = lines.get_mut(index) else {
-                continue;
+        if let Some((old_rope, change)) = edit {
+            self.commit_edit(index, &old_rope, &change, cx);
+        }
+        cx.notify();
+    }
+
+    fn duplicate_line_active(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.active else {
+            return;
+        };
+        if self.tabs.get(index).is_none_or(|tab| tab.binary) {
+            return;
+        }
+        let edit = {
+            let Some(tab) = self.tabs.get_mut(index) else {
+                return;
             };
-            if all_commented {
-                if let Some(position) = line.find("// ") {
-                    line.replace_range(position..position + 3, "");
-                } else if let Some(position) = line.find("//") {
-                    line.replace_range(position..position + 2, "");
-                }
-            } else {
-                *line = format!("// {line}");
+            let old_rope = tab.buffer.text().clone();
+            tab.buffer
+                .duplicate_line_or_selection()
+                .map(|change| (old_rope, change))
+        };
+        if let Some((old_rope, change)) = edit {
+            self.commit_edit(index, &old_rope, &change, cx);
+        }
+        cx.notify();
+    }
+
+    fn move_lines_active(&mut self, up: bool, cx: &mut Context<Self>) {
+        let Some(index) = self.active else {
+            return;
+        };
+        if self.tabs.get(index).is_none_or(|tab| tab.binary) {
+            return;
+        }
+        let edit = {
+            let Some(tab) = self.tabs.get_mut(index) else {
+                return;
+            };
+            let old_rope = tab.buffer.text().clone();
+            tab.buffer.move_lines(up).map(|change| (old_rope, change))
+        };
+        if let Some((old_rope, change)) = edit {
+            self.commit_edit(index, &old_rope, &change, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_fold(&mut self, line: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_document_mut() else {
+            return;
+        };
+        tab.ensure_fold_ranges();
+        if !tab
+            .fold_ranges
+            .iter()
+            .any(|range| range.start_line == line && range.end_line > range.start_line)
+        {
+            return;
+        }
+        if !tab.folded_lines.remove(&line) {
+            tab.folded_lines.insert(line);
+        }
+        cx.notify();
+    }
+
+    fn minimap_navigate(&mut self, line: usize, cx: &mut Context<Self>) {
+        let visible_index = {
+            let Some(tab) = self.active_document_mut() else {
+                return;
+            };
+            tab.ensure_fold_ranges();
+            let line_count = tab.buffer.line_count();
+            if line_count == 0 {
+                return;
             }
-        }
-        let new = lines.join("\n");
-        if new != old {
-            let chars = self.tabs[index].buffer.text().len_chars();
-            let change = self.tabs[index].buffer.replace(0..chars, &new);
-            self.finish_tab_edit(index, &old_rope, &change, cx);
-        }
+            let target = line.min(line_count - 1);
+            let hidden = hidden_line_ranges(&tab.fold_ranges, &tab.folded_lines);
+            let visible_index = actual_to_visible_line(target, &hidden);
+            let actual_target = visible_to_actual_line(visible_index, &hidden).min(line_count - 1);
+            let position = tab.buffer.text().line_to_char(actual_target);
+            tab.buffer.move_cursor(position, false);
+            visible_index
+        };
+        self.editor_scroll
+            .scroll_to_item_strict(visible_index, ScrollStrategy::Top);
         cx.notify();
     }
 
@@ -3788,22 +3871,20 @@ impl RustIde {
                 cx.notify();
             }
             "edit.cut" => {
-                if let Some(text) = self.active_document().and_then(|tab| {
-                    tab.buffer
-                        .selection()
-                        .map(|range| char_slice(&tab.buffer.to_string(), range))
-                }) {
+                if let Some(text) = self
+                    .active_document()
+                    .and_then(|tab| tab.buffer.selected_text())
+                {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                     self.edit_active("", cx);
                 }
                 cx.notify();
             }
             "edit.copy" => {
-                if let Some(text) = self.active_document().and_then(|tab| {
-                    tab.buffer
-                        .selection()
-                        .map(|range| char_slice(&tab.buffer.to_string(), range))
-                }) {
+                if let Some(text) = self
+                    .active_document()
+                    .and_then(|tab| tab.buffer.selected_text())
+                {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                 }
                 cx.notify();
@@ -3818,6 +3899,9 @@ impl RustIde {
                 cx.notify();
             }
             "edit.toggle_comment" => self.toggle_comment(cx),
+            "edit.duplicate_line" => self.duplicate_line_active(cx),
+            "edit.move_line_up" => self.move_lines_active(true, cx),
+            "edit.move_line_down" => self.move_lines_active(false, cx),
             "edit.format" => self.run_cargo(CargoAction::Fmt, cx),
             "edit.completions" => {
                 self.sync_lsp(cx, true, false);
@@ -3863,12 +3947,7 @@ impl RustIde {
             }
             "selection.single" => {
                 if let Some(tab) = self.active_document_mut() {
-                    let target = tab
-                        .buffer
-                        .selection()
-                        .map(|range| range.end)
-                        .unwrap_or_else(|| tab.buffer.cursor());
-                    tab.buffer.move_cursor(target, false);
+                    tab.buffer.collapse_cursors();
                 }
                 cx.notify();
             }
@@ -6488,226 +6567,254 @@ fn editor_area(
                 .child(div().text_size(px(14.)).child(message))
                 .child(div().text_xs().text_color(rgb(0x636d83)).child(file_name)),
         );
-    } else if let Some(tab) = ide.active_document() {
-        let line_count = tab.buffer.line_count();
-        area = area.child(
-            uniform_list(
-                "editor-scroll",
-                line_count,
-                cx.processor(|ide, range: Range<usize>, window, cx| {
-                    if let Some(tab) = ide.active_document() {
-                        let last_line = tab.buffer.line_count().saturating_sub(1);
-                        let start_line = range.start.min(last_line) as u32;
-                        let end_line = range.end.saturating_sub(1).min(last_line) as u32;
-                        let end_character = tab
-                            .buffer
-                            .line(end_line as usize)
-                            .map_or(0, |line| line.encode_utf16().count())
-                            as u32;
-                        ide.request_inlay_hints(
-                            tab.path.clone(),
-                            ide_lsp::Position::new(start_line, 0),
-                            ide_lsp::Position::new(end_line, end_character),
-                            cx,
-                        );
-                    }
-                    let Some(tab) = ide.active_document() else {
-                        return Vec::new();
-                    };
-                    let active_path = tab.path.clone();
-                    let breakpoints = ide
-                        .breakpoints
-                        .get(&active_path)
-                        .cloned()
-                        .unwrap_or_default();
-                    let execution_line = ide
-                        .execution_location
-                        .as_ref()
-                        .filter(|(path, _)| path == &active_path)
-                        .map(|(_, line)| *line);
-                    let rope = tab.buffer.text();
-                    let mut diagnostics = if tab.safe_mode() {
-                        Vec::new()
-                    } else {
-                        ide.lsp_diagnostics
-                            .iter()
-                            .filter(|(path, _)| path == &tab.path)
-                            .flat_map(|(_, diagnostics)| {
-                                diagnostics.iter().map(|diagnostic| {
-                                    let color = match diagnostic.severity {
-                                        Some(severity)
-                                            if severity == ide_lsp::DiagnosticSeverity::ERROR =>
-                                        {
-                                            0xe06c75
-                                        }
-                                        Some(severity)
-                                            if severity == ide_lsp::DiagnosticSeverity::WARNING =>
-                                        {
-                                            0xe5c07b
-                                        }
-                                        _ => 0x61afef,
-                                    };
-                                    (
-                                        diagnostic.range.start.line as usize,
-                                        localized_diagnostic(&ide.i18n, diagnostic),
-                                        color,
-                                    )
-                                })
-                            })
-                            .collect::<Vec<_>>()
-                    };
-                    if !tab.safe_mode()
-                        && tab
-                            .path
-                            .extension()
-                            .is_some_and(|extension| extension == "toml")
-                    {
-                        let text = tab.buffer.to_string();
-                        diagnostics.extend(ide_editor::validate_toml(&text).into_iter().map(
-                            |error| {
-                                let start = byte_offset_position(&text, error.range.start);
-                                (start.line as usize, error.message, 0xe06c75)
-                            },
-                        ));
-                    }
-                    let mut hints = if ide.inlay_hints_enabled && !tab.safe_mode() {
-                        ide.inlay_hints
-                            .iter()
-                            .filter(|(path, _)| path == &tab.path)
-                            .flat_map(|(_, hints)| {
-                                hints.iter().map(|hint| {
-                                    let character = lsp_position_to_char(rope, hint.position);
-                                    let byte = rope.char_to_byte(character.min(rope.len_chars()));
-                                    (
-                                        hint.position.line as usize,
-                                        byte,
-                                        ide_lsp::inlay_hint_text(hint),
-                                        0x7f8793,
-                                    )
-                                })
-                            })
-                            .collect::<Vec<_>>()
-                    } else {
-                        Vec::new()
-                    };
-                    if !tab.safe_mode()
-                        && let Some((path, line, blame)) = &ide.line_blame
-                        && path == &tab.path
-                        && ide.completions.is_empty()
-                    {
-                        let target_line = (*line).min(tab.buffer.line_count().saturating_sub(1));
-                        let line_start = rope.line_to_byte(target_line);
-                        let line_end = line_start
-                            + tab
-                                .buffer
-                                .line(target_line)
-                                .map_or(0, |text| text.trim_end_matches(['\r', '\n']).len());
-                        hints.push((*line, line_end, blame.clone(), 0x5c6370));
-                    }
-                    for dependency in ide
-                        .dependencies
+    } else if ide.active_document().is_some() {
+        let (fold_ranges, folded_lines, hidden, total_lines) = {
+            let tab = ide
+                .active_document_mut()
+                .expect("active document checked above");
+            tab.ensure_fold_ranges();
+            let total_lines = tab.buffer.line_count();
+            let fold_ranges = tab.fold_ranges.clone();
+            let folded_lines = tab.folded_lines.clone();
+            let hidden = hidden_line_ranges(&fold_ranges, &folded_lines);
+            (fold_ranges, folded_lines, hidden, total_lines)
+        };
+        let visible_count = visible_line_count(total_lines, &hidden).max(1);
+        let list_hidden = hidden.clone();
+        let list_fold_ranges = fold_ranges.clone();
+        let list_folded = folded_lines.clone();
+        let editor = uniform_list(
+            "editor-scroll",
+            visible_count,
+            cx.processor(move |ide, range: Range<usize>, window, cx| {
+                let start_visible = range.start;
+                let end_visible = range.end.saturating_sub(1).max(start_visible);
+                let start_actual = visible_to_actual_line(start_visible, &list_hidden);
+                let end_actual = visible_to_actual_line(end_visible, &list_hidden);
+                if let Some(tab) = ide.active_document() {
+                    let last_line = tab.buffer.line_count().saturating_sub(1);
+                    let start_line = start_actual.min(last_line) as u32;
+                    let end_line = end_actual.min(last_line) as u32;
+                    let end_character = tab
+                        .buffer
+                        .line(end_line as usize)
+                        .map_or(0, |line| line.encode_utf16().count())
+                        as u32;
+                    ide.request_inlay_hints(
+                        tab.path.clone(),
+                        ide_lsp::Position::new(start_line, 0),
+                        ide_lsp::Position::new(end_line, end_character),
+                        cx,
+                    );
+                }
+                let Some(tab) = ide.active_document() else {
+                    return Vec::new();
+                };
+                let active_path = tab.path.clone();
+                let breakpoints = ide
+                    .breakpoints
+                    .get(&active_path)
+                    .cloned()
+                    .unwrap_or_default();
+                let execution_line = ide
+                    .execution_location
+                    .as_ref()
+                    .filter(|(path, _)| path == &active_path)
+                    .map(|(_, line)| *line);
+                let rope = tab.buffer.text();
+                let mut diagnostics = if tab.safe_mode() {
+                    Vec::new()
+                } else {
+                    ide.lsp_diagnostics
                         .iter()
-                        .filter(|dependency| !tab.safe_mode() && dependency.path == tab.path)
-                    {
-                        let color =
-                            if dependency_is_current(&dependency.required, &dependency.latest) {
-                                0x98c379
-                            } else {
-                                0xe5c07b
-                            };
-                        let target_line = dependency
-                            .line
-                            .min(tab.buffer.line_count().saturating_sub(1));
-                        let line_start = rope.line_to_byte(target_line);
-                        let line_end = line_start
-                            + tab
-                                .buffer
-                                .line(target_line)
-                                .map_or(0, |text| text.trim_end_matches(['\r', '\n']).len());
-                        hints.push((
-                            dependency.line,
-                            line_end,
-                            format!("{} → {}", dependency.name, dependency.latest),
-                            color,
-                        ));
-                    }
-                    let theme = ide_theme::one_dark_pro();
-                    let mut annotation_hasher = DefaultHasher::new();
-                    diagnostics.len().hash(&mut annotation_hasher);
-                    for (line, message, color) in &diagnostics {
-                        line.hash(&mut annotation_hasher);
-                        message.hash(&mut annotation_hasher);
-                        color.hash(&mut annotation_hasher);
-                    }
-                    hints.len().hash(&mut annotation_hasher);
-                    for (line, byte, hint, color) in &hints {
-                        line.hash(&mut annotation_hasher);
-                        byte.hash(&mut annotation_hasher);
-                        hint.hash(&mut annotation_hasher);
-                        color.hash(&mut annotation_hasher);
-                    }
-                    let spans = ide.visible_syntax_spans(range.clone());
-                    let Some(tab) = ide.active_document() else {
-                        return Vec::new();
+                        .filter(|(path, _)| path == &tab.path)
+                        .flat_map(|(_, diagnostics)| {
+                            diagnostics.iter().map(|diagnostic| {
+                                let color = match diagnostic.severity {
+                                    Some(severity)
+                                        if severity == ide_lsp::DiagnosticSeverity::ERROR =>
+                                    {
+                                        0xe06c75
+                                    }
+                                    Some(severity)
+                                        if severity == ide_lsp::DiagnosticSeverity::WARNING =>
+                                    {
+                                        0xe5c07b
+                                    }
+                                    _ => 0x61afef,
+                                };
+                                (
+                                    diagnostic.range.start.line as usize,
+                                    localized_diagnostic(&ide.i18n, diagnostic),
+                                    color,
+                                )
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                };
+                if !tab.safe_mode()
+                    && tab
+                        .path
+                        .extension()
+                        .is_some_and(|extension| extension == "toml")
+                {
+                    let text = tab.buffer.to_string();
+                    diagnostics.extend(ide_editor::validate_toml(&text).into_iter().map(|error| {
+                        let start = byte_offset_position(&text, error.range.start);
+                        (start.line as usize, error.message, 0xe06c75)
+                    }));
+                }
+                let mut hints = if ide.inlay_hints_enabled && !tab.safe_mode() {
+                    ide.inlay_hints
+                        .iter()
+                        .filter(|(path, _)| path == &tab.path)
+                        .flat_map(|(_, hints)| {
+                            hints.iter().map(|hint| {
+                                let character = lsp_position_to_char(rope, hint.position);
+                                let byte = rope.char_to_byte(character.min(rope.len_chars()));
+                                (
+                                    hint.position.line as usize,
+                                    byte,
+                                    ide_lsp::inlay_hint_text(hint),
+                                    0x7f8793,
+                                )
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                if !tab.safe_mode()
+                    && let Some((path, line, blame)) = &ide.line_blame
+                    && path == &tab.path
+                    && ide.completions.is_empty()
+                {
+                    let target_line = (*line).min(tab.buffer.line_count().saturating_sub(1));
+                    let line_start = rope.line_to_byte(target_line);
+                    let line_end = line_start
+                        + tab
+                            .buffer
+                            .line(target_line)
+                            .map_or(0, |text| text.trim_end_matches(['\r', '\n']).len());
+                    hints.push((*line, line_end, blame.clone(), 0x5c6370));
+                }
+                for dependency in ide
+                    .dependencies
+                    .iter()
+                    .filter(|dependency| !tab.safe_mode() && dependency.path == tab.path)
+                {
+                    let color = if dependency_is_current(&dependency.required, &dependency.latest) {
+                        0x98c379
+                    } else {
+                        0xe5c07b
                     };
-                    let rope = tab.buffer.text();
-                    let font_size = ide.font_size;
-                    let line_height = (font_size * 1.7).round();
-                    let len_chars = rope.len_chars();
-                    let selection_chars = tab.buffer.selection();
-                    let selection = selection_chars.as_ref().map(|range| {
+                    let target_line = dependency
+                        .line
+                        .min(tab.buffer.line_count().saturating_sub(1));
+                    let line_start = rope.line_to_byte(target_line);
+                    let line_end = line_start
+                        + tab
+                            .buffer
+                            .line(target_line)
+                            .map_or(0, |text| text.trim_end_matches(['\r', '\n']).len());
+                    hints.push((
+                        dependency.line,
+                        line_end,
+                        format!("{} → {}", dependency.name, dependency.latest),
+                        color,
+                    ));
+                }
+                let theme = ide_theme::one_dark_pro();
+                let mut annotation_hasher = DefaultHasher::new();
+                diagnostics.len().hash(&mut annotation_hasher);
+                for (line, message, color) in &diagnostics {
+                    line.hash(&mut annotation_hasher);
+                    message.hash(&mut annotation_hasher);
+                    color.hash(&mut annotation_hasher);
+                }
+                hints.len().hash(&mut annotation_hasher);
+                for (line, byte, hint, color) in &hints {
+                    line.hash(&mut annotation_hasher);
+                    byte.hash(&mut annotation_hasher);
+                    hint.hash(&mut annotation_hasher);
+                    color.hash(&mut annotation_hasher);
+                }
+                let spans = ide.visible_syntax_spans(start_actual..end_actual.saturating_add(1));
+                let Some(tab) = ide.active_document() else {
+                    return Vec::new();
+                };
+                let rope = tab.buffer.text();
+                let font_size = ide.font_size;
+                let line_height = (font_size * 1.7).round();
+                let len_chars = rope.len_chars();
+                let selection_chars = tab.buffer.selections();
+                let selections = selection_chars
+                    .iter()
+                    .map(|range| {
                         rope.char_to_byte(range.start.min(len_chars))
                             ..rope.char_to_byte(range.end.min(len_chars))
-                    });
-                    let cursor_byte = rope.char_to_byte(tab.buffer.cursor().min(len_chars));
-                    ide.line_cache.borrow_mut().prepare(LineCacheKey {
-                        path: active_path.clone(),
-                        revision: tab.revision,
-                        font_size_bits: font_size.to_bits(),
-                        selection: selection_chars
-                            .as_ref()
-                            .map(|range| (range.start, range.end)),
-                        theme: theme_fingerprint(&theme),
-                        annotations: annotation_hasher.finish(),
-                    });
-                    let font = gpui::font("DejaVu Sans Mono");
-                    let char_advance = {
-                        let font_id = window.text_system().resolve_font(&font);
-                        window
-                            .text_system()
-                            .ch_advance(font_id, px(font_size))
-                            .unwrap_or_else(|_| px(font_size * 0.602))
+                    })
+                    .collect::<Vec<_>>();
+                let cursor_bytes = tab
+                    .buffer
+                    .cursor_positions()
+                    .into_iter()
+                    .map(|position| rope.char_to_byte(position.min(len_chars)))
+                    .collect::<Vec<_>>();
+                ide.line_cache.borrow_mut().prepare(LineCacheKey {
+                    path: active_path.clone(),
+                    revision: tab.revision,
+                    font_size_bits: font_size.to_bits(),
+                    selections: selection_chars
+                        .iter()
+                        .map(|range| (range.start, range.end))
+                        .collect(),
+                    theme: theme_fingerprint(&theme),
+                    annotations: annotation_hasher.finish(),
+                });
+                let font = gpui::font("DejaVu Sans Mono");
+                let char_advance = {
+                    let font_id = window.text_system().resolve_font(&font);
+                    window
+                        .text_system()
+                        .ch_advance(font_id, px(font_size))
+                        .unwrap_or_else(|_| px(font_size * 0.602))
+                };
+                let mut rows = Vec::with_capacity(range.len());
+                for visible_index in range {
+                    let line_index = visible_to_actual_line(visible_index, &list_hidden);
+                    let line_index = line_index.min(tab.buffer.line_count().saturating_sub(1));
+                    let cached = ide.line_cache.borrow().get(line_index);
+                    let prepared = if let Some(prepared) = cached {
+                        prepared
+                    } else {
+                        let line = tab.buffer.line(line_index).unwrap_or_default();
+                        let visible = line.trim_end_matches(['\r', '\n']);
+                        let byte_start = rope.line_to_byte(line_index);
+                        let line_end = byte_start + visible.len();
+                        let prepared = build_prepared_line(
+                            line_index,
+                            visible,
+                            byte_start,
+                            line_end,
+                            &spans,
+                            &selections,
+                            &diagnostics,
+                            &hints,
+                            theme,
+                            &font,
+                        );
+                        ide.line_cache
+                            .borrow_mut()
+                            .insert(line_index, prepared.clone());
+                        prepared
                     };
-                    let mut rows = Vec::with_capacity(range.len());
-                    for line_index in range {
-                        let cached = ide.line_cache.borrow().get(line_index);
-                        let prepared = if let Some(prepared) = cached {
-                            prepared
-                        } else {
-                            let line = tab.buffer.line(line_index).unwrap_or_default();
-                            let visible = line.trim_end_matches(['\r', '\n']);
-                            let byte_start = rope.line_to_byte(line_index);
-                            let line_end = byte_start + visible.len();
-                            let prepared = build_prepared_line(
-                                line_index,
-                                visible,
-                                byte_start,
-                                line_end,
-                                &spans,
-                                selection.as_ref(),
-                                &diagnostics,
-                                &hints,
-                                theme,
-                                &font,
-                            );
-                            ide.line_cache
-                                .borrow_mut()
-                                .insert(line_index, prepared.clone());
-                            prepared
-                        };
-                        let is_cursor_line =
-                            prepared.line_start <= cursor_byte && cursor_byte <= prepared.line_end;
-                        let cursor_column = is_cursor_line.then(|| {
+                    let mut cursor_columns = cursor_bytes
+                        .iter()
+                        .filter(|&&cursor_byte| {
+                            prepared.line_start <= cursor_byte && cursor_byte <= prepared.line_end
+                        })
+                        .map(|&cursor_byte| {
                             let code_chars = rope
                                 .byte_to_char(cursor_byte)
                                 .saturating_sub(rope.byte_to_char(prepared.line_start));
@@ -6721,99 +6828,142 @@ fn editor_area(
                                 .map(|(_, _, hint, _)| hint.chars().count())
                                 .sum::<usize>();
                             code_chars + hint_chars
-                        });
-                        let mut content = div()
-                            .relative()
-                            .flex()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .whitespace_nowrap()
-                            .font_family("DejaVu Sans Mono")
-                            .text_size(px(font_size))
-                            .line_height(px(line_height))
-                            .child(
-                                StyledText::new(prepared.text.clone())
-                                    .with_runs(prepared.runs.clone()),
-                            );
-                        if let Some(column) = cursor_column {
-                            content = content.child(
-                                div()
-                                    .absolute()
-                                    .left(char_advance * column)
-                                    .top(px(0.))
-                                    .text_color(rgb(0xd7dae0))
-                                    .child("▏"),
-                            );
-                        }
-                        let row = div()
-                            .id(line_index)
-                            .h(px(line_height))
-                            .min_h(px(line_height))
-                            .flex()
-                            .items_center()
-                            .font_family("DejaVu Sans Mono")
-                            .text_size(px(font_size))
-                            .line_height(px(line_height))
-                            .bg(if execution_line == Some(line_index + 1) {
-                                rgb(0x4b3b20)
-                            } else if is_cursor_line {
-                                rgb(0x2c313c)
-                            } else {
-                                rgb(0x282c34)
-                            })
-                            .hover(|style| style.bg(rgb(0x2c313a)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |ide, event, _, cx| {
-                                    ide.click_line(line_index, event, cx)
-                                }),
-                            )
-                            .on_mouse_move(cx.listener(move |ide, event, _, cx| {
-                                ide.drag_line(line_index, event, cx)
-                            }))
-                            .on_mouse_up(MouseButton::Left, cx.listener(RustIde::end_selection))
-                            .on_mouse_up_out(MouseButton::Left, cx.listener(RustIde::end_selection))
-                            .child(
-                                div()
-                                    .w(px(18.))
-                                    .text_center()
-                                    .text_color(if breakpoints.contains(&(line_index + 1)) {
-                                        rgb(0xe06c75)
-                                    } else {
-                                        rgb(0x636d83)
-                                    })
-                                    .child(if breakpoints.contains(&(line_index + 1)) {
-                                        "●"
-                                    } else {
-                                        " "
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener({
-                                            let path = active_path.clone();
-                                            move |ide, _, _, cx| {
-                                                ide.toggle_breakpoint(path.clone(), line_index, cx)
-                                            }
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(38.))
-                                    .pr_3()
-                                    .text_right()
-                                    .text_color(rgb(0x636d83))
-                                    .child((line_index + 1).to_string()),
-                            )
-                            .child(content);
-                        rows.push(row);
+                        })
+                        .collect::<Vec<_>>();
+                    cursor_columns.sort_unstable();
+                    cursor_columns.dedup();
+                    let is_cursor_line = !cursor_columns.is_empty();
+                    let mut content = div()
+                        .relative()
+                        .flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .whitespace_nowrap()
+                        .font_family("DejaVu Sans Mono")
+                        .text_size(px(font_size))
+                        .line_height(px(line_height))
+                        .child(
+                            StyledText::new(prepared.text.clone()).with_runs(prepared.runs.clone()),
+                        );
+                    for column in cursor_columns {
+                        content = content.child(
+                            div()
+                                .absolute()
+                                .left(char_advance * column)
+                                .top(px(0.))
+                                .text_color(rgb(0xd7dae0))
+                                .child("▏"),
+                        );
                     }
-                    rows
-                }),
-            )
-            .track_scroll(&ide.editor_scroll)
-            .flex_1(),
-        );
+                    let fold = fold_range_for_line(&list_fold_ranges, line_index);
+                    let fold_symbol = if fold.is_some() {
+                        if list_folded.contains(&line_index) {
+                            "▸"
+                        } else {
+                            "▾"
+                        }
+                    } else {
+                        " "
+                    };
+                    let row = div()
+                        .id(line_index)
+                        .h(px(line_height))
+                        .min_h(px(line_height))
+                        .flex()
+                        .items_center()
+                        .font_family("DejaVu Sans Mono")
+                        .text_size(px(font_size))
+                        .line_height(px(line_height))
+                        .bg(if execution_line == Some(line_index + 1) {
+                            rgb(0x4b3b20)
+                        } else if is_cursor_line {
+                            rgb(0x2c313c)
+                        } else {
+                            rgb(0x282c34)
+                        })
+                        .hover(|style| style.bg(rgb(0x2c313a)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |ide, event, _, cx| {
+                                ide.click_line(line_index, event, cx)
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(move |ide, event, _, cx| {
+                            ide.drag_line(line_index, event, cx)
+                        }))
+                        .on_mouse_up(MouseButton::Left, cx.listener(RustIde::end_selection))
+                        .on_mouse_up_out(MouseButton::Left, cx.listener(RustIde::end_selection))
+                        .child(
+                            div()
+                                .w(px(14.))
+                                .text_center()
+                                .cursor_pointer()
+                                .text_color(if fold.is_some() {
+                                    rgb(0x7f8793)
+                                } else {
+                                    rgb(0x282c34)
+                                })
+                                .child(fold_symbol)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |ide, _, _, cx| {
+                                        ide.toggle_fold(line_index, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(18.))
+                                .text_center()
+                                .text_color(if breakpoints.contains(&(line_index + 1)) {
+                                    rgb(0xe06c75)
+                                } else {
+                                    rgb(0x636d83)
+                                })
+                                .child(if breakpoints.contains(&(line_index + 1)) {
+                                    "●"
+                                } else {
+                                    " "
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener({
+                                        let path = active_path.clone();
+                                        move |ide, _, _, cx| {
+                                            ide.toggle_breakpoint(path.clone(), line_index, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(38.))
+                                .pr_3()
+                                .text_right()
+                                .text_color(rgb(0x636d83))
+                                .child((line_index + 1).to_string()),
+                        )
+                        .child(content);
+                    rows.push(row);
+                }
+                rows
+            }),
+        )
+        .track_scroll(&ide.editor_scroll)
+        .flex_1()
+        .min_w(px(0.));
+        let mut content_row = div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .overflow_hidden()
+            .child(editor);
+        if ide.minimap_open {
+            content_row = content_row.child(minimap(ide, window, &hidden, cx));
+        }
+        area = area.child(content_row);
     } else {
         area = area.child(
             div()
@@ -6827,6 +6977,153 @@ fn editor_area(
     }
     area = area.child(hover_popup(ide, window));
     area
+}
+
+fn minimap(
+    ide: &RustIde,
+    window: &Window,
+    hidden: &[Range<usize>],
+    cx: &mut Context<RustIde>,
+) -> impl IntoElement {
+    let Some(tab) = ide.active_document() else {
+        return div().into_any_element();
+    };
+    let total_lines = tab.buffer.line_count().max(1);
+    let viewport = window.viewport_size();
+    let editor_height = (f32::from(viewport.height)
+        - MENU_BAR_HEIGHT
+        - TOP_BAR_HEIGHT
+        - EDITOR_TAB_STRIP_HEIGHT
+        - if ide.panel_open {
+            BOTTOM_PANEL_HEIGHT
+        } else {
+            0.0
+        }
+        - if ide.status_bar_open {
+            STATUS_BAR_HEIGHT
+        } else {
+            0.0
+        })
+    .max(80.0);
+    let max_rows = ((editor_height / 2.0).floor() as usize).clamp(1, 320);
+    let row_count = total_lines.min(max_rows).max(1);
+    let line_height = (ide.font_size * 1.7).round();
+    let scroll_y = f32::from(ide.editor_scroll.0.borrow().base_handle.offset().y);
+    let top_visible_index = ((-scroll_y) / line_height).max(0.0).floor() as usize;
+    let visible_line_count = ((editor_height / line_height).ceil() as usize).max(1);
+    let visible_total = if hidden.is_empty() {
+        total_lines
+    } else {
+        visible_line_count_of(total_lines, hidden).max(1)
+    };
+    let top_visible = top_visible_index.min(visible_total.saturating_sub(1));
+    let bottom_visible = (top_visible + visible_line_count).min(visible_total.saturating_sub(1));
+    let top_actual = visible_to_actual_line(top_visible, hidden).min(total_lines - 1);
+    let bottom_actual = visible_to_actual_line(bottom_visible, hidden).min(total_lines - 1);
+    let viewport_top =
+        (top_actual as f32 / total_lines as f32 * editor_height).clamp(0.0, editor_height);
+    let viewport_height = (((bottom_actual.saturating_sub(top_actual) + 1) as f32
+        / total_lines as f32)
+        * editor_height)
+        .clamp(10.0, editor_height - viewport_top.max(0.0))
+        .max(10.0);
+    let mut samples = Vec::with_capacity(row_count);
+    let mut max_chars = 1usize;
+    for row in 0..row_count {
+        let line_index = if row_count >= total_lines {
+            row
+        } else {
+            row * total_lines / row_count
+        };
+        let line = tab.buffer.line(line_index).unwrap_or_default();
+        let content = line.trim_end_matches(['\r', '\n']);
+        let trimmed = content.trim_start();
+        let indent = content
+            .chars()
+            .count()
+            .saturating_sub(trimmed.chars().count());
+        let visible_chars = trimmed.chars().count();
+        max_chars = max_chars.max(visible_chars);
+        let color = if trimmed.starts_with("//") {
+            0x5c6370
+        } else if trimmed.starts_with("fn ")
+            || trimmed.starts_with("pub fn ")
+            || trimmed.starts_with("impl ")
+            || trimmed.starts_with("struct ")
+            || trimmed.starts_with("enum ")
+            || trimmed.starts_with("trait ")
+        {
+            0x61afef
+        } else if trimmed.starts_with("use ") || trimmed.starts_with("mod ") {
+            0xc678dd
+        } else {
+            0x7f8793
+        };
+        samples.push((line_index, indent, visible_chars, color));
+    }
+    let max_chars = max_chars.clamp(1, 120) as f32;
+    let mut panel = div()
+        .id("editor-minimap")
+        .relative()
+        .w(px(84.))
+        .h_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(rgb(0x21252b))
+        .border_l_1()
+        .border_color(rgb(0x181a1f));
+    for (line_index, indent, visible_chars, color) in samples {
+        let indent_px = (indent as f32 * 1.0).min(28.0);
+        let width = ((visible_chars as f32 / max_chars) * (78.0 - indent_px)).clamp(2.0, 78.0);
+        let map_line = line_index;
+        panel = panel.child(
+            div()
+                .w_full()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |ide, _, _, cx| {
+                        ide.minimap_navigate(map_line, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |ide, event: &MouseMoveEvent, _, cx| {
+                    if event.dragging() {
+                        ide.minimap_navigate(map_line, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .ml(px(2.0 + indent_px))
+                        .w(px(width))
+                        .h(px(2.))
+                        .bg(rgb(color)),
+                ),
+        );
+    }
+    panel = panel.child(
+        div()
+            .absolute()
+            .left(px(0.))
+            .top(px(viewport_top))
+            .w_full()
+            .h(px(viewport_height))
+            .bg(rgba(0x61afef22))
+            .border_t_1()
+            .border_b_1()
+            .border_color(rgb(0x61afef)),
+    );
+    panel.into_any_element()
+}
+
+fn visible_line_count_of(total_lines: usize, hidden: &[Range<usize>]) -> usize {
+    visible_line_count(total_lines, hidden)
 }
 
 fn theme_fingerprint(theme: &ide_theme::Theme) -> u64 {
@@ -6885,7 +7182,7 @@ fn build_prepared_line(
     line_start: usize,
     line_end: usize,
     spans: &[SyntaxSpan],
-    selection: Option<&Range<usize>>,
+    selections: &[Range<usize>],
     diagnostics: &[(usize, String, u32)],
     hints: &[(usize, usize, String, u32)],
     theme: ide_theme::Theme,
@@ -6896,8 +7193,6 @@ fn build_prepared_line(
         .filter(|(hint_line, _, _, _)| *hint_line == line_index)
         .map(|(_, byte, hint, color)| (*byte, hint.as_str(), *color))
         .collect::<Vec<_>>();
-    let selected_start = selection.map_or(usize::MAX, |range| range.start);
-    let selected_end = selection.map_or(usize::MAX, |range| range.end);
     let first_span = spans.partition_point(|span| span.range.end <= line_start);
     let relevant = spans[first_span..]
         .iter()
@@ -6913,7 +7208,7 @@ fn build_prepared_line(
         })
         .collect::<Vec<_>>();
     boundaries.extend([line_start, line_end]);
-    if let Some(selection) = selection {
+    for selection in selections {
         boundaries.push(selection.start.clamp(line_start, line_end));
         boundaries.push(selection.end.clamp(line_start, line_end));
     }
@@ -6949,7 +7244,9 @@ fn build_prepared_line(
             .find(|span| span.range.start <= start && span.range.end >= end)
             .map_or(TokenKind::Plain, |span| span.kind);
         let color = token_color(kind, theme);
-        let selected = start < selected_end && end > selected_start;
+        let selected = selections
+            .iter()
+            .any(|selection| start < selection.end && end > selection.start);
         text.push_str(segment);
         push_text_run(
             &mut runs,
@@ -7208,6 +7505,7 @@ fn icon_key(path: &Path) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn char_slice(text: &str, range: Range<usize>) -> String {
     text.chars()
         .skip(range.start)
