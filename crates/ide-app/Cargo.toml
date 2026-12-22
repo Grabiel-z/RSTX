@@ -28,3 +28,4 @@ serde_json.workspace = true
 rfd.workspace = true
 ropey = "1.6"
 semver = "1.0"
+portable-pty = "0.9"

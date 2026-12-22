@@ -242,6 +242,29 @@ impl EditorBuffer {
         self.cursors.len() > 1
     }
 
+    /// Restores cursor positions from a saved session without touching the text.
+    pub fn restore_cursors(&mut self, positions: &[usize], primary: usize) {
+        let len = self.text.len_chars();
+        let primary = primary.min(len);
+        let mut positions = positions
+            .iter()
+            .map(|position| (*position).min(len))
+            .collect::<Vec<_>>();
+        positions.push(primary);
+        positions.sort_unstable();
+        positions.dedup();
+        self.cursors = positions
+            .iter()
+            .map(|position| CursorState::caret(*position, *position == primary))
+            .collect();
+        if !self.cursors.iter().any(|cursor| cursor.primary)
+            && let Some(first) = self.cursors.first_mut()
+        {
+            first.primary = true;
+        }
+        self.normalize_cursors();
+    }
+
     pub fn is_modified(&self) -> bool {
         self.text != self.saved_text
     }
@@ -1415,6 +1438,63 @@ impl SyntaxDocument {
         ranges.dedup();
         ranges
     }
+
+    /// Returns a flat outline of declarations for the Goto Symbol fallback.
+    pub fn outline_symbols(&self, source: &str) -> Vec<OutlineSymbol> {
+        let Some(tree) = self.tree.as_ref() else {
+            return Vec::new();
+        };
+        let mut symbols = Vec::new();
+        collect_outline_symbols(tree.root_node(), source.as_bytes(), &mut symbols);
+        symbols.sort_by_key(|symbol| (symbol.line, symbol.name.clone()));
+        symbols
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OutlineSymbol {
+    pub name: String,
+    pub kind: String,
+    pub line: usize,
+}
+
+fn collect_outline_symbols(
+    node: tree_sitter::Node<'_>,
+    source: &[u8],
+    symbols: &mut Vec<OutlineSymbol>,
+) {
+    let kind = match node.kind() {
+        "function_item" => Some("fn"),
+        "struct_item" => Some("struct"),
+        "enum_item" => Some("enum"),
+        "trait_item" => Some("trait"),
+        "impl_item" => Some("impl"),
+        "mod_item" => Some("mod"),
+        "const_item" => Some("const"),
+        "static_item" => Some("static"),
+        "type_item" => Some("type"),
+        _ => None,
+    };
+    if let Some(kind) = kind {
+        let name_node = node
+            .child_by_field_name("name")
+            .or_else(|| node.child_by_field_name("type"));
+        if let Some(name_node) = name_node
+            && let Ok(name) = name_node.utf8_text(source)
+            && !name.is_empty()
+        {
+            symbols.push(OutlineSymbol {
+                name: name.to_owned(),
+                kind: kind.to_owned(),
+                line: node.start_position().row,
+            });
+        }
+    }
+    for index in 0..node.child_count() {
+        if let Some(child) = node.child(index) {
+            collect_outline_symbols(child, source, symbols);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2020,6 +2100,18 @@ mod tests {
     }
 
     #[test]
+    fn restore_cursors_recreates_multi_cursor_positions() {
+        let mut buffer = EditorBuffer::new("alpha beta gamma");
+        buffer.restore_cursors(&[12, 0, 5], 5);
+        assert_eq!(buffer.cursor_count(), 3);
+        assert_eq!(buffer.cursor_positions(), vec![0, 5, 12]);
+        assert_eq!(buffer.cursor(), 5);
+        buffer.restore_cursors(&[], 4);
+        assert_eq!(buffer.cursor_count(), 1);
+        assert_eq!(buffer.cursor(), 4);
+    }
+
+    #[test]
     fn multi_cursor_merges_duplicate_and_overlapping_cursors() {
         let mut buffer = EditorBuffer::new("alpha beta gamma");
         buffer.add_cursor(2);
@@ -2153,6 +2245,33 @@ mod tests {
         assert_eq!(buffer.selection(), Some(0..26));
         assert!(buffer.undo());
         assert_eq!(buffer.to_string(), "// fn main() {\n//     let x = 1;\n}");
+    }
+
+    #[test]
+    fn tree_sitter_outline_lists_rust_declarations() {
+        let source = "struct Data {\n    value: i32,\n}\n\nimpl Data {\n    fn method(&self) {\n        let _ = self.value;\n    }\n}\n\nfn free() {}\n";
+        let syntax = SyntaxDocument::new(SourceLanguage::Rust, source).expect("Rust grammar");
+        let symbols = syntax.outline_symbols(source);
+        assert!(symbols.contains(&super::OutlineSymbol {
+            name: "Data".to_owned(),
+            kind: "struct".to_owned(),
+            line: 0,
+        }));
+        assert!(symbols.contains(&super::OutlineSymbol {
+            name: "Data".to_owned(),
+            kind: "impl".to_owned(),
+            line: 4,
+        }));
+        assert!(symbols.contains(&super::OutlineSymbol {
+            name: "method".to_owned(),
+            kind: "fn".to_owned(),
+            line: 5,
+        }));
+        assert!(symbols.contains(&super::OutlineSymbol {
+            name: "free".to_owned(),
+            kind: "fn".to_owned(),
+            line: 10,
+        }));
     }
 
     #[test]

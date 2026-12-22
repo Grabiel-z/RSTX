@@ -395,6 +395,16 @@ impl LspClient {
         .await
     }
 
+    pub async fn document_symbols(&mut self, uri: &Uri) -> Result<Vec<SymbolEntry>> {
+        let value: Value = self
+            .request(
+                "textDocument/documentSymbol",
+                json!({ "textDocument": { "uri": uri } }),
+            )
+            .await?;
+        Ok(document_symbols_from_value(&value))
+    }
+
     pub async fn formatting(
         &mut self,
         uri: &Uri,
@@ -1317,6 +1327,74 @@ pub struct QuickFix {
     pub edit: lsp_types::WorkspaceEdit,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SymbolEntry {
+    pub name: String,
+    pub kind: String,
+    pub line: usize,
+    pub character: usize,
+}
+
+/// Parses both hierarchical `DocumentSymbol` and flat `SymbolInformation` responses.
+pub fn document_symbols_from_value(value: &Value) -> Vec<SymbolEntry> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut symbols = Vec::new();
+    for item in items {
+        collect_symbol(item, &mut symbols);
+    }
+    symbols
+}
+
+fn collect_symbol(item: &Value, symbols: &mut Vec<SymbolEntry>) {
+    let Some(name) = item.get("name").and_then(Value::as_str) else {
+        return;
+    };
+    let kind = symbol_kind_name(item.get("kind").and_then(Value::as_u64).unwrap_or(0));
+    let position = item
+        .get("selectionRange")
+        .and_then(|range| range.get("start"))
+        .or_else(|| item.get("range").and_then(|range| range.get("start")))
+        .or_else(|| {
+            item.get("location")
+                .and_then(|location| location.get("range"))
+                .and_then(|range| range.get("start"))
+        });
+    if let Some(position) = position {
+        symbols.push(SymbolEntry {
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            line: position.get("line").and_then(Value::as_u64).unwrap_or(0) as usize,
+            character: position
+                .get("character")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+        });
+    }
+    if let Some(children) = item.get("children").and_then(Value::as_array) {
+        for child in children {
+            collect_symbol(child, symbols);
+        }
+    }
+}
+
+fn symbol_kind_name(kind: u64) -> &'static str {
+    match kind {
+        2 => "mod",
+        5 => "class",
+        6 => "method",
+        10 => "enum",
+        11 => "trait",
+        12 => "fn",
+        13 => "var",
+        14 => "const",
+        23 => "struct",
+        26 => "type",
+        _ => "sym",
+    }
+}
+
 pub fn references_paths(
     response: Option<Vec<lsp_types::Location>>,
 ) -> Vec<(std::path::PathBuf, usize)> {
@@ -1700,6 +1778,47 @@ mod tests {
             super::apply_lsp_text_edits(source, &edits),
             "let value = 1;\nlet other = 2;\n"
         );
+    }
+
+    #[test]
+    fn document_symbols_support_hierarchical_and_flat_responses() {
+        let hierarchical = json!([{
+            "name": "Data",
+            "kind": 23,
+            "range": {"start": {"line": 1, "character": 0}, "end": {"line": 5, "character": 1}},
+            "selectionRange": {"start": {"line": 1, "character": 6}, "end": {"line": 1, "character": 10}},
+            "children": [{
+                "name": "method",
+                "kind": 6,
+                "range": {"start": {"line": 2, "character": 4}, "end": {"line": 4, "character": 5}},
+                "selectionRange": {"start": {"line": 2, "character": 8}, "end": {"line": 2, "character": 14}}
+            }]
+        }]);
+        let symbols = super::document_symbols_from_value(&hierarchical);
+        assert_eq!(symbols.len(), 2);
+        assert_eq!(symbols[0].name, "Data");
+        assert_eq!(symbols[0].kind, "struct");
+        assert_eq!(symbols[0].line, 1);
+        assert_eq!(symbols[1].name, "method");
+        assert_eq!(symbols[1].kind, "method");
+        assert_eq!(symbols[1].line, 2);
+        assert_eq!(symbols[1].character, 8);
+
+        let flat = json!([{
+            "name": "main",
+            "kind": 12,
+            "location": {
+                "uri": "file:///workspace/src/main.rs",
+                "range": {"start": {"line": 8, "character": 3}, "end": {"line": 8, "character": 7}}
+            }
+        }]);
+        let symbols = super::document_symbols_from_value(&flat);
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].name, "main");
+        assert_eq!(symbols[0].kind, "fn");
+        assert_eq!(symbols[0].line, 8);
+        assert_eq!(symbols[0].character, 3);
+        assert!(super::document_symbols_from_value(&json!(null)).is_empty());
     }
 
     #[test]

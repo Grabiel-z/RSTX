@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher},
     future::Future,
     hash::{Hash, Hasher},
+    io::{Read, Write},
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -358,6 +359,14 @@ struct RustIde {
     quick_fixes: Vec<ide_lsp::QuickFix>,
     quick_fixes_anchor: (f32, f32),
     rename_prompt: Option<RenamePrompt>,
+    symbols: Vec<SymbolItem>,
+    terminal: Option<TerminalSession>,
+    terminal_output: String,
+    terminal_focused: bool,
+    split_view: bool,
+    split_active: bool,
+    split_tab: Option<usize>,
+    split_scroll: UniformListScrollHandle,
     git_gutter: HashMap<PathBuf, Vec<(usize, ide_git::GutterMark)>>,
     inlay_hints: Vec<(PathBuf, Vec<ide_lsp::InlayHint>)>,
     hover_text: Option<String>,
@@ -487,6 +496,77 @@ struct RenamePrompt {
     position: ide_lsp::Position,
     text: String,
     anchor: (f32, f32),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SymbolItem {
+    name: String,
+    kind: String,
+    line: usize,
+}
+
+struct TerminalSession {
+    master: Box<dyn portable_pty::MasterPty + Send>,
+    writer: Arc<std::sync::Mutex<Box<dyn Write + Send>>>,
+    _child: Box<dyn portable_pty::Child + Send + Sync>,
+    cols: u16,
+    rows: u16,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+struct SessionData {
+    #[serde(default)]
+    tabs: Vec<SessionTab>,
+    #[serde(default)]
+    active: Option<usize>,
+    #[serde(default)]
+    split_view: bool,
+    #[serde(default)]
+    split_active: bool,
+    #[serde(default)]
+    split_tab: Option<usize>,
+    #[serde(default)]
+    scroll_line: usize,
+    #[serde(default)]
+    split_scroll_line: usize,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+struct SessionTab {
+    path: PathBuf,
+    #[serde(default)]
+    draft: Option<String>,
+    #[serde(default)]
+    cursors: Vec<usize>,
+    #[serde(default)]
+    primary_cursor: usize,
+}
+
+fn rstx_data_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".local")
+        .join("share")
+        .join("rstx")
+}
+
+fn session_file_path() -> PathBuf {
+    rstx_data_dir().join("session.json")
+}
+
+fn save_session_to(path: &Path, session: &SessionData) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(session)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    ide_editor::write_file_atomic(path, &text)
+}
+
+fn load_session_from(path: &Path) -> Option<SessionData> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 #[derive(Clone, Debug)]
@@ -644,6 +724,10 @@ enum LspCommand {
         new_name: String,
         reply: tokio::sync::oneshot::Sender<Option<ide_lsp::WorkspaceEdit>>,
     },
+    DocumentSymbols {
+        path: PathBuf,
+        reply: tokio::sync::oneshot::Sender<Vec<ide_lsp::SymbolEntry>>,
+    },
     Formatting {
         path: PathBuf,
         tab_size: u32,
@@ -774,6 +858,7 @@ enum Modal {
     Search,
     Replace,
     Commands,
+    GotoSymbol,
     GotoLine,
     Status,
     Shortcuts,
@@ -786,32 +871,138 @@ enum PanelTab {
     Output,
     Problems,
     Debug,
+    Terminal,
 }
 
 const COMMANDS: &[&str] = &[
+    "File: New File",
+    "File: Open File",
+    "File: Open Folder",
+    "File: Save",
+    "File: Save As",
+    "File: Save All",
+    "File: Close Tab",
+    "File: Close All Tabs",
+    "File: Revert",
+    "File: Quit",
+    "Edit: Undo",
+    "Edit: Redo",
+    "Edit: Cut",
+    "Edit: Copy",
+    "Edit: Paste",
+    "Edit: Toggle Line Comment",
+    "Edit: Duplicate Line",
+    "Edit: Move Line Up",
+    "Edit: Move Line Down",
+    "Edit: Quick Fix",
+    "Edit: Rename Symbol",
+    "Edit: Format Document",
+    "Selection: Select All",
+    "Selection: Expand to Line",
+    "Selection: Expand to Word",
+    "Selection: Single Cursor",
+    "Find: Find",
+    "Find: Find Next",
+    "Find: Find Previous",
+    "Find: Replace",
+    "Find: Find in Files",
+    "View: Toggle Sidebar",
+    "View: Toggle Minimap",
+    "View: Toggle Status Bar",
+    "View: Toggle Output Panel",
+    "View: Show Problems",
+    "View: Show Debug Console",
+    "View: Toggle Terminal",
+    "View: Toggle Split Editor",
+    "View: Toggle Word Wrap",
+    "View: Full Screen",
+    "Goto: Anything",
+    "Goto: Definition",
+    "Goto: Reference",
+    "Goto: Line",
+    "Goto: Matching Bracket",
+    "Goto: Symbol",
+    "Tools: Command Palette",
+    "Tools: Retry Downloads",
+    "LSP: Restart Server",
     "Cargo: Run",
     "Cargo: Test",
     "Cargo: Check",
     "Cargo: Clippy",
     "Format: rustfmt",
-    "Tools: Retry Downloads",
-    "LSP: Restart Server",
-    "View: Toggle Output Panel",
-    "View: Show Problems",
-    "View: Show Debug Console",
     "Debug: Start",
     "Debug: Continue",
     "Debug: Step Over",
     "Debug: Step Into",
     "Debug: Step Out",
     "Debug: Stop",
+    "Preferences: Open Settings",
+    "Preferences: Format on Save",
+    "Preferences: Inlay Hints",
+    "Help: Toolchain Status",
+    "Help: Keyboard Shortcuts",
+    "Help: About",
 ];
 
+fn command_shortcut(command: &str) -> &'static str {
+    match command {
+        "File: New File" => "Ctrl+N",
+        "File: Open File" => "Ctrl+O",
+        "File: Save" => "Ctrl+S",
+        "File: Save As" => "Ctrl+Shift+S",
+        "File: Close Tab" => "Ctrl+W",
+        "File: Quit" => "Ctrl+Q",
+        "Edit: Undo" => "Ctrl+Z",
+        "Edit: Redo" => "Ctrl+Y",
+        "Edit: Cut" => "Ctrl+X",
+        "Edit: Copy" => "Ctrl+C",
+        "Edit: Paste" => "Ctrl+V",
+        "Edit: Toggle Line Comment" => "Ctrl+/",
+        "Edit: Duplicate Line" => "Ctrl+Shift+D",
+        "Edit: Move Line Up" => "Alt+Up",
+        "Edit: Move Line Down" => "Alt+Down",
+        "Edit: Quick Fix" => "Ctrl+.",
+        "Edit: Rename Symbol" => "F2",
+        "Edit: Format Document" => "Ctrl+Shift+I",
+        "Selection: Select All" => "Ctrl+A",
+        "Selection: Expand to Line" => "Ctrl+L",
+        "Selection: Expand to Word" => "Ctrl+D",
+        "Selection: Single Cursor" => "Esc",
+        "Find: Find" => "Ctrl+F",
+        "Find: Find Next" => "F3",
+        "Find: Find Previous" => "Shift+F3",
+        "Find: Replace" => "Ctrl+H",
+        "Find: Find in Files" => "Ctrl+Shift+F",
+        "View: Toggle Sidebar" => "Ctrl+B",
+        "View: Toggle Output Panel" => "Ctrl+J",
+        "View: Toggle Terminal" => "Ctrl+`",
+        "View: Toggle Split Editor" => "Ctrl+\\",
+        "View: Full Screen" => "F11",
+        "Goto: Anything" => "Ctrl+P",
+        "Goto: Definition" => "F12",
+        "Goto: Reference" => "Shift+F12",
+        "Goto: Line" => "Ctrl+G",
+        "Goto: Matching Bracket" => "Ctrl+M",
+        "Goto: Symbol" => "Ctrl+R",
+        "Tools: Command Palette" => "Ctrl+Shift+P",
+        _ => "",
+    }
+}
+
+fn palette_matches(command: &str, query: &str) -> bool {
+    fuzzy_match(command, query) || fuzzy_match(command_shortcut(command), query)
+}
+
 impl RustIde {
-    fn new(root: PathBuf, toolchain: DataDirectories, cx: &mut Context<Self>) -> Self {
+    fn new(
+        root: PathBuf,
+        toolchain: DataDirectories,
+        restore_session: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let recent = load_recent(&toolchain.root);
         let preferences = load_preferences(&toolchain.root);
-        let ide = Self {
+        let mut ide = Self {
             focus_handle: cx.focus_handle(),
             selecting: false,
             root: root.clone(),
@@ -860,6 +1051,14 @@ impl RustIde {
             quick_fixes: Vec::new(),
             quick_fixes_anchor: (420.0, 90.0),
             rename_prompt: None,
+            symbols: Vec::new(),
+            terminal: None,
+            terminal_output: String::new(),
+            terminal_focused: false,
+            split_view: false,
+            split_active: false,
+            split_tab: None,
+            split_scroll: UniformListScrollHandle::new(),
             git_gutter: HashMap::new(),
             inlay_hints: Vec::new(),
             hover_text: None,
@@ -887,6 +1086,9 @@ impl RustIde {
             recent,
             modal_lines: Vec::new(),
         };
+        if restore_session {
+            ide.restore_session(cx);
+        }
         let toolchain_task = cx.background_spawn(async move {
             let analyzer = install_rust_analyzer(&toolchain);
             let debugger = install_codelldb(&toolchain);
@@ -1115,12 +1317,6 @@ impl RustIde {
 
     fn active_safe_mode(&self) -> bool {
         self.active_document().is_some_and(OpenDocument::safe_mode)
-    }
-
-    fn visible_syntax_spans(&mut self, range: Range<usize>) -> Vec<SyntaxSpan> {
-        self.active_document_mut()
-            .map(|tab| tab.highlight_spans(range))
-            .unwrap_or_default()
     }
 
     fn save_active(&mut self, cx: &mut Context<Self>) {
@@ -1484,6 +1680,12 @@ impl RustIde {
                                 client.formatting(&uri, tab_size, insert_spaces).await.map_err(|error| error.to_string())
                             } else { Ok(Vec::new()) };
                             let _ = reply.send(result);
+                        }
+                        LspCommand::DocumentSymbols { path, reply } => {
+                            let symbols = if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                client.document_symbols(&uri).await.unwrap_or_default()
+                            } else { Vec::new() };
+                            let _ = reply.send(symbols);
                         }
                         LspCommand::Hover { path, position, request_id, reply } => {
                             let text = if let Ok(uri) = ide_lsp::file_uri(&path) {
@@ -1926,10 +2128,11 @@ impl RustIde {
         self.search_generation = self.search_generation.wrapping_add(1);
     }
 
-    fn execute_palette_command(&mut self, cx: &mut Context<Self>) {
+    fn execute_palette_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.query.to_lowercase();
         let Some(command) = COMMANDS
             .iter()
-            .filter(|command| fuzzy_match(command, &self.query.to_lowercase()))
+            .filter(|command| palette_matches(command, &query))
             .nth(self.command_index)
             .copied()
         else {
@@ -1938,16 +2141,96 @@ impl RustIde {
         self.cancel_search();
         self.modal = None;
         match command {
-            "Cargo: Run" => self.run_cargo(CargoAction::Run, cx),
-            "Cargo: Test" => self.run_cargo(CargoAction::Test, cx),
-            "Cargo: Check" => {
-                self.panel_tab = PanelTab::Problems;
-                self.run_cargo(CargoAction::Check, cx)
+            "File: New File" => self.new_untitled_tab(cx),
+            "File: Open File" => self.open_file_dialog(cx),
+            "File: Open Folder" => self.open_folder_dialog(cx),
+            "File: Save" => self.save_active(cx),
+            "File: Save As" => self.save_active_as(cx),
+            "File: Save All" => self.save_all_documents(cx),
+            "File: Close Tab" => self.close_active_tab(cx),
+            "File: Close All Tabs" => self.close_all_tabs(cx),
+            "File: Revert" => self.revert_active_tab(cx),
+            "File: Quit" => {
+                self.save_session_now();
+                cx.quit();
             }
-            "Cargo: Clippy" => self.run_cargo(CargoAction::Clippy, cx),
-            "Format: rustfmt" => self.run_cargo(CargoAction::Fmt, cx),
-            "Tools: Retry Downloads" => self.retry_toolchain(cx),
-            "LSP: Restart Server" => self.restart_lsp(cx),
+            "Edit: Undo" => self.undo_redo_active(false, cx),
+            "Edit: Redo" => self.undo_redo_active(true, cx),
+            "Edit: Cut" => {
+                if let Some(text) = self
+                    .active_document()
+                    .and_then(|tab| tab.buffer.selected_text())
+                {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    self.edit_active("", cx);
+                }
+            }
+            "Edit: Copy" => {
+                if let Some(text) = self
+                    .active_document()
+                    .and_then(|tab| tab.buffer.selected_text())
+                {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                }
+            }
+            "Edit: Paste" => {
+                if let Some(text) = cx
+                    .read_from_clipboard()
+                    .and_then(|clipboard| clipboard.text())
+                {
+                    self.edit_active(&text, cx);
+                }
+            }
+            "Edit: Toggle Line Comment" => self.toggle_comment(cx),
+            "Edit: Duplicate Line" => self.duplicate_line_active(cx),
+            "Edit: Move Line Up" => self.move_lines_active(true, cx),
+            "Edit: Move Line Down" => self.move_lines_active(false, cx),
+            "Edit: Quick Fix" => self.request_quick_fixes(cx),
+            "Edit: Rename Symbol" => self.request_rename(cx),
+            "Edit: Format Document" => self.run_cargo(CargoAction::Fmt, cx),
+            "Selection: Select All" => {
+                if let Some(tab) = self.active_document_mut() {
+                    tab.buffer.move_cursor(tab.buffer.text().len_chars(), false);
+                    tab.buffer.move_cursor(0, true);
+                }
+            }
+            "Selection: Expand to Line" => {
+                if let Some(tab) = self.active_document_mut() {
+                    let cursor = tab.buffer.cursor();
+                    let rope = tab.buffer.text().clone();
+                    let line = rope.char_to_line(cursor.min(rope.len_chars()));
+                    let start = rope.line_to_char(line);
+                    let end = rope.line_to_char((line + 1).min(rope.len_lines().saturating_sub(1)));
+                    tab.buffer.move_cursor(start, false);
+                    tab.buffer.move_cursor(end, true);
+                }
+            }
+            "Selection: Expand to Word" => {
+                if let Some(tab) = self.active_document_mut() {
+                    tab.buffer.select_word_or_next_occurrence();
+                }
+            }
+            "Selection: Single Cursor" => {
+                if let Some(tab) = self.active_document_mut() {
+                    tab.buffer.collapse_cursors();
+                }
+            }
+            "Find: Find" => {
+                self.cancel_search();
+                self.modal = Some(Modal::Find);
+                self.query.clear();
+            }
+            "Find: Find Next" => self.find_next_occurrence(false, cx),
+            "Find: Find Previous" => self.find_next_occurrence(true, cx),
+            "Find: Replace" => {
+                self.cancel_search();
+                self.modal = Some(Modal::Replace);
+                self.query.clear();
+            }
+            "Find: Find in Files" => self.choose_modal(Modal::Search),
+            "View: Toggle Sidebar" => self.sidebar_open = !self.sidebar_open,
+            "View: Toggle Minimap" => self.minimap_open = !self.minimap_open,
+            "View: Toggle Status Bar" => self.status_bar_open = !self.status_bar_open,
             "View: Toggle Output Panel" => self.panel_open = !self.panel_open,
             "View: Show Problems" => {
                 self.panel_open = true;
@@ -1957,6 +2240,36 @@ impl RustIde {
                 self.panel_open = true;
                 self.panel_tab = PanelTab::Debug;
             }
+            "View: Toggle Terminal" => self.toggle_terminal_panel(cx),
+            "View: Toggle Split Editor" => self.toggle_split(cx),
+            "View: Toggle Word Wrap" => {
+                if !self.active_safe_mode() {
+                    self.word_wrap = !self.word_wrap;
+                }
+            }
+            "View: Full Screen" => {
+                window.toggle_fullscreen();
+            }
+            "Goto: Anything" => self.choose_modal(Modal::QuickOpen),
+            "Goto: Definition" => self.go_to_definition(cx),
+            "Goto: Reference" => self.go_to_reference(cx),
+            "Goto: Line" => {
+                self.modal = Some(Modal::GotoLine);
+                self.query.clear();
+            }
+            "Goto: Matching Bracket" => self.jump_to_matching_bracket(cx),
+            "Goto: Symbol" => self.open_goto_symbol(cx),
+            "Tools: Command Palette" => self.choose_modal(Modal::Commands),
+            "Tools: Retry Downloads" => self.retry_toolchain(cx),
+            "LSP: Restart Server" => self.restart_lsp(cx),
+            "Cargo: Run" => self.run_cargo(CargoAction::Run, cx),
+            "Cargo: Test" => self.run_cargo(CargoAction::Test, cx),
+            "Cargo: Check" => {
+                self.panel_tab = PanelTab::Problems;
+                self.run_cargo(CargoAction::Check, cx);
+            }
+            "Cargo: Clippy" => self.run_cargo(CargoAction::Clippy, cx),
+            "Format: rustfmt" => self.run_cargo(CargoAction::Fmt, cx),
             "Debug: Start" => self.start_debug(cx),
             "Debug: Continue" => self.run_debug_step(DebugButton::Continue, cx),
             "Debug: Step Over" => self.run_debug_step(DebugButton::Next, cx),
@@ -1966,6 +2279,21 @@ impl RustIde {
                 self.debug_command(DebugCommand::Stop, cx);
                 self.debug_status = "Debugger stopped".to_owned();
             }
+            "Preferences: Open Settings" => self.open_settings(cx),
+            "Preferences: Format on Save" => {
+                self.format_on_save = !self.format_on_save;
+                self.persist_preferences();
+            }
+            "Preferences: Inlay Hints" => {
+                self.inlay_hints_enabled = !self.inlay_hints_enabled;
+                self.last_inlay_window = None;
+                self.pending_inlay_window = None;
+                self.inlay_generation = self.inlay_generation.wrapping_add(1);
+                self.persist_preferences();
+            }
+            "Help: Toolchain Status" => self.show_toolchain_status(cx),
+            "Help: Keyboard Shortcuts" => self.show_keyboard_shortcuts(cx),
+            "Help: About" => self.show_about(cx),
             _ => {}
         }
         cx.notify();
@@ -3091,6 +3419,24 @@ impl RustIde {
             cx.notify();
             return;
         }
+        if self.terminal_focused {
+            if command && key.eq_ignore_ascii_case("j") {
+                self.panel_open = !self.panel_open;
+                if !self.panel_open {
+                    self.terminal_focused = false;
+                }
+                cx.notify();
+                return;
+            }
+            if key == "escape" {
+                self.terminal_focused = false;
+                cx.notify();
+                return;
+            }
+            self.send_terminal_key(event);
+            cx.notify();
+            return;
+        }
         if self.rename_prompt.is_some() {
             if key == "escape" {
                 self.rename_prompt = None;
@@ -3172,7 +3518,20 @@ impl RustIde {
             return;
         }
         if command && key.eq_ignore_ascii_case("q") {
+            self.save_session_now();
             cx.quit();
+            return;
+        }
+        if command && key.eq_ignore_ascii_case("r") {
+            self.open_goto_symbol(cx);
+            return;
+        }
+        if command && key == "\\" {
+            self.toggle_split(cx);
+            return;
+        }
+        if command && key == "`" {
+            self.toggle_terminal_panel(cx);
             return;
         }
         if command && !shift && key.eq_ignore_ascii_case("f") {
@@ -3260,19 +3619,30 @@ impl RustIde {
             }
         } else if command && shift && key.eq_ignore_ascii_case("p") {
             self.choose_modal(Modal::Commands);
-        } else if self.modal == Some(Modal::Commands) && key == "escape" {
+        } else if matches!(self.modal, Some(Modal::Commands | Modal::GotoSymbol)) && key == "escape"
+        {
             self.cancel_search();
             self.modal = None;
-        } else if self.modal == Some(Modal::Commands) && key == "down" {
-            let count = COMMANDS
-                .iter()
-                .filter(|command| fuzzy_match(command, &self.query.to_lowercase()))
-                .count();
+        } else if matches!(self.modal, Some(Modal::Commands | Modal::GotoSymbol)) && key == "down" {
+            let query = self.query.to_lowercase();
+            let count = if self.modal == Some(Modal::Commands) {
+                COMMANDS
+                    .iter()
+                    .filter(|command| palette_matches(command, &query))
+                    .count()
+            } else {
+                self.symbols
+                    .iter()
+                    .filter(|symbol| symbol_matches(symbol, &query))
+                    .count()
+            };
             self.command_index = (self.command_index + 1).min(count.saturating_sub(1));
-        } else if self.modal == Some(Modal::Commands) && key == "up" {
+        } else if matches!(self.modal, Some(Modal::Commands | Modal::GotoSymbol)) && key == "up" {
             self.command_index = self.command_index.saturating_sub(1);
         } else if self.modal == Some(Modal::Commands) && key == "enter" {
-            self.execute_palette_command(cx);
+            self.execute_palette_command(window, cx);
+        } else if self.modal == Some(Modal::GotoSymbol) && key == "enter" {
+            self.open_symbol_selection(cx);
         } else if matches!(self.modal, Some(Modal::Find | Modal::Replace)) && key == "enter" {
             self.cancel_search();
             self.modal = None;
@@ -3421,13 +3791,19 @@ impl RustIde {
         cx.notify();
     }
 
-    fn click_line(&mut self, line: usize, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn click_line(
+        &mut self,
+        tab_index: usize,
+        line: usize,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
         let sidebar_open = self.sidebar_open;
-        if let Some(tab) = self.active_document_mut() {
+        if let Some(tab) = self.tabs.get_mut(tab_index) {
             let prefix_chars = tab
                 .buffer
                 .text()
-                .line_to_char(line.min(tab.buffer.line_count() - 1));
+                .line_to_char(line.min(tab.buffer.line_count().saturating_sub(1)));
             let line_text = tab.buffer.line(line).unwrap_or_default();
             let relative_x = ((event.position.x - px(320.)) / px(8.)).max(0.) as usize;
             let target = prefix_chars + relative_x.min(line_text.chars().count());
@@ -3452,10 +3828,16 @@ impl RustIde {
         self.request_blame(line, cx);
     }
 
-    fn drag_line(&mut self, line: usize, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+    fn drag_line(
+        &mut self,
+        tab_index: usize,
+        line: usize,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
         let mut hover = None;
         let selecting = self.selecting;
-        if let Some(tab) = self.active_document_mut() {
+        if let Some(tab) = self.tabs.get_mut(tab_index) {
             let line_index = line.min(tab.buffer.line_count().saturating_sub(1));
             let line_text = tab.buffer.line(line_index).unwrap_or_default();
             let relative_x = ((event.position.x - px(320.)) / px(8.)).max(0.) as usize;
@@ -3528,6 +3910,402 @@ impl RustIde {
             Err(error) => self.status = format!("Could not create new file: {error}"),
         }
         cx.notify();
+    }
+
+    fn toggle_split(&mut self, cx: &mut Context<Self>) {
+        if self.split_view {
+            self.split_view = false;
+            self.split_active = false;
+            self.split_tab = None;
+        } else {
+            let active = self.active;
+            let other = self
+                .tabs
+                .iter()
+                .enumerate()
+                .find(|(index, _)| Some(*index) != active)
+                .map(|(index, _)| index)
+                .or(active);
+            self.split_view = true;
+            self.split_tab = other;
+            self.split_active = false;
+            self.cancel_lsp_request(LspRequestKind::Hover);
+            self.cancel_lsp_request(LspRequestKind::Completion);
+            self.cancel_lsp_request(LspRequestKind::InlayHints);
+            self.completions.clear();
+            self.quick_fixes.clear();
+        }
+        self.status = if self.split_view {
+            "Split editor enabled".to_owned()
+        } else {
+            "Split editor disabled".to_owned()
+        };
+        cx.notify();
+    }
+
+    fn focus_pane(&mut self, right: bool, cx: &mut Context<Self>) {
+        if !self.split_view || self.split_active == right {
+            return;
+        }
+        std::mem::swap(&mut self.active, &mut self.split_tab);
+        self.split_active = right;
+        self.cancel_lsp_request(LspRequestKind::Hover);
+        self.cancel_lsp_request(LspRequestKind::Completion);
+        self.cancel_lsp_request(LspRequestKind::InlayHints);
+        self.completions.clear();
+        self.quick_fixes.clear();
+        self.rename_prompt = None;
+        self.set_hover_text(None);
+        self.hover_anchor = None;
+        cx.notify();
+    }
+
+    fn toggle_terminal_panel(&mut self, cx: &mut Context<Self>) {
+        if self.panel_open && self.panel_tab == PanelTab::Terminal && self.terminal_focused {
+            self.panel_open = false;
+            self.terminal_focused = false;
+        } else {
+            self.open_terminal(cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    fn open_terminal(&mut self, cx: &mut Context<Self>) {
+        self.start_terminal(cx);
+        self.panel_open = true;
+        self.panel_tab = PanelTab::Terminal;
+        self.terminal_focused = true;
+        self.rename_prompt = None;
+        self.completions.clear();
+        self.quick_fixes.clear();
+        cx.notify();
+    }
+
+    fn start_terminal(&mut self, cx: &mut Context<Self>) {
+        if self.terminal.is_some() {
+            return;
+        }
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_owned());
+        let size = portable_pty::PtySize {
+            rows: 24,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let pair = match portable_pty::native_pty_system().openpty(size) {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.status = format!("Terminal failed: {error}");
+                return;
+            }
+        };
+        let mut command = portable_pty::CommandBuilder::new(&shell);
+        command.cwd(&self.root);
+        let child = match pair.slave.spawn_command(command) {
+            Ok(child) => child,
+            Err(error) => {
+                self.status = format!("Terminal failed: {error}");
+                return;
+            }
+        };
+        drop(pair.slave);
+        let mut reader = match pair.master.try_clone_reader() {
+            Ok(reader) => reader,
+            Err(error) => {
+                self.status = format!("Terminal failed: {error}");
+                return;
+            }
+        };
+        let writer = match pair.master.take_writer() {
+            Ok(writer) => writer,
+            Err(error) => {
+                self.status = format!("Terminal failed: {error}");
+                return;
+            }
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<String>();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 4096];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        let chunk = strip_ansi(&String::from_utf8_lossy(&buffer[..count]));
+                        if !chunk.is_empty() && sender.send(chunk).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        self.terminal = Some(TerminalSession {
+            master: pair.master,
+            writer: Arc::new(std::sync::Mutex::new(writer)),
+            _child: child,
+            cols: 100,
+            rows: 24,
+        });
+        cx.spawn(async move |this, cx| {
+            while let Some(chunk) = receiver.recv().await {
+                this.update(cx, |ide, cx| {
+                    ide.terminal_output.push_str(&chunk);
+                    if ide.terminal_output.len() > 60_000 {
+                        let cut = ide.terminal_output.len() - 60_000;
+                        let boundary = ide
+                            .terminal_output
+                            .char_indices()
+                            .find(|(index, _)| *index >= cut)
+                            .map_or(ide.terminal_output.len(), |(index, _)| index);
+                        ide.terminal_output.drain(..boundary);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+        self.status = "Terminal started".to_owned();
+        cx.notify();
+    }
+
+    fn send_terminal_key(&mut self, event: &KeyDownEvent) {
+        let key = event.keystroke.key.as_str();
+        let command = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        let bytes = if command {
+            match key.to_ascii_lowercase().as_str() {
+                "c" => vec![0x03],
+                "d" => vec![0x04],
+                "z" => vec![0x1a],
+                "l" => vec![0x0c],
+                _ => event
+                    .keystroke
+                    .key_char
+                    .as_deref()
+                    .map_or_else(Vec::new, |text| text.as_bytes().to_vec()),
+            }
+        } else {
+            match key {
+                "enter" => b"\r".to_vec(),
+                "backspace" => vec![0x7f],
+                "tab" => b"\t".to_vec(),
+                "escape" => vec![0x1b],
+                "up" => b"\x1b[A".to_vec(),
+                "down" => b"\x1b[B".to_vec(),
+                "right" => b"\x1b[C".to_vec(),
+                "left" => b"\x1b[D".to_vec(),
+                "home" => b"\x1b[H".to_vec(),
+                "end" => b"\x1b[F".to_vec(),
+                "delete" => b"\x1b[3~".to_vec(),
+                _ => event
+                    .keystroke
+                    .key_char
+                    .as_deref()
+                    .map_or_else(Vec::new, |text| text.as_bytes().to_vec()),
+            }
+        };
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(terminal) = &self.terminal
+            && let Ok(mut writer) = terminal.writer.lock()
+        {
+            let _ = writer.write_all(&bytes);
+            let _ = writer.flush();
+        }
+    }
+
+    fn resize_terminal(&mut self, cols: u16, rows: u16) {
+        let cols = cols.max(20);
+        let rows = rows.max(4);
+        let Some(terminal) = &mut self.terminal else {
+            return;
+        };
+        if terminal.cols == cols && terminal.rows == rows {
+            return;
+        }
+        let _ = terminal.master.resize(portable_pty::PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        terminal.cols = cols;
+        terminal.rows = rows;
+    }
+
+    fn open_goto_symbol(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_document() else {
+            return;
+        };
+        let path = tab.path.clone();
+        let fallback = if tab.safe_mode() {
+            Vec::new()
+        } else {
+            let text = tab.buffer.to_string();
+            tab.syntax
+                .outline_symbols(&text)
+                .into_iter()
+                .map(|symbol| SymbolItem {
+                    name: symbol.name,
+                    kind: symbol.kind,
+                    line: symbol.line,
+                })
+                .collect()
+        };
+        let lsp_enabled = tab.lsp_enabled();
+        self.symbols = fallback;
+        self.cancel_search();
+        self.modal = Some(Modal::GotoSymbol);
+        self.query.clear();
+        self.command_index = 0;
+        if lsp_enabled && let Some(sender) = self.lsp_sender.clone() {
+            let (reply, response) = tokio::sync::oneshot::channel();
+            let _ = sender.send(LspCommand::DocumentSymbols { path, reply });
+            cx.spawn(async move |this, cx| {
+                if let Ok(symbols) = response.await
+                    && !symbols.is_empty()
+                {
+                    this.update(cx, |ide, cx| {
+                        ide.symbols = symbols
+                            .into_iter()
+                            .map(|symbol| SymbolItem {
+                                name: symbol.name,
+                                kind: symbol.kind,
+                                line: symbol.line,
+                            })
+                            .collect();
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn open_symbol_selection(&mut self, cx: &mut Context<Self>) {
+        let query = self.query.to_lowercase();
+        let Some(symbol) = self
+            .symbols
+            .iter()
+            .filter(|symbol| symbol_matches(symbol, &query))
+            .nth(self.command_index)
+            .cloned()
+        else {
+            self.modal = None;
+            cx.notify();
+            return;
+        };
+        let Some(path) = self.active_document().map(|tab| tab.path.clone()) else {
+            self.modal = None;
+            cx.notify();
+            return;
+        };
+        self.open_file_at(path, symbol.line + 1, cx);
+    }
+
+    fn session_data(&self) -> SessionData {
+        let line_height = (self.font_size * 1.7).round().max(1.0);
+        let scroll_line = ((-f32::from(self.editor_scroll.0.borrow().base_handle.offset().y))
+            / line_height)
+            .max(0.0) as usize;
+        let split_scroll_line = ((-f32::from(self.split_scroll.0.borrow().base_handle.offset().y))
+            / line_height)
+            .max(0.0) as usize;
+        SessionData {
+            tabs: self
+                .tabs
+                .iter()
+                .map(|tab| SessionTab {
+                    path: tab.path.clone(),
+                    draft: tab.buffer.is_modified().then(|| tab.buffer.to_string()),
+                    cursors: tab.buffer.cursor_positions(),
+                    primary_cursor: tab.buffer.cursor(),
+                })
+                .collect(),
+            active: self.active,
+            split_view: self.split_view,
+            split_active: self.split_active,
+            split_tab: self.split_tab,
+            scroll_line,
+            split_scroll_line,
+        }
+    }
+
+    fn save_session_now(&self) {
+        let _ = save_session_to(&session_file_path(), &self.session_data());
+    }
+
+    fn restore_session(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = load_session_from(&session_file_path()) else {
+            return;
+        };
+        for saved in session.tabs {
+            let language = SourceLanguage::from_path(&saved.path);
+            let (disk_text, large_file_mode) = if saved.path.exists() {
+                match ide_editor::inspect_file(&saved.path) {
+                    Ok(ide_editor::InspectedFile::Text {
+                        text,
+                        large_file_mode,
+                    }) => (text, large_file_mode),
+                    Ok(ide_editor::InspectedFile::Binary) | Err(_) => (String::new(), false),
+                }
+            } else {
+                (String::new(), false)
+            };
+            let mut buffer = EditorBuffer::new(&disk_text);
+            if let Some(draft) = saved.draft
+                && draft != disk_text
+            {
+                let chars = buffer.text().len_chars();
+                buffer.replace(0..chars, &draft);
+            }
+            buffer.restore_cursors(&saved.cursors, saved.primary_cursor);
+            let source_language = if large_file_mode {
+                SourceLanguage::PlainText
+            } else {
+                language
+            };
+            let buffer_text = buffer.to_string();
+            let Ok(syntax) = SyntaxDocument::new(
+                source_language,
+                if large_file_mode { "" } else { &buffer_text },
+            ) else {
+                continue;
+            };
+            self.tabs.push(OpenDocument::new(
+                saved.path,
+                buffer,
+                syntax,
+                false,
+                large_file_mode,
+            ));
+        }
+        self.active = session
+            .active
+            .filter(|index| *index < self.tabs.len())
+            .or_else(|| (!self.tabs.is_empty()).then_some(0));
+        self.split_view = session.split_view && self.tabs.len() > 1;
+        self.split_tab = session.split_tab.filter(|index| *index < self.tabs.len());
+        self.split_active = session.split_active && self.split_view;
+        self.editor_scroll
+            .scroll_to_item_strict(session.scroll_line, ScrollStrategy::Top);
+        self.split_scroll
+            .scroll_to_item_strict(session.split_scroll_line, ScrollStrategy::Top);
+        let gutter_jobs = self
+            .tabs
+            .iter()
+            .filter(|tab| !tab.binary && !tab.large_file_mode)
+            .map(|tab| (tab.path.clone(), tab.buffer.to_string()))
+            .collect::<Vec<_>>();
+        for (path, text) in gutter_jobs {
+            self.request_git_gutter(path, text, cx);
+        }
+        if !self.tabs.is_empty() {
+            self.status = format!("Restored {} tab(s)", self.tabs.len());
+        }
     }
 
     fn open_file_dialog(&mut self, cx: &mut Context<Self>) {
@@ -3706,13 +4484,33 @@ impl RustIde {
         }
         let path = self.tabs.remove(index).path;
         self.release_document_state(&path);
+        self.git_gutter.remove(&path);
         self.active = match self.active {
             None => None,
             Some(_) if self.tabs.is_empty() => None,
             Some(active) if active > index => Some(active - 1),
-            Some(active) if active == index => Some(index.min(self.tabs.len() - 1)),
+            Some(active) if active == index => Some(index.min(self.tabs.len().saturating_sub(1))),
             Some(active) => Some(active),
         };
+        self.split_tab = match self.split_tab {
+            Some(tab) if tab > index => Some(tab - 1),
+            Some(tab) if tab == index => self
+                .tabs
+                .iter()
+                .enumerate()
+                .find(|(candidate, _)| Some(*candidate) != self.active)
+                .map(|(candidate, _)| candidate)
+                .or(self.active),
+            other => other,
+        };
+        if self.tabs.is_empty() {
+            self.active = None;
+            self.split_tab = None;
+            self.split_view = false;
+            self.split_active = false;
+        } else if self.split_view && self.split_tab.is_none() {
+            self.split_tab = self.active;
+        }
         cx.notify();
     }
 
@@ -3730,6 +4528,10 @@ impl RustIde {
             self.release_document_state(path);
         }
         self.active = None;
+        self.split_tab = None;
+        self.split_view = false;
+        self.split_active = false;
+        self.git_gutter.clear();
         self.set_hover_text(None);
         self.hover_anchor = None;
         cx.notify();
@@ -3828,8 +4630,8 @@ impl RustIde {
         cx.notify();
     }
 
-    fn toggle_fold(&mut self, line: usize, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_document_mut() else {
+    fn toggle_fold(&mut self, tab_index: usize, line: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(tab_index) else {
             return;
         };
         tab.ensure_fold_ranges();
@@ -3846,9 +4648,18 @@ impl RustIde {
         cx.notify();
     }
 
-    fn minimap_navigate(&mut self, line: usize, cx: &mut Context<Self>) {
+    fn minimap_navigate_in(
+        &mut self,
+        tab_index: usize,
+        pane_right: bool,
+        line: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.split_view {
+            self.focus_pane(pane_right, cx);
+        }
         let visible_index = {
-            let Some(tab) = self.active_document_mut() else {
+            let Some(tab) = self.tabs.get_mut(tab_index) else {
                 return;
             };
             tab.ensure_fold_ranges();
@@ -3864,8 +4675,12 @@ impl RustIde {
             tab.buffer.move_cursor(position, false);
             visible_index
         };
-        self.editor_scroll
-            .scroll_to_item_strict(visible_index, ScrollStrategy::Top);
+        let scroll = if pane_right {
+            &self.split_scroll
+        } else {
+            &self.editor_scroll
+        };
+        scroll.scroll_to_item_strict(visible_index, ScrollStrategy::Top);
         cx.notify();
     }
 
@@ -4100,7 +4915,10 @@ impl RustIde {
             "file.close" => self.close_active_tab(cx),
             "file.close_all" => self.close_all_tabs(cx),
             "file.revert" => self.revert_active_tab(cx),
-            "file.quit" => cx.quit(),
+            "file.quit" => {
+                self.save_session_now();
+                cx.quit();
+            }
             "edit.undo" | "edit.redo" => {
                 let redo = action_id == "edit.redo";
                 self.undo_redo_active(redo, cx);
@@ -4215,6 +5033,8 @@ impl RustIde {
                 self.minimap_open = !self.minimap_open;
                 cx.notify();
             }
+            "view.split" => self.toggle_split(cx),
+            "view.terminal" => self.toggle_terminal_panel(cx),
             "view.status_bar" => {
                 self.status_bar_open = !self.status_bar_open;
                 cx.notify();
@@ -4245,6 +5065,7 @@ impl RustIde {
                 cx.notify();
             }
             "goto.bracket" => self.jump_to_matching_bracket(cx),
+            "goto.symbol" => self.open_goto_symbol(cx),
             "tools.palette" => {
                 self.choose_modal(Modal::Commands);
                 cx.notify();
@@ -4335,6 +5156,9 @@ const KEYBOARD_SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+G", "shortcut.goto_line"),
     ("Ctrl+M", "shortcut.matching_bracket"),
     ("Ctrl+Shift+P", "shortcut.command_palette"),
+    ("Ctrl+R", "shortcut.goto_symbol"),
+    ("Ctrl+\\", "shortcut.split_view"),
+    ("Ctrl+`", "shortcut.terminal"),
     ("Ctrl+.", "shortcut.quick_fix"),
     ("F2", "shortcut.rename"),
     ("Ctrl+Shift+D", "shortcut.duplicate_line"),
@@ -4353,6 +5177,12 @@ fn command_version(program: &Path, args: &[&str]) -> Option<String> {
         .ok()?;
     let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if text.is_empty() { None } else { Some(text) }
+}
+
+impl Drop for RustIde {
+    fn drop(&mut self) {
+        self.save_session_now();
+    }
 }
 
 impl Render for RustIde {
@@ -5092,6 +5922,7 @@ fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
             .to_string();
         let dirty = tab.buffer.is_modified();
         let active = ide.active == Some(index);
+        let secondary = ide.split_view && ide.split_tab == Some(index);
         let tab_path = tab.path.clone();
         let mut item = div()
             .id(format!("top-tab-{index}"))
@@ -5104,16 +5935,25 @@ fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
             .border_t_1()
             .border_color(if active { rgb(0x4b5263) } else { rgb(0x21252b) })
             .text_size(px(12.))
-            .text_color(if active { rgb(0xd7dae0) } else { rgb(0x9da5b4) })
+            .text_color(if active {
+                rgb(0xd7dae0)
+            } else if secondary {
+                rgb(0x61afef)
+            } else {
+                rgb(0x9da5b4)
+            })
             .child(if dirty { format!("{name} •") } else { name })
             .on_click(cx.listener(move |ide, _, _, cx| {
-                if let Some(index) = ide.tabs.iter().position(|tab| tab.path == tab_path) {
-                    if ide.active != Some(index) {
-                        ide.cancel_lsp_request(LspRequestKind::Hover);
-                        ide.cancel_lsp_request(LspRequestKind::Completion);
-                        ide.cancel_lsp_request(LspRequestKind::InlayHints);
-                        ide.hover_generation = ide.hover_generation.wrapping_add(1);
-                        ide.inlay_generation = ide.inlay_generation.wrapping_add(1);
+                if let Some(index) = ide.tabs.iter().position(|tab| tab.path == tab_path)
+                    && ide.active != Some(index)
+                {
+                    ide.cancel_lsp_request(LspRequestKind::Hover);
+                    ide.cancel_lsp_request(LspRequestKind::Completion);
+                    ide.cancel_lsp_request(LspRequestKind::InlayHints);
+                    ide.hover_generation = ide.hover_generation.wrapping_add(1);
+                    ide.inlay_generation = ide.inlay_generation.wrapping_add(1);
+                    if ide.split_view && ide.split_active {
+                        ide.split_tab = ide.active;
                     }
                     ide.active = Some(index);
                 }
@@ -5316,7 +6156,11 @@ fn toolbar_icon(name: &str) -> impl IntoElement {
         .flex_shrink_0()
 }
 
-fn bottom_panel(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
+fn bottom_panel(
+    ide: &mut RustIde,
+    window: &mut Window,
+    cx: &mut Context<RustIde>,
+) -> impl IntoElement {
     if !ide.panel_open {
         return div().h(px(0.)).into_any_element();
     }
@@ -5345,6 +6189,7 @@ fn bottom_panel(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElemen
                             MouseButton::Left,
                             cx.listener(|ide, _, _, cx| {
                                 ide.panel_tab = PanelTab::Output;
+                                ide.terminal_focused = false;
                                 cx.notify();
                             }),
                         ),
@@ -5357,6 +6202,7 @@ fn bottom_panel(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElemen
                             MouseButton::Left,
                             cx.listener(|ide, _, _, cx| {
                                 ide.panel_tab = PanelTab::Problems;
+                                ide.terminal_focused = false;
                                 cx.notify();
                             }),
                         ),
@@ -5369,7 +6215,20 @@ fn bottom_panel(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElemen
                             MouseButton::Left,
                             cx.listener(|ide, _, _, cx| {
                                 ide.panel_tab = PanelTab::Debug;
+                                ide.terminal_focused = false;
                                 cx.notify();
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .cursor_pointer()
+                        .child(ide.i18n.t("panel.terminal").to_owned())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|ide, _, window, cx| {
+                                ide.open_terminal(cx);
+                                window.focus(&ide.focus_handle, cx);
                             }),
                         ),
                 )
@@ -5384,12 +6243,53 @@ fn bottom_panel(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElemen
                             MouseButton::Left,
                             cx.listener(|ide, _, _, cx| {
                                 ide.panel_open = false;
+                                ide.terminal_focused = false;
                                 cx.notify();
                             }),
                         ),
                 ),
         );
+    if ide.panel_tab == PanelTab::Terminal {
+        let viewport = window.viewport_size();
+        let cols = ((f32::from(viewport.width) - 330.0) / 8.0).max(20.0) as u16;
+        let rows = (((150.0_f32 - 28.0) / 16.0).max(4.0)) as u16;
+        ide.resize_terminal(cols, rows);
+        let mut output = div()
+            .id("terminal-output")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .px_3()
+            .py_1()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x1b1f24))
+            .font_family("DejaVu Sans Mono")
+            .text_xs()
+            .text_color(rgb(0xd7dae0))
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ide, _, window, cx| {
+                    ide.terminal_focused = true;
+                    window.focus(&ide.focus_handle, cx);
+                    cx.notify();
+                }),
+            );
+        let lines = ide
+            .terminal_output
+            .lines()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>();
+        for line in lines.into_iter().rev() {
+            output = output.child(div().whitespace_nowrap().child(line.to_owned()));
+        }
+        panel = panel.child(output);
+        return panel.into_any_element();
+    }
     if ide.panel_tab == PanelTab::Problems {
+        ide.terminal_focused = false;
         for problem in &ide.problems {
             let problem = problem.clone();
             let (label, tip) = problem_label(&ide.i18n, &problem);
@@ -5419,6 +6319,7 @@ fn bottom_panel(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElemen
         return panel.into_any_element();
     }
     if ide.panel_tab == PanelTab::Debug {
+        ide.terminal_focused = false;
         panel = panel.child(div().px_3().text_xs().child(ide.debug_status.clone()));
         for frame in &ide.debug_stack {
             panel = panel.child(div().px_3().text_xs().child(frame.clone()));
@@ -5520,6 +6421,7 @@ fn modal_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoEleme
         Modal::Search => format!("{}: {}", ide.i18n.t("modal.search"), ide.query),
         Modal::Replace => format!("{}: {}", ide.i18n.t("modal.replace"), ide.query),
         Modal::Commands => format!("{}: {}", ide.i18n.t("modal.commands"), ide.query),
+        Modal::GotoSymbol => format!("{}: {}", ide.i18n.t("modal.goto_symbol"), ide.query),
         Modal::GotoLine => format!("{}: {}", ide.i18n.t("modal.goto_line"), ide.query),
         Modal::Status => ide.i18n.t("modal.status").to_owned(),
         Modal::Shortcuts => ide.i18n.t("modal.shortcuts").to_owned(),
@@ -5569,29 +6471,71 @@ fn modal_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoEleme
     } else if modal == Modal::Commands {
         let matching = COMMANDS
             .iter()
-            .filter(|command| {
-                fuzzy_match(ide.i18n.t(command), &query) || fuzzy_match(command, &query)
-            })
+            .filter(|command| palette_matches(command, &query))
             .enumerate()
             .collect::<Vec<_>>();
         for (index, command) in matching {
-            let translation = ide.i18n.t(command).to_owned();
+            let label = ide.i18n.t(command).to_owned();
+            let shortcut = command_shortcut(command).to_owned();
             panel = panel.child(
                 div()
                     .px_3()
                     .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_3()
                     .text_sm()
                     .bg(if index == ide.command_index {
                         rgb(0x3e4451)
                     } else {
                         rgb(0x1e2228)
                     })
-                    .child(translation)
+                    .child(div().flex_1().child(label))
+                    .child(div().text_xs().text_color(rgb(0x7f8793)).child(shortcut))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |ide, _, window, cx| {
+                            ide.command_index = index;
+                            ide.execute_palette_command(window, cx);
+                        }),
+                    ),
+            );
+        }
+    } else if modal == Modal::GotoSymbol {
+        let matching = ide
+            .symbols
+            .iter()
+            .filter(|symbol| symbol_matches(symbol, &query))
+            .take(50)
+            .cloned()
+            .collect::<Vec<_>>();
+        for (index, symbol) in matching.into_iter().enumerate() {
+            let display = format!("{}  {}", symbol.kind, symbol.name);
+            panel = panel.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .text_sm()
+                    .bg(if index == ide.command_index {
+                        rgb(0x3e4451)
+                    } else {
+                        rgb(0x1e2228)
+                    })
+                    .child(div().flex_1().child(display))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x7f8793))
+                            .child((symbol.line + 1).to_string()),
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |ide, _, _, cx| {
                             ide.command_index = index;
-                            ide.execute_palette_command(cx);
+                            ide.open_symbol_selection(cx);
                         }),
                     ),
             );
@@ -5653,6 +6597,56 @@ fn fuzzy_match(candidate: &str, query: &str) -> bool {
     query
         .chars()
         .all(|wanted| chars.by_ref().any(|got| got == wanted))
+}
+
+fn symbol_matches(symbol: &SymbolItem, query: &str) -> bool {
+    fuzzy_match(&symbol.name, query) || fuzzy_match(&symbol.kind, query)
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut output = String::new();
+    let mut chars = input.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some('(' | ')') => {
+                    chars.next();
+                    chars.next();
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if character == '\r' {
+            continue;
+        } else if character == '\n' || character == '\t' || !character.is_control() {
+            output.push(character);
+        }
+    }
+    output
 }
 
 fn string_path_prefix(prefix: &str) -> Option<(usize, String)> {
@@ -6216,6 +7210,20 @@ fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
                 Some(ide.minimap_open),
             ),
             menu_entry(
+                t("view.split"),
+                "Ctrl+\\",
+                "view.split",
+                ide.tabs.len() > 1,
+                Some(ide.split_view),
+            ),
+            menu_entry(
+                t("view.terminal"),
+                "Ctrl+`",
+                "view.terminal",
+                true,
+                Some(ide.panel_open && ide.panel_tab == PanelTab::Terminal),
+            ),
+            menu_entry(
                 t("view.status_bar"),
                 "",
                 "view.status_bar",
@@ -6256,6 +7264,13 @@ fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
                 None,
             ),
             menu_entry(t("goto.line"), "Ctrl+G", "goto.line", true, None),
+            menu_entry(
+                t("goto.symbol"),
+                "Ctrl+R",
+                "goto.symbol",
+                ide.active_document().is_some(),
+                None,
+            ),
             menu_entry(
                 t("goto.bracket"),
                 "Ctrl+M",
@@ -6509,8 +7524,9 @@ fn menu_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
             .child(toolbar_icon("close"))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|_, _, window, cx| {
+                cx.listener(|ide, _, window, cx| {
                     cx.stop_propagation();
+                    ide.save_session_now();
                     window.remove_window();
                 }),
             ),
@@ -6681,7 +7697,7 @@ fn main_area(
         body = body.child(explorer(ide, cx));
     }
     layout = layout.child(body.child(editor_area(ide, window, cx)));
-    layout = layout.child(bottom_panel(ide, cx));
+    layout = layout.child(bottom_panel(ide, window, cx));
     if ide.status_bar_open {
         layout = layout.child(status_bar(ide, cx));
     }
@@ -6859,6 +7875,7 @@ fn editor_area(
     let mut area = div()
         .relative()
         .flex_1()
+        .min_w(px(0.))
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -6869,6 +7886,91 @@ fn editor_area(
             cx.listener(|ide, _, window, cx| window.focus(&ide.focus_handle, cx)),
         )
         .on_key_down(cx.listener(|ide, event, window, cx| ide.handle_key(event, window, cx)));
+    if ide.split_view {
+        let left_tab = if ide.split_active {
+            ide.split_tab
+        } else {
+            ide.active
+        };
+        let right_tab = if ide.split_active {
+            ide.active
+        } else {
+            ide.split_tab
+        };
+        let left_scroll = ide.editor_scroll.clone();
+        let right_scroll = ide.split_scroll.clone();
+        let left = editor_pane(
+            ide,
+            window,
+            left_tab,
+            left_scroll,
+            false,
+            !ide.split_active,
+            cx,
+        );
+        let right = editor_pane(
+            ide,
+            window,
+            right_tab,
+            right_scroll,
+            true,
+            ide.split_active,
+            cx,
+        );
+        area = area.child(
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .overflow_hidden()
+                .child(left)
+                .child(div().w(px(1.)).h_full().bg(rgb(0x181a1f)))
+                .child(right),
+        );
+    } else {
+        let tab = ide.active;
+        let scroll = ide.editor_scroll.clone();
+        area = area.child(editor_pane(ide, window, tab, scroll, false, true, cx));
+    }
+    area.child(hover_popup(ide, window))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn editor_pane(
+    ide: &mut RustIde,
+    window: &mut Window,
+    tab_index: Option<usize>,
+    scroll: UniformListScrollHandle,
+    pane_right: bool,
+    focused: bool,
+    cx: &mut Context<RustIde>,
+) -> gpui::AnyElement {
+    let mut area = div()
+        .relative()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(rgb(0x282c34))
+        .border_1()
+        .border_color(if focused && ide.split_view {
+            rgb(0x4b5263)
+        } else {
+            rgb(0x282c34)
+        })
+        .track_focus(&ide.focus_handle)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |ide, _, window, cx| {
+                window.focus(&ide.focus_handle, cx);
+                ide.terminal_focused = false;
+                if ide.split_view {
+                    ide.focus_pane(pane_right, cx);
+                }
+            }),
+        )
+        .on_key_down(cx.listener(|ide, event, window, cx| ide.handle_key(event, window, cx)));
     let tab_bar = div()
         .h(px(1.))
         .flex()
@@ -6877,16 +7979,19 @@ fn editor_area(
         .border_b_1()
         .border_color(rgb(0x181a1f));
     area = area.child(tab_bar);
-    let active_binary = ide.active_document().filter(|tab| tab.binary).map(|tab| {
-        (
-            ide.i18n.t("binary.preview_unavailable").to_owned(),
-            tab.path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-        )
-    });
+    let active_binary = tab_index
+        .and_then(|index| ide.tabs.get(index))
+        .filter(|tab| tab.binary)
+        .map(|tab| {
+            (
+                ide.i18n.t("binary.preview_unavailable").to_owned(),
+                tab.path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        });
     if let Some((message, file_name)) = active_binary {
         area = area.child(
             div()
@@ -6900,11 +8005,11 @@ fn editor_area(
                 .child(div().text_size(px(14.)).child(message))
                 .child(div().text_xs().text_color(rgb(0x636d83)).child(file_name)),
         );
-    } else if ide.active_document().is_some() {
+    } else if tab_index.is_some_and(|index| ide.tabs.get(index).is_some()) {
         let (fold_ranges, folded_lines, hidden, total_lines) = {
-            let tab = ide
-                .active_document_mut()
-                .expect("active document checked above");
+            let tab = tab_index
+                .and_then(|index| ide.tabs.get_mut(index))
+                .expect("pane document checked above");
             tab.ensure_fold_ranges();
             let total_lines = tab.buffer.line_count();
             let fold_ranges = tab.fold_ranges.clone();
@@ -6916,15 +8021,23 @@ fn editor_area(
         let list_hidden = hidden.clone();
         let list_fold_ranges = fold_ranges.clone();
         let list_folded = folded_lines.clone();
+        let list_id = if pane_right {
+            "editor-scroll-right"
+        } else {
+            "editor-scroll-left"
+        };
         let editor = uniform_list(
-            "editor-scroll",
+            list_id,
             visible_count,
             cx.processor(move |ide, range: Range<usize>, window, cx| {
+                let Some(tab_index) = tab_index else {
+                    return Vec::new();
+                };
                 let start_visible = range.start;
                 let end_visible = range.end.saturating_sub(1).max(start_visible);
                 let start_actual = visible_to_actual_line(start_visible, &list_hidden);
                 let end_actual = visible_to_actual_line(end_visible, &list_hidden);
-                if let Some(tab) = ide.active_document() {
+                if let Some(tab) = ide.tabs.get(tab_index) {
                     let last_line = tab.buffer.line_count().saturating_sub(1);
                     let start_line = start_actual.min(last_line) as u32;
                     let end_line = end_actual.min(last_line) as u32;
@@ -6940,7 +8053,7 @@ fn editor_area(
                         cx,
                     );
                 }
-                let Some(tab) = ide.active_document() else {
+                let Some(tab) = ide.tabs.get(tab_index) else {
                     return Vec::new();
                 };
                 let active_path = tab.path.clone();
@@ -7077,8 +8190,12 @@ fn editor_area(
                     hint.hash(&mut annotation_hasher);
                     color.hash(&mut annotation_hasher);
                 }
-                let spans = ide.visible_syntax_spans(start_actual..end_actual.saturating_add(1));
-                let Some(tab) = ide.active_document() else {
+                let spans = ide
+                    .tabs
+                    .get_mut(tab_index)
+                    .map(|tab| tab.highlight_spans(start_actual..end_actual.saturating_add(1)))
+                    .unwrap_or_default();
+                let Some(tab) = ide.tabs.get(tab_index) else {
                     return Vec::new();
                 };
                 let rope = tab.buffer.text();
@@ -7223,11 +8340,11 @@ fn editor_area(
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |ide, event, _, cx| {
-                                ide.click_line(line_index, event, cx)
+                                ide.click_line(tab_index, line_index, event, cx)
                             }),
                         )
                         .on_mouse_move(cx.listener(move |ide, event, _, cx| {
-                            ide.drag_line(line_index, event, cx)
+                            ide.drag_line(tab_index, line_index, event, cx)
                         }))
                         .on_mouse_up(MouseButton::Left, cx.listener(RustIde::end_selection))
                         .on_mouse_up_out(MouseButton::Left, cx.listener(RustIde::end_selection))
@@ -7245,7 +8362,10 @@ fn editor_area(
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |ide, _, _, cx| {
-                                        ide.toggle_fold(line_index, cx);
+                                        if ide.split_view {
+                                            ide.focus_pane(pane_right, cx);
+                                        }
+                                        ide.toggle_fold(tab_index, line_index, cx);
                                         cx.stop_propagation();
                                     }),
                                 ),
@@ -7299,7 +8419,7 @@ fn editor_area(
                 rows
             }),
         )
-        .track_scroll(&ide.editor_scroll)
+        .track_scroll(&scroll)
         .flex_1()
         .min_w(px(0.));
         let mut content_row = div()
@@ -7308,8 +8428,16 @@ fn editor_area(
             .flex()
             .overflow_hidden()
             .child(editor);
-        if ide.minimap_open {
-            content_row = content_row.child(minimap(ide, window, &hidden, cx));
+        if ide.minimap_open && focused {
+            content_row = content_row.child(minimap(
+                ide,
+                window,
+                tab_index.expect("pane document checked above"),
+                &scroll,
+                pane_right,
+                &hidden,
+                cx,
+            ));
         }
         area = area.child(content_row);
     } else {
@@ -7324,16 +8452,20 @@ fn editor_area(
         );
     }
     area = area.child(hover_popup(ide, window));
-    area
+    area.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn minimap(
     ide: &RustIde,
     window: &Window,
+    tab_index: usize,
+    scroll: &UniformListScrollHandle,
+    pane_right: bool,
     hidden: &[Range<usize>],
     cx: &mut Context<RustIde>,
-) -> impl IntoElement {
-    let Some(tab) = ide.active_document() else {
+) -> gpui::AnyElement {
+    let Some(tab) = ide.tabs.get(tab_index) else {
         return div().into_any_element();
     };
     let total_lines = tab.buffer.line_count().max(1);
@@ -7356,7 +8488,7 @@ fn minimap(
     let max_rows = ((editor_height / 2.0).floor() as usize).clamp(1, 320);
     let row_count = total_lines.min(max_rows).max(1);
     let line_height = (ide.font_size * 1.7).round();
-    let scroll_y = f32::from(ide.editor_scroll.0.borrow().base_handle.offset().y);
+    let scroll_y = f32::from(scroll.0.borrow().base_handle.offset().y);
     let top_visible_index = ((-scroll_y) / line_height).max(0.0).floor() as usize;
     let visible_line_count = ((editor_height / line_height).ceil() as usize).max(1);
     let visible_total = if hidden.is_empty() {
@@ -7437,13 +8569,13 @@ fn minimap(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |ide, _, _, cx| {
-                        ide.minimap_navigate(map_line, cx);
+                        ide.minimap_navigate_in(tab_index, pane_right, map_line, cx);
                         cx.stop_propagation();
                     }),
                 )
                 .on_mouse_move(cx.listener(move |ide, event: &MouseMoveEvent, _, cx| {
                     if event.dragging() {
-                        ide.minimap_navigate(map_line, cx);
+                        ide.minimap_navigate_in(tab_index, pane_right, map_line, cx);
                     }
                 }))
                 .child(
@@ -7897,7 +9029,10 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                move |_, cx| cx.new(|cx| RustIde::new(root.clone(), toolchain.clone(), cx)),
+                move |_, cx| {
+                    let restore_session = std::env::args_os().len() <= 1;
+                    cx.new(|cx| RustIde::new(root.clone(), toolchain.clone(), restore_session, cx))
+                },
             )
             .detach_and_log_err(cx);
             cx.activate(true);
@@ -7907,13 +9042,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        COMMANDS, HoverBlock, HoverInline, HoverPopupGeometry, HoverPopupVertical,
-        apply_disk_text_edits, apply_text_edits, byte_offset_position, char_slice,
-        complete_project_paths, dependency_is_current, fuzzy_match, hover_popup_placement,
-        lsp_position_to_char, parse_hover_inline, parse_hover_markdown, scan_workspace,
-        search_workspace, selected_bin, split_hover_tokens, string_path_prefix,
+        COMMANDS, HoverBlock, HoverInline, HoverPopupGeometry, HoverPopupVertical, SessionData,
+        SessionTab, SymbolItem, apply_disk_text_edits, apply_text_edits, byte_offset_position,
+        char_slice, command_shortcut, complete_project_paths, dependency_is_current, fuzzy_match,
+        hover_popup_placement, load_session_from, lsp_position_to_char, palette_matches,
+        parse_hover_inline, parse_hover_markdown, save_session_to, scan_workspace,
+        search_workspace, selected_bin, split_hover_tokens, string_path_prefix, strip_ansi,
+        symbol_matches,
     };
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, atomic::AtomicBool};
 
     #[test]
@@ -8127,13 +9264,112 @@ mod tests {
     }
 
     #[test]
-    fn command_palette_filters_existing_actions() {
+    fn command_palette_filters_actions_and_shortcuts_fuzzily() {
         let matches = COMMANDS
             .iter()
-            .filter(|command| fuzzy_match(command, "fmt"))
+            .filter(|command| palette_matches(command, "fmt"))
             .copied()
             .collect::<Vec<_>>();
-        assert_eq!(matches, vec!["Format: rustfmt"]);
+        assert!(matches.contains(&"Format: rustfmt"));
+        assert!(matches.contains(&"Edit: Format Document"));
+        let shortcuts = COMMANDS
+            .iter()
+            .filter(|command| palette_matches(command, "ctrl+shift+d"))
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(shortcuts, vec!["Edit: Duplicate Line"]);
+        assert_eq!(command_shortcut("Edit: Rename Symbol"), "F2");
+    }
+
+    #[test]
+    fn goto_symbol_filters_by_name_and_kind() {
+        let symbols = vec![
+            SymbolItem {
+                name: "load_config".to_owned(),
+                kind: "fn".to_owned(),
+                line: 10,
+            },
+            SymbolItem {
+                name: "Config".to_owned(),
+                kind: "struct".to_owned(),
+                line: 2,
+            },
+            SymbolItem {
+                name: "save_session".to_owned(),
+                kind: "fn".to_owned(),
+                line: 20,
+            },
+        ];
+        let by_name = symbols
+            .iter()
+            .filter(|symbol| symbol_matches(symbol, "ldcfg"))
+            .map(|symbol| symbol.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(by_name, vec!["load_config"]);
+        let by_kind = symbols
+            .iter()
+            .filter(|symbol| symbol_matches(symbol, "struct"))
+            .map(|symbol| symbol.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(by_kind, vec!["Config"]);
+        assert!(
+            symbols
+                .iter()
+                .filter(|symbol| symbol_matches(symbol, "ss"))
+                .count()
+                >= 1
+        );
+    }
+
+    #[test]
+    fn session_round_trip_preserves_tabs_drafts_cursors_and_split() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is after Unix epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("rstx-session-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create session dir");
+        let path = dir.join("session.json");
+        let session = SessionData {
+            tabs: vec![
+                SessionTab {
+                    path: PathBuf::from("/workspace/src/main.rs"),
+                    draft: Some("fn draft() {}\n".to_owned()),
+                    cursors: vec![0, 5, 12],
+                    primary_cursor: 5,
+                },
+                SessionTab {
+                    path: PathBuf::from("/workspace/src/lib.rs"),
+                    draft: None,
+                    cursors: vec![3],
+                    primary_cursor: 3,
+                },
+            ],
+            active: Some(1),
+            split_view: true,
+            split_active: true,
+            split_tab: Some(0),
+            scroll_line: 42,
+            split_scroll_line: 7,
+        };
+        save_session_to(&path, &session).expect("save session");
+        let loaded = load_session_from(&path).expect("load session");
+        assert_eq!(loaded, session);
+        assert_eq!(loaded.tabs[0].draft.as_deref(), Some("fn draft() {}\n"));
+        assert_eq!(loaded.tabs[0].cursors, vec![0, 5, 12]);
+        assert!(loaded.split_view && loaded.split_active);
+        assert_eq!(loaded.scroll_line, 42);
+        assert!(load_session_from(&dir.join("missing.json")).is_none());
+        std::fs::remove_dir_all(&dir).expect("remove session dir");
+    }
+
+    #[test]
+    fn ansi_escape_stripping_keeps_plain_terminal_text() {
+        assert_eq!(
+            strip_ansi("\x1b[31mred\x1b[0m\r\nnext\x1b]0;title\x07\x1b[1;32mok"),
+            "red\nnextok"
+        );
+        assert_eq!(strip_ansi("\x1b(Bplain"), "plain");
     }
 
     #[test]
