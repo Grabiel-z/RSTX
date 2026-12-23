@@ -55,6 +55,38 @@ impl Preferences {
     }
 }
 
+/// Debug launch configuration persisted under `[debug]` in `config.toml`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct DebugConfig {
+    pub(crate) package: String,
+    pub(crate) binary: String,
+    pub(crate) program_args: String,
+    pub(crate) cargo_args: String,
+    pub(crate) cwd: String,
+    /// `KEY=VALUE` entries separated by `;` or newlines.
+    pub(crate) env: String,
+    pub(crate) inherit_env: bool,
+    pub(crate) stop_on_entry: bool,
+    pub(crate) profile: String,
+}
+
+impl Default for DebugConfig {
+    fn default() -> Self {
+        Self {
+            package: String::new(),
+            binary: String::new(),
+            program_args: String::new(),
+            cargo_args: String::new(),
+            cwd: String::new(),
+            env: String::new(),
+            inherit_env: true,
+            stop_on_entry: false,
+            profile: "dev".to_owned(),
+        }
+    }
+}
+
 /// Single source of truth for user preferences (`~/.config/rstx/config.toml`).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -69,6 +101,7 @@ pub(crate) struct Config {
     pub(crate) word_wrap: bool,
     pub(crate) inlay_hints: bool,
     pub(crate) save_all_on_build: bool,
+    pub(crate) debug: DebugConfig,
 }
 
 impl Default for Config {
@@ -84,6 +117,7 @@ impl Default for Config {
             word_wrap: false,
             inlay_hints: true,
             save_all_on_build: true,
+            debug: DebugConfig::default(),
         }
     }
 }
@@ -101,6 +135,10 @@ impl Config {
         self.tab_size = self.tab_size.clamp(1, 16);
         if self.theme.trim().is_empty() {
             self.theme = Config::default().theme;
+        }
+        self.debug.profile = self.debug.profile.trim().to_ascii_lowercase();
+        if !matches!(self.debug.profile.as_str(), "dev" | "debug" | "release") {
+            self.debug.profile = "dev".to_owned();
         }
         self
     }
@@ -164,6 +202,7 @@ impl RustIde {
             word_wrap: self.preferences.word_wrap,
             inlay_hints: self.preferences.inlay_hints_enabled,
             save_all_on_build: self.preferences.save_all_on_build,
+            debug: self.preferences.debug_config.clone(),
         }
     }
 
@@ -185,6 +224,7 @@ impl RustIde {
         self.preferences.minimap_open = config.show_minimap;
         self.preferences.inlay_hints_enabled = config.inlay_hints;
         self.preferences.save_all_on_build = config.save_all_on_build;
+        self.preferences.debug_config = config.debug;
         if !self.active_safe_mode() {
             self.preferences.word_wrap = config.word_wrap;
         }

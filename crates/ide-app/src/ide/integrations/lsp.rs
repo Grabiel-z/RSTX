@@ -312,7 +312,7 @@ impl RustIde {
                             ide.start_debug_actor(debugger.clone(), cx);
                         }
                         ide.build.tool_status = "RA: Ready · LLDB: Ready".to_owned();
-                        ide.debugger.debug_status = "LLDB: Ready".to_owned();
+                        ide.debugger.status_message = Some("LLDB: Ready".to_owned());
                         ide.build.tool_error = false;
                     }
                     Err(error) => {

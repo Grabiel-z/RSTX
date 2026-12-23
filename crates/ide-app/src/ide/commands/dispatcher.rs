@@ -201,13 +201,16 @@ impl RustIde {
             IdeCommand::DebugStepOver => self.run_debug_step(DebugButton::Next, cx),
             IdeCommand::DebugStepInto => self.run_debug_step(DebugButton::StepIn, cx),
             IdeCommand::DebugStepOut => self.run_debug_step(DebugButton::StepOut, cx),
-            IdeCommand::DebugStop => {
-                self.debug_command(DebugCommand::Stop, cx);
-                self.debugger.debug_status = "Debugger stopped".to_owned();
-                self.debugger.execution_location = None;
-                self.debugger.debug_stack.clear();
-                self.debugger.debug_variables.clear();
-            }
+            IdeCommand::DebugPause => self.run_debug_step(DebugButton::Pause, cx),
+            IdeCommand::DebugRestart => self.restart_debug(cx),
+            IdeCommand::DebugToggleBreakpoint => self.toggle_breakpoint_at_cursor(cx),
+            IdeCommand::DebugStop => self.stop_debug(cx),
+            IdeCommand::GitOpenSourceControl => self.open_source_control(cx),
+            IdeCommand::GitRefresh => self.request_git_refresh(true, cx),
+            IdeCommand::GitStageAll => self.git_stage_all(cx),
+            IdeCommand::GitUnstageAll => self.git_unstage_all(cx),
+            IdeCommand::GitCommit => self.git_commit(cx),
+            IdeCommand::GitCreateBranch => self.git_create_branch(cx),
             IdeCommand::OpenSettings => self.open_settings(cx),
             IdeCommand::OpenConfigToml => self.open_config(cx),
             IdeCommand::ToggleFormatOnSave => {

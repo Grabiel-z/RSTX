@@ -14,7 +14,7 @@ No es un editor de código multipropósito ni busca convertirse en un clon de VS
 - **Fase 1 — Rust Intelligence:** completada.
 - **Fase 2 — Cargo Center & Test Explorer:** implementada y publicada en `main`.
 - **Fase 3 — Rust Workspace Inspector:** implementada y publicada en `main`.
-- **Fase actual:** Fases 0–3 cerradas; la Fase 4 está planificada.
+- **Fase actual:** Fases 0–4 implementadas; Fase 5 planificada.
 - **CI:** GitHub Actions ejecuta formato, pruebas, Clippy y build release en cada push a `main`. No hay todavía tags ni releases publicadas.
 
 ## Características actuales
@@ -85,9 +85,10 @@ Limitaciones conocidas del inspector:
 ### Herramientas integradas
 
 - Terminal.
-- Git Gutter.
-- Integración con Git.
-- Depuración mediante CodeLLDB.
+- Git Gutter y blame.
+- Panel Source Control: estado real del índice y del árbol de trabajo, stage/unstage por archivo y global, diff staged/unstaged/commit, descartar con confirmación, commit solo de cambios preparados, ramas y checkout seguro, historial paginado y detalle de commit.
+- Depuración profesional mediante CodeLLDB: configuraciones de lanzamiento, breakpoints condicionales/hit/log con estado verificado, control de ejecución, threads, call stack, variables jerárquicas, watches y consola de depuración.
+
 
 ## Roadmap
 
@@ -97,11 +98,11 @@ Limitaciones conocidas del inspector:
 | 1 | Rust Intelligence | Completada |
 | 2 | Cargo Center & Test Explorer | Implementada |
 | 3 | Rust Workspace Inspector | Implementada |
-| 4 | Professional Debugging & Git | Planificada |
+| 4 | Professional Debugging & Git | Implementada |
 | 5 | Developer Experience | Planificada |
 | 6 | Performance, Distribution & Accessibility | Planificada |
 
-- **Fase 4 — Professional Debugging & Git:** ampliar las capacidades del depurador y la gestión integrada de Git.
+- **Fase 4 — Professional Debugging & Git:** implementada. Depuración profesional mediante CodeLLDB y panel Source Control local.
 - **Fase 5 — Developer Experience:** mejorar temas, minimap, atajos, gestión de proyectos y experiencia de uso.
 - **Fase 6 — Performance, Distribution & Accessibility:** optimización, distribución, accesibilidad, pruebas prolongadas y preparación de versiones.
 

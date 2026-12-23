@@ -12,6 +12,7 @@ pub(crate) struct PreferencesState {
     pub(crate) inlay_hints_enabled: bool,
     pub(crate) minimap_open: bool,
     pub(crate) word_wrap: bool,
+    pub(crate) debug_config: DebugConfig,
     pub(crate) i18n: I18n,
 }
 
@@ -31,6 +32,7 @@ impl PreferencesState {
             inlay_hints_enabled: config.inlay_hints,
             minimap_open: config.show_minimap,
             word_wrap: config.word_wrap,
+            debug_config: config.debug,
             i18n: I18n::new(config.language),
         }
     }

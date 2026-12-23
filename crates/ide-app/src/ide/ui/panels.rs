@@ -112,20 +112,14 @@ pub(crate) fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl Into
         "run",
         CargoAction::Run,
     ))
+    .child(debug_button(ide, cx, "toolbar.debug", DebugButton::Start))
     .child(debug_button(
         ide,
         cx,
-        if ide.debugger.debug_status == "Debugging" {
-            "toolbar.continue"
-        } else {
-            "toolbar.debug"
-        },
-        if ide.debugger.debug_status == "Debugging" {
-            DebugButton::Continue
-        } else {
-            DebugButton::Start
-        },
+        "toolbar.continue",
+        DebugButton::Continue,
     ))
+    .child(debug_button(ide, cx, "toolbar.pause", DebugButton::Pause))
     .child(cargo_button(
         ide,
         cx,
@@ -143,6 +137,12 @@ pub(crate) fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl Into
     .child(debug_button(ide, cx, "toolbar.over", DebugButton::Next))
     .child(debug_button(ide, cx, "toolbar.into", DebugButton::StepIn))
     .child(debug_button(ide, cx, "toolbar.out", DebugButton::StepOut))
+    .child(debug_button(
+        ide,
+        cx,
+        "toolbar.restart",
+        DebugButton::Restart,
+    ))
     .child(debug_button(ide, cx, "toolbar.stop", DebugButton::Stop))
     .child(
         div()
@@ -235,6 +235,8 @@ pub(crate) fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl Into
 pub(crate) enum DebugButton {
     Start,
     Continue,
+    Pause,
+    Restart,
     Next,
     StepIn,
     StepOut,
@@ -247,7 +249,16 @@ pub(crate) fn debug_button(
     key: &'static str,
     action: DebugButton,
 ) -> gpui::AnyElement {
-    if !matches!(action, DebugButton::Start) && ide.debugger.debug_status != "Debugging" {
+    let lifecycle = ide.debugger.lifecycle;
+    let available = match action {
+        DebugButton::Start => lifecycle.can_start(),
+        DebugButton::Continue => lifecycle.can_continue(),
+        DebugButton::Pause => lifecycle.can_pause(),
+        DebugButton::Restart => lifecycle.can_restart(),
+        DebugButton::Next | DebugButton::StepIn | DebugButton::StepOut => lifecycle.can_step(),
+        DebugButton::Stop => lifecycle.can_stop(),
+    };
+    if !available {
         return div().into_any_element();
     }
     let label = ide.preferences.i18n.t(key).to_owned();
@@ -266,6 +277,8 @@ pub(crate) fn debug_button(
             let command = match action {
                 DebugButton::Start => IdeCommand::DebugStart,
                 DebugButton::Continue => IdeCommand::DebugContinue,
+                DebugButton::Pause => IdeCommand::DebugPause,
+                DebugButton::Restart => IdeCommand::DebugRestart,
                 DebugButton::Next => IdeCommand::DebugStepOver,
                 DebugButton::StepIn => IdeCommand::DebugStepInto,
                 DebugButton::StepOut => IdeCommand::DebugStepOut,
@@ -419,14 +432,48 @@ pub(crate) fn bottom_panel(
                 )
                 .child(
                     div()
+                        .id("panel-tab-debug")
                         .cursor_pointer()
-                        .child(ide.preferences.i18n.t("panel.debug").to_owned())
+                        .text_color(
+                            if matches!(
+                                ide.debugger.lifecycle,
+                                DebugLifecycle::Building
+                                    | DebugLifecycle::Starting
+                                    | DebugLifecycle::Running
+                                    | DebugLifecycle::Stopped
+                            ) {
+                                rgb(0xe5c07b)
+                            } else {
+                                rgb(0x9da5b4)
+                            },
+                        )
+                        .child(format!(
+                            "{}{}",
+                            if ide.debugger.lifecycle.is_active() {
+                                "● "
+                            } else {
+                                ""
+                            },
+                            ide.preferences.i18n.t("panel.debug")
+                        ))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|ide, _, _, cx| {
                                 ide.ui.panel_tab = PanelTab::Debug;
                                 ide.terminal.focused = false;
                                 cx.notify();
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("panel-tab-source-control")
+                        .cursor_pointer()
+                        .child(ide.preferences.i18n.t("panel.source_control").to_owned())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|ide, _, _, cx| {
+                                ide.open_source_control(cx);
                             }),
                         ),
                 )
@@ -472,6 +519,14 @@ pub(crate) fn bottom_panel(
     if ide.ui.panel_tab == PanelTab::TestExplorer {
         ide.terminal.focused = false;
         panel = panel.child(test_explorer_body(ide, cx));
+        return panel.into_any_element();
+    }
+    if ide.ui.panel_tab == PanelTab::Debug {
+        panel = panel.child(debug_panel_body(ide, cx));
+        return panel.into_any_element();
+    }
+    if ide.ui.panel_tab == PanelTab::SourceControl {
+        panel = panel.child(source_control_body(ide, cx));
         return panel.into_any_element();
     }
     if ide.ui.panel_tab == PanelTab::Terminal {
@@ -580,22 +635,6 @@ pub(crate) fn bottom_panel(
         }
         return panel.into_any_element();
     }
-    if ide.ui.panel_tab == PanelTab::Debug {
-        ide.terminal.focused = false;
-        panel = panel.child(
-            div()
-                .px_3()
-                .text_xs()
-                .child(ide.debugger.debug_status.clone()),
-        );
-        for frame in &ide.debugger.debug_stack {
-            panel = panel.child(div().px_3().text_xs().child(frame.clone()));
-        }
-        for variable in &ide.debugger.debug_variables {
-            panel = panel.child(div().px_3().text_xs().child(variable.clone()));
-        }
-        return panel.into_any_element();
-    }
     let lines = if ide.build.problems.is_empty() {
         ide.build
             .cargo_output
@@ -622,30 +661,6 @@ pub(crate) fn bottom_panel(
     };
     for line in lines {
         panel = panel.child(div().px_3().text_xs().text_color(rgb(0xb8bec9)).child(line));
-    }
-    if !ide.debugger.debug_stack.is_empty() || !ide.debugger.debug_variables.is_empty() {
-        panel = panel.child(
-            div()
-                .px_3()
-                .pt_2()
-                .text_xs()
-                .text_color(rgb(0xc678dd))
-                .child(ide.preferences.i18n.t("panel.call_stack").to_owned()),
-        );
-        for frame in ide.debugger.debug_stack.iter().take(8) {
-            panel = panel.child(div().px_3().text_xs().child(frame.clone()));
-        }
-        panel = panel.child(
-            div()
-                .px_3()
-                .pt_2()
-                .text_xs()
-                .text_color(rgb(0xc678dd))
-                .child(ide.preferences.i18n.t("panel.local_variables").to_owned()),
-        );
-        for variable in ide.debugger.debug_variables.iter().take(24) {
-            panel = panel.child(div().px_3().text_xs().child(variable.clone()));
-        }
     }
     panel.into_any_element()
 }

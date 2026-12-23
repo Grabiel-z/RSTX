@@ -68,23 +68,94 @@ impl RustIde {
         if self.ui.modal.is_none()
             && let Some(input) = self.ui.panel_input
         {
+            let is_debug_or_git = matches!(
+                input,
+                PanelInput::GitCommitMessage
+                    | PanelInput::GitBranchName
+                    | PanelInput::DebugConsole
+                    | PanelInput::DebugWatchInput
+                    | PanelInput::DebugPackage
+                    | PanelInput::DebugBinary
+                    | PanelInput::DebugProgramArgs
+                    | PanelInput::DebugCargoArgs
+                    | PanelInput::DebugCwd
+                    | PanelInput::DebugEnv
+                    | PanelInput::BreakpointCondition
+                    | PanelInput::BreakpointHit
+                    | PanelInput::BreakpointLog
+            );
             if matches!(key, "escape" | "enter") {
+                if key == "enter" {
+                    match input {
+                        PanelInput::DebugConsole => {
+                            self.finish_debug_panel_input(input, cx);
+                            self.submit_debug_console(cx);
+                        }
+                        PanelInput::DebugWatchInput => {
+                            self.add_debug_watch(cx);
+                        }
+                        PanelInput::GitCommitMessage => {
+                            self.finish_git_panel_input(input, cx);
+                            self.git_commit(cx);
+                        }
+                        PanelInput::GitBranchName => {
+                            self.finish_git_panel_input(input, cx);
+                            self.git_create_branch(cx);
+                        }
+                        PanelInput::DebugPackage
+                        | PanelInput::DebugBinary
+                        | PanelInput::DebugProgramArgs
+                        | PanelInput::DebugCargoArgs
+                        | PanelInput::DebugCwd
+                        | PanelInput::DebugEnv
+                        | PanelInput::BreakpointCondition
+                        | PanelInput::BreakpointHit
+                        | PanelInput::BreakpointLog => {
+                            self.finish_debug_panel_input(input, cx);
+                        }
+                        _ => {}
+                    }
+                }
                 self.ui.panel_input = None;
                 cx.notify();
                 return;
             }
+            if is_debug_or_git && input == PanelInput::DebugConsole && matches!(key, "up" | "down")
+            {
+                if key == "up" {
+                    if let Some(entry) = self.debugger.history_previous() {
+                        self.debugger.console_input = entry;
+                    }
+                } else if let Some(entry) = self.debugger.history_next() {
+                    self.debugger.console_input = entry;
+                }
+                cx.notify();
+                return;
+            }
             if key == "backspace" {
-                match input {
-                    PanelInput::CargoArgs => {
-                        self.cargo_center.program_args.pop();
+                if is_debug_or_git {
+                    if matches!(
+                        input,
+                        PanelInput::GitCommitMessage | PanelInput::GitBranchName
+                    ) {
+                        self.git_panel_input_backspace(input);
+                    } else {
+                        self.debug_panel_input_backspace(input);
                     }
-                    PanelInput::TestFilter => {
-                        self.tests.discovery.query.pop();
-                    }
-                    PanelInput::InspectorSearch => {
-                        if let Some(query) = self.inspector.active_query_mut() {
-                            query.pop();
+                } else {
+                    match input {
+                        PanelInput::CargoArgs => {
+                            self.cargo_center.program_args.pop();
                         }
+                        PanelInput::TestFilter => {
+                            self.tests.discovery.query.pop();
+                        }
+                        PanelInput::InspectorSearch => {
+                            if let Some(query) = self.inspector.active_query_mut() {
+                                query.pop();
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 cx.notify();
@@ -96,13 +167,29 @@ impl RustIde {
                 && !character.is_empty()
                 && character.chars().all(|ch| !ch.is_control())
             {
-                match input {
-                    PanelInput::CargoArgs => self.cargo_center.program_args.push_str(character),
-                    PanelInput::TestFilter => self.tests.discovery.query.push_str(character),
-                    PanelInput::InspectorSearch => {
-                        if let Some(query) = self.inspector.active_query_mut() {
-                            query.push_str(character);
+                if is_debug_or_git {
+                    if matches!(
+                        input,
+                        PanelInput::GitCommitMessage | PanelInput::GitBranchName
+                    ) {
+                        for ch in character.chars() {
+                            self.git_panel_input_char(input, ch);
                         }
+                    } else {
+                        for ch in character.chars() {
+                            self.debug_panel_input_char(input, ch);
+                        }
+                    }
+                } else {
+                    match input {
+                        PanelInput::CargoArgs => self.cargo_center.program_args.push_str(character),
+                        PanelInput::TestFilter => self.tests.discovery.query.push_str(character),
+                        PanelInput::InspectorSearch => {
+                            if let Some(query) = self.inspector.active_query_mut() {
+                                query.push_str(character);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 cx.notify();

@@ -114,7 +114,7 @@ fn extract_codelldb_archive<R: Read + Seek>(
             };
             if entry.is_dir()
                 || relative.contains('\\')
-                || !["adapter/", "lldb/", "bin/"]
+                || !["adapter/", "lldb/", "bin/", "lang_support/"]
                     .iter()
                     .any(|prefix| relative.starts_with(prefix))
             {
@@ -144,6 +144,17 @@ fn extract_codelldb_archive<R: Read + Seek>(
             target
                 .sync_all()
                 .context("could not flush CodeLLDB asset")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let executable = entry.unix_mode().is_some_and(|mode| mode & 0o111 != 0)
+                    || path == Path::new(expected_adapter);
+                std::fs::set_permissions(
+                    &output,
+                    std::fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }),
+                )
+                .context("could not set CodeLLDB asset permissions")?;
+            }
             extracted += 1;
         }
         if extracted == 0 {
@@ -158,6 +169,10 @@ fn extract_codelldb_archive<R: Read + Seek>(
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&expected, std::fs::Permissions::from_mode(0o755))
                 .context("could not mark CodeLLDB executable")?;
+        }
+        if !staging.join("lang_support").is_dir() || !staging.join("lang_support/rust.py").is_file()
+        {
+            bail!("CodeLLDB release omitted Rust language support scripts");
         }
         Ok(())
     })();
@@ -236,6 +251,31 @@ fn extract_rust_analyzer<R: Read>(archive: R, binary_part: &Path) -> Result<()> 
     result
 }
 
+fn codelldb_install_complete(destination: &Path) -> bool {
+    if !destination.join("lang_support/rust.py").is_file() {
+        return false;
+    }
+    let server = destination.join(if cfg!(windows) {
+        "lldb/bin/lldb-server.exe"
+    } else {
+        "lldb/bin/lldb-server"
+    });
+    if !server.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(&server)
+            .map(|metadata| metadata.permissions().mode() & 0o111 == 0)
+            .unwrap_or(true)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn install_codelldb(directories: &DataDirectories) -> Result<PathBuf> {
     let destination = directories.bin.join("codelldb");
     let adapter = destination.join(if cfg!(windows) {
@@ -243,7 +283,7 @@ pub fn install_codelldb(directories: &DataDirectories) -> Result<PathBuf> {
     } else {
         "adapter/codelldb"
     });
-    if adapter.is_file() {
+    if adapter.is_file() && codelldb_install_complete(&destination) {
         return Ok(adapter);
     }
     let asset_name = codelldb_asset_name(std::env::consts::OS, std::env::consts::ARCH)?;
@@ -583,6 +623,18 @@ libc = "0.2"
             .start_file("extension/lldb/liblldb.so", options)
             .expect("library entry");
         archive.write_all(b"lldb").expect("library payload");
+        #[cfg(unix)]
+        let server_options = options.unix_permissions(0o755);
+        #[cfg(not(unix))]
+        let server_options = options;
+        archive
+            .start_file("extension/lldb/bin/lldb-server", server_options)
+            .expect("lldb server entry");
+        archive.write_all(b"server").expect("lldb server payload");
+        archive
+            .start_file("extension/lang_support/rust.py", options)
+            .expect("rust support entry");
+        archive.write_all(b"support").expect("rust support payload");
         archive
             .start_file("extension/adapter/../../outside", options)
             .expect("malicious entry");
@@ -599,6 +651,10 @@ libc = "0.2"
             std::fs::read(staging.join("lldb/liblldb.so")).expect("lldb library"),
             b"lldb"
         );
+        assert_eq!(
+            std::fs::read(staging.join("lang_support/rust.py")).expect("rust support"),
+            b"support"
+        );
         assert!(!temp.path().join("outside").exists());
         #[cfg(unix)]
         {
@@ -608,6 +664,15 @@ libc = "0.2"
                 .permissions()
                 .mode();
             assert_ne!(mode & 0o111, 0, "adapter should be executable");
+            let server_mode = std::fs::metadata(staging.join("lldb/bin/lldb-server"))
+                .expect("lldb server metadata")
+                .permissions()
+                .mode();
+            assert_ne!(
+                server_mode & 0o111,
+                0,
+                "executable archive entries must keep their executable mode"
+            );
         }
 
         let corrupt_stage = temp.path().join("corrupt-stage");

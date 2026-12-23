@@ -96,6 +96,7 @@ impl RustIde {
             ui: UiState::default(),
             preferences: PreferencesState::from_config(config, config_modified),
         };
+        ide.debugger.breakpoints = load_project_breakpoints(&root);
         if restore_session {
             ide.restore_session(cx);
         }
@@ -126,11 +127,12 @@ impl RustIde {
                 }
                 match debugger {
                     Ok(path) => {
-                        ide.debugger.debug_status = "LLDB: Ready".to_owned();
+                        ide.debugger.status_message = Some("LLDB: Ready".to_owned());
                         ide.start_debug_actor(path, cx);
                     }
                     Err(error) => {
-                        ide.debugger.debug_status = format!("CodeLLDB unavailable: {error}");
+                        ide.debugger.status_message =
+                            Some(format!("CodeLLDB unavailable: {error}"));
                         ide.build.tool_error = true;
                     }
                 }
@@ -148,6 +150,7 @@ impl RustIde {
                     ide.workspace.entries = entries;
                     ide.workspace.loading = false;
                     ide.ui.status = "Workspace ready".to_owned();
+                    ide.request_git_refresh(true, cx);
                     if let Some(path) = ide
                         .workspace
                         .entries

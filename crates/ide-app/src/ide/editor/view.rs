@@ -456,6 +456,22 @@ pub(crate) fn editor_pane(
                         );
                     }
                     let fold = fold_range_for_line(&list_fold_ranges, line_index);
+                    let breakpoint = breakpoints.get(&(line_index as u32 + 1));
+                    let breakpoint_color = match breakpoint {
+                        Some(breakpoint) if !breakpoint.enabled => 0x5c6370,
+                        Some(breakpoint) if breakpoint.verified == Some(false) => 0xe06c75,
+                        Some(breakpoint) if !breakpoint.log_message.trim().is_empty() => 0x61afef,
+                        Some(breakpoint) if !breakpoint.condition.trim().is_empty() => 0xe5c07b,
+                        Some(_) => 0xe06c75,
+                        None => 0x636d83,
+                    };
+                    let breakpoint_symbol = match breakpoint {
+                        Some(breakpoint) if !breakpoint.enabled => "○",
+                        Some(breakpoint) if breakpoint.verified == Some(false) => "×",
+                        Some(breakpoint) if !breakpoint.log_message.trim().is_empty() => "◆",
+                        Some(_) => "●",
+                        None => " ",
+                    };
                     let fold_symbol = if fold.is_some() {
                         if list_folded.contains(&line_index) {
                             "▸"
@@ -519,16 +535,8 @@ pub(crate) fn editor_pane(
                             div()
                                 .w(px(18.))
                                 .text_center()
-                                .text_color(if breakpoints.contains(&(line_index + 1)) {
-                                    rgb(0xe06c75)
-                                } else {
-                                    rgb(0x636d83)
-                                })
-                                .child(if breakpoints.contains(&(line_index + 1)) {
-                                    "●"
-                                } else {
-                                    " "
-                                })
+                                .text_color(rgb(breakpoint_color))
+                                .child(breakpoint_symbol)
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener({

@@ -329,6 +329,7 @@ impl RustIde {
                                 });
                             }
                             ide.request_git_gutter(path, text, cx);
+                            ide.request_git_refresh(false, cx);
                         }
                     }
                     Err(error) => ide.ui.status = format!("Save failed: {error}"),
@@ -434,14 +435,26 @@ impl RustIde {
     }
 
     pub(crate) fn open_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.stop_debug(cx);
         self.workspace.root = folder.clone();
         self.workspace.collapsed.clear();
         self.ui.panel_input = None;
         self.record_recent(&folder);
         self.inspector.reset_workspace_data();
+        self.debugger.breakpoints = load_project_breakpoints(&folder);
+        self.debugger.selected_breakpoint = None;
+        self.git.clear_file_selection();
+        self.git.status = None;
+        self.git.branches.clear();
+        self.git.history.clear();
+        self.git.selected_commit = None;
+        self.git.pending_discard = None;
+        self.git.error = None;
+        self.git.message = None;
         self.refresh_workspace_entries(cx);
         self.reload_cargo_center(cx);
         self.start_lsp_actor(self.build.toolchain.rust_analyzer_path(), cx);
+        self.request_git_refresh(true, cx);
         self.ui.status = format!("Workspace: {}", folder.display());
         cx.notify();
     }

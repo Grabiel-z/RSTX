@@ -104,6 +104,7 @@ pub(crate) enum PanelTab {
     CargoCenter,
     TestExplorer,
     Inspector,
+    SourceControl,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,6 +112,19 @@ pub(crate) enum PanelInput {
     CargoArgs,
     TestFilter,
     InspectorSearch,
+    GitCommitMessage,
+    GitBranchName,
+    DebugConsole,
+    DebugWatchInput,
+    DebugPackage,
+    DebugBinary,
+    DebugProgramArgs,
+    DebugCargoArgs,
+    DebugCwd,
+    DebugEnv,
+    BreakpointCondition,
+    BreakpointHit,
+    BreakpointLog,
 }
 
 /// UI-only state: modals, menus, panels, layout flags and status message.

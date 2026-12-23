@@ -8,5 +8,6 @@ mod inspector;
 mod lsp;
 
 pub(crate) use cargo::*;
+pub(crate) use debug::*;
 pub(crate) use explain::*;
 pub(crate) use lsp::*;

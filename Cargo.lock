@@ -2696,6 +2696,7 @@ name = "ide-dap"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

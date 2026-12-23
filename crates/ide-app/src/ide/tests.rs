@@ -517,6 +517,7 @@ fn config_default_is_created_and_round_trips() {
         word_wrap: true,
         inlay_hints: true,
         save_all_on_build: true,
+        debug: DebugConfig::default(),
     };
     save_config_to(&path, &updated).expect("save config");
     assert_eq!(load_or_create_config(&path), updated);
@@ -864,6 +865,7 @@ fn config_round_trip_is_a_single_source_of_truth() {
         word_wrap: true,
         inlay_hints: false,
         save_all_on_build: false,
+        debug: DebugConfig::default(),
     };
     save_config_to(&path, &config).expect("save config");
     assert_eq!(load_or_create_config(&path), config);
@@ -887,6 +889,7 @@ fn every_menu_action_id_routes_to_an_ide_command() {
         "prefs.",
         "cargo.",
         "debug.",
+        "git.",
         "help.",
         "format.",
         "lsp.",
@@ -1068,4 +1071,471 @@ fn terminal_session_reaps_child_that_ignores_hangup() {
     }
     assert!(reaped, "closed terminal child must be killed and reaped");
     std::fs::remove_dir_all(&dir).expect("remove reap dir");
+}
+
+#[test]
+fn debug_lifecycle_gates_execution_controls() {
+    use DebugLifecycle::*;
+    let cases = [
+        (Idle, true, false, false, false, false, false),
+        (Building, false, false, false, false, true, false),
+        (Starting, false, false, false, false, true, false),
+        (Running, false, false, true, false, true, true),
+        (Stopped, false, true, false, true, true, true),
+        (Terminating, false, false, false, false, true, false),
+        (Terminated, true, false, false, false, false, true),
+        (Failed, true, false, false, false, false, true),
+    ];
+    for (lifecycle, start, cont, pause, step, stop, restart) in cases {
+        assert_eq!(lifecycle.can_start(), start, "{lifecycle:?} start");
+        assert_eq!(lifecycle.can_continue(), cont, "{lifecycle:?} continue");
+        assert_eq!(lifecycle.can_pause(), pause, "{lifecycle:?} pause");
+        assert_eq!(lifecycle.can_step(), step, "{lifecycle:?} step");
+        assert_eq!(lifecycle.can_stop(), stop, "{lifecycle:?} stop");
+        assert_eq!(lifecycle.can_restart(), restart, "{lifecycle:?} restart");
+        assert_eq!(
+            lifecycle.is_active(),
+            !matches!(lifecycle, Idle | Terminated | Failed)
+        );
+        assert!(!lifecycle.label_key().is_empty());
+    }
+    let i18n_en = I18n::new(Language::En);
+    let i18n_es = I18n::new(Language::Es);
+    for lifecycle in [
+        Idle,
+        Building,
+        Starting,
+        Running,
+        Stopped,
+        Terminating,
+        Terminated,
+        Failed,
+    ] {
+        let key = lifecycle.label_key();
+        assert_ne!(i18n_en.t(key), key, "missing English label {key}");
+        assert_ne!(i18n_es.t(key), key, "missing Spanish label {key}");
+    }
+}
+
+#[test]
+fn debugger_state_applies_protocol_updates_and_bounds_console() {
+    let path = PathBuf::from("/tmp/project/src/main.rs");
+    let mut state = DebuggerState::new();
+    assert!(state.toggle_breakpoint(&path, 8));
+    assert!(state.toggle_breakpoint(&path, 12));
+    assert_eq!(state.all_breakpoint_rows().len(), 2);
+    {
+        let point = state.breakpoint_mut(&path, 12).expect("breakpoint");
+        point.condition = " x > 2 ".to_owned();
+        point.hit_condition = " 5 ".to_owned();
+        point.log_message = "value={x}".to_owned();
+    }
+    let specs = state.specs_for_path(&path);
+    assert_eq!(specs.len(), 2);
+    assert_eq!(
+        specs[1].condition.as_deref(),
+        Some("x > 2"),
+        "specs should trim conditions"
+    );
+    assert_eq!(specs[1].hit_condition.as_deref(), Some("5"));
+    assert_eq!(specs[1].log_message.as_deref(), Some("value={x}"));
+    state.apply_breakpoint_results(
+        &path,
+        &[
+            ide_dap::BreakpointResult {
+                id: Some(11),
+                verified: true,
+                line: Some(8),
+                message: None,
+            },
+            ide_dap::BreakpointResult {
+                id: Some(12),
+                verified: false,
+                line: Some(12),
+                message: Some("pending".to_owned()),
+            },
+        ],
+    );
+    assert_eq!(state.breakpoint(&path, 8).unwrap().verified, Some(true));
+    assert_eq!(
+        state.breakpoint(&path, 12).unwrap().message.as_deref(),
+        Some("pending")
+    );
+    state.apply_breakpoint_changed(12, true, None);
+    assert_eq!(state.breakpoint(&path, 12).unwrap().verified, Some(true));
+    state.breakpoint_mut(&path, 12).unwrap().enabled = false;
+    assert!(!state.breakpoint(&path, 12).unwrap().enabled);
+    assert_eq!(state.specs_for_path(&path).len(), 1);
+    state.breakpoint_mut(&path, 12).unwrap().enabled = true;
+
+    state.apply_update(DebugUpdate::Lifecycle {
+        lifecycle: DebugLifecycle::Building,
+        message: Some("building".to_owned()),
+    });
+    state.apply_update(DebugUpdate::Capabilities(ide_dap::DapCapabilities {
+        supports_conditional_breakpoints: true,
+        supports_log_points: true,
+        ..Default::default()
+    }));
+    state.apply_update(DebugUpdate::Lifecycle {
+        lifecycle: DebugLifecycle::Stopped,
+        message: None,
+    });
+    state.apply_update(DebugUpdate::Threads {
+        threads: vec![ide_dap::ThreadInfo {
+            id: 7,
+            name: "main".to_owned(),
+        }],
+        selected: Some(7),
+    });
+    state.apply_update(DebugUpdate::Frames {
+        thread_id: 7,
+        frames: vec![ide_dap::StackFrame {
+            id: 70,
+            name: "demo".to_owned(),
+            source: Some(ide_dap::Source {
+                name: Some("main.rs".to_owned()),
+                path: Some(path.clone()),
+            }),
+            line: 8,
+            column: 1,
+        }],
+        selected_frame: Some(70),
+    });
+    let locals_reference = 700;
+    state.apply_update(DebugUpdate::SelectedFrame {
+        frame_id: Some(70),
+        scopes: vec![
+            ide_dap::Scope {
+                name: "Locals".to_owned(),
+                variables_reference: locals_reference,
+                expensive: false,
+            },
+            ide_dap::Scope {
+                name: "Registers".to_owned(),
+                variables_reference: 701,
+                expensive: true,
+            },
+        ],
+        initial: vec![(
+            locals_reference,
+            Ok(vec![
+                ide_dap::Variable {
+                    name: "a".to_owned(),
+                    value: "40".to_owned(),
+                    ty: Some("i32".to_owned()),
+                    variables_reference: 0,
+                },
+                ide_dap::Variable {
+                    name: "point".to_owned(),
+                    value: "Point".to_owned(),
+                    ty: Some("Point".to_owned()),
+                    variables_reference: 702,
+                },
+            ]),
+        )],
+        location: Some((path.clone(), 8)),
+    });
+    assert_eq!(state.execution_location, Some((path.clone(), 8)));
+    assert_eq!(state.selected_frame, Some(70));
+    assert_eq!(state.variables.len(), 2);
+    assert!(state.variables[0].expanded);
+    assert!(state.variables[1].expandable());
+    assert_eq!(state.variables[0].error, None);
+    state.apply_update(DebugUpdate::Variables {
+        reference: 702,
+        result: Ok(vec![ide_dap::Variable {
+            name: "x".to_owned(),
+            value: "40".to_owned(),
+            ty: Some("i32".to_owned()),
+            variables_reference: 0,
+        }]),
+    });
+    let point = find_node_mut(&mut state.variables, 702).expect("point node");
+    assert!(point.expanded);
+    assert_eq!(point.children.len(), 1);
+    assert_eq!(point.children[0].name, "x");
+
+    state.watches.push(WatchState {
+        expression: "a + b".to_owned(),
+        ..Default::default()
+    });
+    state.apply_update(DebugUpdate::Watches(vec![(
+        "a + b".to_owned(),
+        Ok(ide_dap::EvaluateResult {
+            result: "42".to_owned(),
+            ty: Some("i32".to_owned()),
+            variables_reference: 0,
+        }),
+    )]));
+    assert_eq!(state.watches[0].result.as_deref(), Some("42"));
+
+    state.apply_update(DebugUpdate::Evaluate {
+        expression: "a + b".to_owned(),
+        context: ide_dap::EvaluateContext::Repl,
+        result: Ok(ide_dap::EvaluateResult {
+            result: "42".to_owned(),
+            ty: None,
+            variables_reference: 0,
+        }),
+    });
+    state.apply_update(DebugUpdate::Evaluate {
+        expression: "a + b".to_owned(),
+        context: ide_dap::EvaluateContext::Repl,
+        result: Err("evaluation failed".to_owned()),
+    });
+    assert!(state.console.iter().any(|line| line.text == "42"));
+    assert!(
+        state
+            .console
+            .iter()
+            .any(|line| line.kind == ConsoleKind::Error && line.text == "evaluation failed")
+    );
+
+    for index in 0..(MAX_CONSOLE_LINES + 50) {
+        state.push_console(ConsoleKind::Output, format!("line {index}"));
+    }
+    assert_eq!(state.console.len(), MAX_CONSOLE_LINES);
+    assert_eq!(state.console.front().unwrap().text, "line 50");
+    for index in 0..(MAX_CONSOLE_HISTORY + 20) {
+        state.push_history(format!("expr {index}"));
+    }
+    assert_eq!(state.console_history.len(), MAX_CONSOLE_HISTORY);
+    assert_eq!(
+        state.history_previous().as_deref(),
+        Some("expr 119"),
+        "history starts at the newest entry"
+    );
+    assert_eq!(state.history_previous().as_deref(), Some("expr 118"));
+    assert_eq!(state.history_next().as_deref(), Some("expr 119"));
+
+    state.apply_update(DebugUpdate::Lifecycle {
+        lifecycle: DebugLifecycle::Failed,
+        message: Some("adapter closed".to_owned()),
+    });
+    assert_eq!(state.lifecycle, DebugLifecycle::Failed);
+    assert!(state.frames.is_empty());
+    assert!(state.variables.is_empty());
+    assert!(state.watches[0].result.is_none());
+}
+
+#[test]
+fn project_breakpoints_persist_and_reset_transient_verification() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("rstx-breakpoints-{nonce}"));
+    std::fs::create_dir_all(root.join("src")).expect("create workspace");
+    let path = root.join("src/main.rs");
+    std::fs::write(&path, "fn main() {}\n").expect("write source");
+    let mut breakpoints = std::collections::BTreeMap::new();
+    let mut lines = std::collections::BTreeMap::new();
+    lines.insert(
+        8,
+        Breakpoint {
+            condition: "x > 2".to_owned(),
+            hit_condition: "3".to_owned(),
+            log_message: "x={x}".to_owned(),
+            enabled: true,
+            verified: Some(true),
+            message: Some("verified".to_owned()),
+            dap_id: Some(4),
+        },
+    );
+    breakpoints.insert(path.clone(), lines);
+    save_project_breakpoints(&root, &breakpoints);
+    let file = root.join(".rstx/breakpoints.json");
+    assert!(file.exists(), "breakpoints file should be written");
+    let raw = std::fs::read_to_string(&file).expect("read breakpoints");
+    assert!(raw.contains("src/main.rs"));
+    assert!(raw.contains("x > 2"));
+    let loaded = load_project_breakpoints(&root);
+    let loaded = loaded.get(&path).expect("path loaded");
+    let loaded = loaded.get(&8).expect("line loaded");
+    assert_eq!(loaded.condition, "x > 2");
+    assert_eq!(loaded.hit_condition, "3");
+    assert_eq!(loaded.log_message, "x={x}");
+    assert!(loaded.enabled);
+    assert_eq!(loaded.verified, None);
+    assert_eq!(loaded.message, None);
+    save_project_breakpoints(&root, &std::collections::BTreeMap::new());
+    assert!(load_project_breakpoints(&root).is_empty());
+    std::fs::remove_dir_all(&root).expect("remove workspace");
+}
+
+#[test]
+fn debug_config_fields_round_trip_through_config_toml() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("rstx-debug-config-{nonce}"));
+    let path = dir.join("config.toml");
+    let config = Config {
+        debug: DebugConfig {
+            package: "probe".to_owned(),
+            binary: "probe-bin".to_owned(),
+            program_args: "--flag \"two words\"".to_owned(),
+            cargo_args: "--features debug-probe".to_owned(),
+            cwd: "fixtures".to_owned(),
+            env: "RUST_LOG=debug;RSTX_PROBE=1".to_owned(),
+            inherit_env: false,
+            stop_on_entry: true,
+            profile: "release".to_owned(),
+        },
+        ..Config::default()
+    };
+    save_config_to(&path, &config).expect("save config");
+    let loaded = load_or_create_config(&path);
+    assert_eq!(loaded, config);
+    let text = std::fs::read_to_string(&path).expect("read config");
+    assert!(text.contains("[debug]"));
+    assert!(text.contains("inherit_env = false"));
+    std::fs::remove_dir_all(&dir).expect("remove config dir");
+}
+
+#[test]
+fn git_state_branch_labels_and_stale_selection() {
+    let mut state = GitState {
+        status: Some(ide_git::RepoStatus {
+            is_repository: true,
+            root: PathBuf::from("/tmp/repo"),
+            branch: Some("main".to_owned()),
+            head: Some("abcdef1234567890".to_owned()),
+            detached: false,
+            unborn: false,
+            files: vec![ide_git::StatusEntry {
+                path: PathBuf::from("src/main.rs"),
+                renamed_from: None,
+                index: ide_git::StatusKind::Unchanged,
+                worktree: ide_git::StatusKind::Modified,
+            }],
+            error: None,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(state.branch_label(), "main");
+    state.status.as_mut().unwrap().detached = true;
+    assert_eq!(state.branch_label(), "HEAD@abcdef1");
+    state.selected_file = Some((PathBuf::from("src/main.rs"), false));
+    state.diff = Some(GitDiffView {
+        title: "main.rs".to_owned(),
+        path: Some(PathBuf::from("src/main.rs")),
+        text: "+line".to_owned(),
+        error: None,
+    });
+    assert!(state.selected_diff_for(Path::new("src/main.rs"), false));
+    assert!(!state.selected_diff_for(Path::new("src/main.rs"), true));
+    state.clear_stale_selection();
+    assert!(
+        state.selected_file.is_some(),
+        "existing file selection kept"
+    );
+    state.clear_file_selection();
+    assert!(state.selected_file.is_none());
+    assert!(state.diff.is_none());
+
+    let non_repo = ide_git::RepoStatus {
+        error: Some("no repo".to_owned()),
+        ..Default::default()
+    };
+    state.status = Some(non_repo);
+    assert_eq!(state.branch_label(), "");
+}
+
+#[test]
+fn debug_and_git_commands_are_routed_and_localized() {
+    let commands = [
+        (
+            IdeCommand::DebugPause,
+            "Debug: Pause",
+            "debug.pause",
+            "debug.pause",
+        ),
+        (
+            IdeCommand::DebugRestart,
+            "Debug: Restart",
+            "debug.restart",
+            "debug.restart",
+        ),
+        (
+            IdeCommand::DebugToggleBreakpoint,
+            "Debug: Toggle Breakpoint",
+            "debug.toggle_breakpoint",
+            "debug.toggle_breakpoint",
+        ),
+        (
+            IdeCommand::GitOpenSourceControl,
+            "Git: Open Source Control",
+            "git.open",
+            "git.open",
+        ),
+        (
+            IdeCommand::GitRefresh,
+            "Git: Refresh Status",
+            "git.refresh",
+            "git.refresh",
+        ),
+        (
+            IdeCommand::GitStageAll,
+            "Git: Stage All Changes",
+            "git.stage_all",
+            "git.stage_all",
+        ),
+        (
+            IdeCommand::GitUnstageAll,
+            "Git: Unstage All Changes",
+            "git.unstage_all",
+            "git.unstage_all",
+        ),
+        (
+            IdeCommand::GitCommit,
+            "Git: Commit Staged Changes",
+            "git.commit",
+            "git.commit",
+        ),
+        (
+            IdeCommand::GitCreateBranch,
+            "Git: Create Branch",
+            "git.create_branch",
+            "git.create_branch",
+        ),
+    ];
+    let en = I18n::new(Language::En);
+    let es = I18n::new(Language::Es);
+    for (command, label, action_id, i18n_key) in commands {
+        assert_eq!(command.palette_label(), Some(label));
+        assert_eq!(command.action_id(), action_id);
+        assert_eq!(IdeCommand::from_action_id(action_id), Some(command));
+        assert!(COMMANDS.contains(&label));
+        assert!(IdeCommand::ALL.contains(&command));
+        assert_ne!(en.t(i18n_key), i18n_key, "missing English {i18n_key}");
+        assert_ne!(es.t(i18n_key), i18n_key, "missing Spanish {i18n_key}");
+    }
+    let shared_keys = [
+        "debug.breakpoint.condition",
+        "debug.breakpoint.hit",
+        "debug.breakpoint.log",
+        "debug.console.empty",
+        "debug.watch.add",
+        "debug.state",
+        "git.changes",
+        "git.staged_changes",
+        "git.conflicts",
+        "git.confirm_delete",
+        "git.confirm_discard",
+        "git.detached",
+        "git.unborn",
+        "git.select_file",
+        "git.select_commit",
+        "panel.source_control",
+        "panel.threads",
+        "panel.watches",
+        "panel.breakpoints",
+    ];
+    for key in shared_keys {
+        assert_ne!(en.t(key), key, "missing English {key}");
+        assert_ne!(es.t(key), key, "missing Spanish {key}");
+    }
 }

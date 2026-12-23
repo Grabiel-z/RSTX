@@ -1,20 +1,24 @@
 use super::*;
 
 mod cargo_center;
+mod debug_panel;
 mod inspector;
 mod layout;
 mod menu;
 mod palette;
 mod panels;
+mod source_control;
 mod status_bar;
 mod test_explorer;
 
 pub(crate) use cargo_center::*;
+pub(crate) use debug_panel::*;
 pub(crate) use inspector::*;
 pub(crate) use layout::*;
 pub(crate) use menu::*;
 pub(crate) use palette::*;
 pub(crate) use panels::*;
+pub(crate) use source_control::*;
 pub(crate) use status_bar::*;
 pub(crate) use test_explorer::*;
 

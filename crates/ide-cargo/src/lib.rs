@@ -209,6 +209,46 @@ pub fn parse_diagnostic(line: &str) -> Option<CargoDiagnostic> {
     })
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BuildOptions {
+    pub package: Option<String>,
+    pub bin: Option<String>,
+    /// Cargo profile: `dev` (default), `release` or a custom profile name.
+    pub profile: String,
+    pub extra_args: Vec<String>,
+}
+
+impl BuildOptions {
+    /// Builds the exact argument vector, keeping every user argument a single
+    /// argv entry (never shell-interpolated).
+    pub fn arguments(&self) -> Vec<String> {
+        let mut arguments = vec!["build".to_owned(), "--message-format=json".to_owned()];
+        match self.profile.trim() {
+            "" | "dev" | "debug" => {}
+            "release" => arguments.push("--release".to_owned()),
+            profile => {
+                arguments.push("--profile".to_owned());
+                arguments.push(profile.to_owned());
+            }
+        }
+        if let Some(package) = self
+            .package
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            arguments.push("--package".to_owned());
+            arguments.push(package.to_owned());
+        }
+        if let Some(bin) = self.bin.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+            arguments.push("--bin".to_owned());
+            arguments.push(bin.to_owned());
+        }
+        arguments.extend(self.extra_args.iter().cloned());
+        arguments
+    }
+}
+
 pub async fn build_executable(workspace: &Path) -> std::io::Result<std::path::PathBuf> {
     build_executable_for_bin(workspace, None).await
 }
@@ -217,30 +257,62 @@ pub async fn build_executable_for_bin(
     workspace: &Path,
     bin_name: Option<&str>,
 ) -> std::io::Result<std::path::PathBuf> {
-    let mut command = Command::new("cargo");
-    command.args(["build", "--message-format=json"]);
-    if let Some(bin_name) = bin_name {
-        command.args(["--bin", bin_name]);
-    }
-    let output = command.current_dir(workspace).output().await?;
+    build_executable_with_options(
+        workspace,
+        &BuildOptions {
+            bin: bin_name.map(str::to_owned),
+            ..BuildOptions::default()
+        },
+    )
+    .await
+}
+
+/// Builds a binary with explicit package, binary, profile and extra Cargo
+/// arguments. Returns the executable artifact reported by Cargo's JSON stream.
+pub async fn build_executable_with_options(
+    workspace: &Path,
+    options: &BuildOptions,
+) -> std::io::Result<std::path::PathBuf> {
+    let arguments = options.arguments();
+    let output = Command::new("cargo")
+        .args(&arguments)
+        .current_dir(workspace)
+        .kill_on_drop(true)
+        .output()
+        .await?;
     if !output.status.success() {
         return Err(std::io::Error::other(
             String::from_utf8_lossy(&output.stderr).into_owned(),
         ));
     }
+    let mut executable = None;
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         if value.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
-            && let Some(executable) = value.get("executable").and_then(Value::as_str)
+            && let Some(path) = value.get("executable").and_then(Value::as_str)
         {
-            return Ok(std::path::PathBuf::from(executable));
+            executable = Some(std::path::PathBuf::from(path));
+            let matches_bin = options
+                .bin
+                .as_deref()
+                .map(str::trim)
+                .filter(|bin| !bin.is_empty())
+                .map(|bin| {
+                    value
+                        .get("target")
+                        .and_then(|target| target.get("name"))
+                        .and_then(Value::as_str)
+                        == Some(bin)
+                })
+                .unwrap_or(true);
+            if matches_bin {
+                return Ok(std::path::PathBuf::from(path));
+            }
         }
     }
-    Err(std::io::Error::other(
-        "cargo build produced no executable artifact",
-    ))
+    executable.ok_or_else(|| std::io::Error::other("cargo build produced no executable artifact"))
 }
 
 #[cfg(test)]
@@ -285,5 +357,34 @@ mod tests {
                 message: "mismatch".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn build_options_keep_argv_entries_separate() {
+        let options = super::BuildOptions {
+            package: Some("app".to_owned()),
+            bin: Some("server".to_owned()),
+            profile: "release".to_owned(),
+            extra_args: vec!["--features".to_owned(), "foo bar".to_owned()],
+        };
+        assert_eq!(
+            options.arguments(),
+            vec![
+                "build",
+                "--message-format=json",
+                "--release",
+                "--package",
+                "app",
+                "--bin",
+                "server",
+                "--features",
+                "foo bar",
+            ]
+        );
+        let custom = super::BuildOptions {
+            profile: "dev".to_owned(),
+            ..super::BuildOptions::default()
+        };
+        assert_eq!(custom.arguments(), vec!["build", "--message-format=json"]);
     }
 }

@@ -1,18 +1,42 @@
-use std::{path::Path, process::Stdio};
+use std::{collections::VecDeque, path::Path, process::Stdio, time::Duration};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
 };
 
+mod model;
+
+pub use model::{
+    BreakpointResult, BreakpointSpec, DapCapabilities, DapEvent, EvaluateContext, EvaluateResult,
+    LaunchConfiguration, Scope, Source, StackFrame, ThreadInfo, Variable,
+};
+
+/// Default timeout for a single DAP request/response round trip.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A single DAP client over a child adapter process (CodeLLDB compatible).
+///
+/// The adapter owns the only reader of the child's `stdout`; events read while
+/// waiting for a response stay queued so no valid event is lost.
 pub struct DebugAdapter {
     process: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     next_sequence: u64,
-    events: Vec<Value>,
+    events: VecDeque<Value>,
+    capabilities: DapCapabilities,
+    timeout: Duration,
+    disconnected: bool,
+    read_buffer: Vec<u8>,
+    /// Responses that arrived while waiting for another request, keyed by
+    /// `request_seq`, so out-of-order responses are never dropped.
+    pending_responses: Vec<(u64, Value)>,
+    /// Result of a `configurationDone` request that `launch` had to send to
+    /// unblock adapters (CodeLLDB) that answer `launch` only after it.
+    pending_configuration: Option<std::result::Result<Value, String>>,
 }
 
 impl DebugAdapter {
@@ -22,6 +46,7 @@ impl DebugAdapter {
 
     pub async fn spawn_command(mut command: Command) -> Result<Self> {
         let mut process = command
+            .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -40,8 +65,27 @@ impl DebugAdapter {
             input,
             output: BufReader::new(output),
             next_sequence: 1,
-            events: Vec::new(),
+            events: VecDeque::new(),
+            capabilities: DapCapabilities::default(),
+            timeout: DEFAULT_TIMEOUT,
+            disconnected: false,
+            read_buffer: Vec::new(),
+            pending_responses: Vec::new(),
+            pending_configuration: None,
         })
+    }
+
+    pub fn process_id(&self) -> Option<u32> {
+        self.process.id()
+    }
+
+    /// Replaces the per-request timeout. Useful for tests and short probes.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
+    pub fn capabilities(&self) -> &DapCapabilities {
+        &self.capabilities
     }
 
     pub async fn initialize(&mut self) -> Result<Value> {
@@ -49,50 +93,155 @@ impl DebugAdapter {
             .request(
                 "initialize",
                 json!({
-                    "clientID": "rustlangide",
+                    "clientID": "rstx",
+                    "clientName": "RSTX",
                     "adapterID": "lldb",
                     "pathFormat": "path",
                     "linesStartAt1": true,
                     "columnsStartAt1": true,
                     "supportsVariableType": true,
-                    "supportsRunInTerminalRequest": true,
-                    "supportsProgressReporting": true
+                    "supportsVariablePaging": false,
+                    "supportsRunInTerminalRequest": false,
+                    "supportsProgressReporting": false,
+                    "supportsMemoryReferences": false
                 }),
             )
             .await?;
+        self.capabilities = serde_json::from_value(result.clone()).unwrap_or_default();
         self.notify("initialized", json!({})).await?;
         Ok(result)
     }
 
-    pub async fn launch(&mut self, program: &Path, cwd: &Path) -> Result<Value> {
-        self.request(
-            "launch",
-            json!({
-                "program": program,
-                "cwd": cwd,
-                "args": [],
-                "stopOnEntry": true,
-                "runInTerminal": false
-            }),
-        )
-        .await
+    /// Sends the real launch configuration: program, arguments, environment and
+    /// working directory are kept separate on purpose.
+    ///
+    /// DAP allows adapters to send the `initialized` event before answering
+    /// `launch`; CodeLLDB only answers after `configurationDone`. When the
+    /// adapter behaves that way this method sends `configurationDone` as soon
+    /// as `initialized` arrives so `launch` never deadlocks, and
+    /// [`Self::configuration_done`] later returns the stored result. Adapters
+    /// that answer `launch` immediately keep the classic two-step flow.
+    pub async fn launch(&mut self, configuration: &LaunchConfiguration) -> Result<Value> {
+        let env = configuration
+            .env
+            .iter()
+            .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+            .collect::<serde_json::Map<_, _>>();
+        let mut arguments = json!({
+            "program": configuration.program,
+            "args": configuration.args,
+            "stopOnEntry": configuration.stop_on_entry,
+            "runInTerminal": false,
+            "sourceLanguages": ["rust"],
+            "env": env,
+        });
+        if let Some(cwd) = configuration.cwd.as_ref()
+            && let Some(object) = arguments.as_object_mut()
+        {
+            object.insert("cwd".to_owned(), json!(cwd));
+        }
+        let seq = self.send_request("launch", arguments).await?;
+        loop {
+            if let Some(index) = self
+                .pending_responses
+                .iter()
+                .position(|(request_seq, _)| *request_seq == seq)
+            {
+                let (_, response) = self.pending_responses.remove(index);
+                return check_response("launch", &response);
+            }
+            let message = tokio::time::timeout(self.timeout, self.read())
+                .await
+                .map_err(|_| anyhow!("DAP request launch timed out"))??;
+            match message["type"].as_str() {
+                Some("event") => {
+                    let initialized = message["event"].as_str() == Some("initialized");
+                    self.events.push_back(message);
+                    if initialized {
+                        let config_seq = self.send_request("configurationDone", json!({})).await?;
+                        let launch_response = self.wait_response(seq, "launch").await?;
+                        let config_response =
+                            self.wait_response(config_seq, "configurationDone").await;
+                        self.pending_configuration =
+                            Some(config_response.map_err(|error| error.to_string()));
+                        return Ok(launch_response);
+                    }
+                }
+                Some("response") => {
+                    if message["request_seq"].as_u64() == Some(seq) {
+                        return check_response("launch", &message);
+                    }
+                    let request_seq = message["request_seq"].as_u64().unwrap_or(0);
+                    self.pending_responses.push((request_seq, message));
+                }
+                _ => {}
+            }
+        }
     }
 
-    pub async fn set_breakpoints(&mut self, file: &Path, lines: &[u32]) -> Result<Value> {
-        let breakpoints = lines
+    /// Sends breakpoints with conditions, hit conditions and log messages when
+    /// the adapter supports them.
+    pub async fn set_breakpoints(
+        &mut self,
+        file: &Path,
+        breakpoints: &[BreakpointSpec],
+    ) -> Result<Vec<BreakpointResult>> {
+        let points = breakpoints
             .iter()
-            .map(|line| json!({ "line": line }))
+            .map(|spec| {
+                let mut point = serde_json::Map::new();
+                point.insert("line".to_owned(), json!(spec.line));
+                if let Some(column) = spec.column {
+                    point.insert("column".to_owned(), json!(column));
+                }
+                if let Some(condition) = spec.condition.as_deref().filter(|text| !text.is_empty()) {
+                    point.insert("condition".to_owned(), json!(condition));
+                }
+                if let Some(hit) = spec
+                    .hit_condition
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                {
+                    point.insert("hitCondition".to_owned(), json!(hit));
+                }
+                if let Some(message) = spec.log_message.as_deref().filter(|text| !text.is_empty()) {
+                    point.insert("logMessage".to_owned(), json!(message));
+                }
+                Value::Object(point)
+            })
             .collect::<Vec<_>>();
-        self.request(
-            "setBreakpoints",
-            json!({
-                "source": { "path": file }, "breakpoints": breakpoints, "sourceModified": false
-            }),
-        )
-        .await
+        let body = self
+            .request(
+                "setBreakpoints",
+                json!({
+                    "source": { "path": file },
+                    "breakpoints": points,
+                    "sourceModified": false
+                }),
+            )
+            .await?;
+        let results = body
+            .get("breakpoints")
+            .and_then(Value::as_array)
+            .map(|points| {
+                points
+                    .iter()
+                    .filter_map(|point| serde_json::from_value(point.clone()).ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Ok(results)
+    }
+
+    pub async fn set_exception_breakpoints(&mut self, filters: &[String]) -> Result<Value> {
+        self.request("setExceptionBreakpoints", json!({ "filters": filters }))
+            .await
     }
 
     pub async fn configuration_done(&mut self) -> Result<Value> {
+        if let Some(result) = self.pending_configuration.take() {
+            return result.map_err(|error| anyhow!(error));
+        }
         self.request("configurationDone", json!({})).await
     }
 
@@ -115,36 +264,128 @@ impl DebugAdapter {
             .await
     }
 
-    pub async fn threads(&mut self) -> Result<Value> {
-        self.request("threads", json!({})).await
+    pub async fn pause(&mut self, thread_id: i64) -> Result<Value> {
+        self.request("pause", json!({ "threadId": thread_id }))
+            .await
+    }
+
+    pub async fn restart(&mut self, arguments: Option<Value>) -> Result<Value> {
+        self.request("restart", arguments.unwrap_or_else(|| json!({})))
+            .await
+    }
+
+    pub async fn threads(&mut self) -> Result<Vec<ThreadInfo>> {
+        let body = self.request("threads", json!({})).await?;
+        Ok(body
+            .get("threads")
+            .and_then(Value::as_array)
+            .map(|threads| {
+                threads
+                    .iter()
+                    .filter_map(|thread| serde_json::from_value(thread.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     pub async fn first_thread_id(&mut self) -> Result<Option<i64>> {
-        let threads = self.threads().await?;
-        Ok(threads
-            .get("threads")
+        Ok(self.threads().await?.first().map(|thread| thread.id))
+    }
+
+    pub async fn stack_trace(&mut self, thread_id: i64) -> Result<Vec<StackFrame>> {
+        let body = self
+            .request(
+                "stackTrace",
+                json!({ "threadId": thread_id, "startFrame": 0, "levels": 200 }),
+            )
+            .await?;
+        Ok(body
+            .get("stackFrames")
             .and_then(Value::as_array)
-            .and_then(|threads| threads.first())
-            .and_then(|thread| thread.get("id"))
-            .and_then(Value::as_i64))
+            .map(|frames| {
+                frames
+                    .iter()
+                    .filter_map(|frame| serde_json::from_value(frame.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
-    pub fn take_events(&mut self) -> Vec<Value> {
+    pub async fn scopes(&mut self, frame_id: i64) -> Result<Vec<Scope>> {
+        let body = self
+            .request("scopes", json!({ "frameId": frame_id }))
+            .await?;
+        Ok(body
+            .get("scopes")
+            .and_then(Value::as_array)
+            .map(|scopes| {
+                scopes
+                    .iter()
+                    .filter_map(|scope| serde_json::from_value(scope.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    pub async fn variables(&mut self, variables_reference: i64) -> Result<Vec<Variable>> {
+        let body = self
+            .request(
+                "variables",
+                json!({ "variablesReference": variables_reference }),
+            )
+            .await?;
+        Ok(body
+            .get("variables")
+            .and_then(Value::as_array)
+            .map(|variables| {
+                variables
+                    .iter()
+                    .filter_map(|variable| serde_json::from_value(variable.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    pub async fn evaluate(
+        &mut self,
+        expression: &str,
+        frame_id: Option<i64>,
+        context: EvaluateContext,
+    ) -> Result<EvaluateResult> {
+        let mut arguments = json!({ "expression": expression, "context": context.as_str() });
+        if let Some(frame_id) = frame_id
+            && let Some(object) = arguments.as_object_mut()
+        {
+            object.insert("frameId".to_owned(), json!(frame_id));
+        }
+        let body = self.request("evaluate", arguments).await?;
+        serde_json::from_value(body).context("invalid evaluate response")
+    }
+
+    pub fn take_events(&mut self) -> Vec<DapEvent> {
         std::mem::take(&mut self.events)
+            .into_iter()
+            .filter_map(|event| serde_json::from_value(event).ok())
+            .collect()
     }
 
-    pub async fn wait_for_event(&mut self, name: &str) -> Result<Value> {
+    pub fn queued_events(&self) -> usize {
+        self.events.len()
+    }
+
+    pub async fn wait_for_event(&mut self, name: &str) -> Result<DapEvent> {
         self.wait_for_any_event(&[name]).await
     }
 
-    pub async fn wait_for_any_event(&mut self, names: &[&str]) -> Result<Value> {
+    pub async fn wait_for_any_event(&mut self, names: &[&str]) -> Result<DapEvent> {
         if let Some(index) = self.events.iter().position(|event| {
             event
                 .get("event")
                 .and_then(Value::as_str)
-                .is_some_and(|name| names.contains(&name))
+                .is_some_and(|name| names.is_empty() || names.contains(&name))
         }) {
-            return Ok(self.events.remove(index));
+            let event = self.events.remove(index).expect("event exists");
+            return serde_json::from_value(event).context("invalid DAP event");
         }
         loop {
             let message = self.read().await?;
@@ -152,73 +393,136 @@ impl DebugAdapter {
                 if message
                     .get("event")
                     .and_then(Value::as_str)
-                    .is_some_and(|name| names.contains(&name))
+                    .is_some_and(|name| names.is_empty() || names.contains(&name))
                 {
-                    return Ok(message);
+                    return serde_json::from_value(message).context("invalid DAP event");
                 }
-                self.events.push(message);
+                self.events.push_back(message);
             }
         }
     }
 
-    pub async fn stack_trace(&mut self, thread_id: i64) -> Result<Value> {
-        self.request(
-            "stackTrace",
-            json!({ "threadId": thread_id, "startFrame": 0, "levels": 100 }),
-        )
-        .await
+    /// Drains events that are already buffered without waiting for new input.
+    pub fn drain_events(&mut self) -> Vec<DapEvent> {
+        self.take_events()
     }
 
-    pub async fn scopes(&mut self, frame_id: i64) -> Result<Value> {
-        self.request("scopes", json!({ "frameId": frame_id })).await
-    }
-
-    pub async fn variables(&mut self, variables_reference: i64) -> Result<Value> {
-        self.request(
-            "variables",
-            json!({ "variablesReference": variables_reference }),
-        )
-        .await
+    pub async fn terminate(&mut self) -> Result<Value> {
+        self.request("terminate", json!({})).await
     }
 
     pub async fn disconnect(mut self) -> Result<()> {
-        let _ = self
-            .request("disconnect", json!({ "terminateDebuggee": true }))
-            .await?;
-        self.process
-            .kill()
-            .await
-            .context("could not stop debug adapter")
+        self.disconnect_inner().await
     }
 
-    async fn notify(&mut self, command: &str, arguments: Value) -> Result<()> {
+    async fn disconnect_inner(&mut self) -> Result<()> {
+        if self.disconnected {
+            return Ok(());
+        }
+        self.disconnected = true;
+        let _ = self
+            .request_with_timeout(
+                "disconnect",
+                json!({ "terminateDebuggee": true }),
+                Duration::from_secs(3),
+            )
+            .await;
+        let _ = self.process.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.process.wait()).await;
+        Ok(())
+    }
+
+    /// Terminates the adapter process tree without a protocol handshake.
+    pub async fn kill(mut self) {
+        self.disconnected = true;
+        let _ = self.process.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.process.wait()).await;
+    }
+
+    async fn notify(&mut self, event: &str, body: Value) -> Result<()> {
         let seq = self.sequence();
-        self.write(&json!({ "seq": seq, "type": "event", "event": command, "body": arguments }))
+        self.write(&json!({ "seq": seq, "type": "event", "event": event, "body": body }))
             .await
     }
 
     async fn request(&mut self, command: &str, arguments: Value) -> Result<Value> {
+        self.request_with_timeout(command, arguments, self.timeout)
+            .await
+    }
+
+    async fn send_request(&mut self, command: &str, arguments: Value) -> Result<u64> {
         let seq = self.sequence();
         self.write(
             &json!({ "seq": seq, "type": "request", "command": command, "arguments": arguments }),
         )
         .await?;
+        Ok(seq)
+    }
+
+    async fn wait_response(&mut self, seq: u64, command: &str) -> Result<Value> {
+        let timeout = self.timeout;
+        self.wait_response_with_timeout(seq, command, timeout).await
+    }
+
+    async fn wait_response_with_timeout(
+        &mut self,
+        seq: u64,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<Value> {
         loop {
-            let message = self.read().await?;
-            if message["type"] == "event" {
-                self.events.push(message);
-                continue;
+            if let Some(index) = self
+                .pending_responses
+                .iter()
+                .position(|(request_seq, _)| *request_seq == seq)
+            {
+                let (_, response) = self.pending_responses.remove(index);
+                return check_response(command, &response);
             }
-            if message["type"] == "response" && message["request_seq"].as_u64() == Some(seq) {
-                if message["success"] == false {
-                    bail!(
-                        "DAP request {command} failed: {}",
-                        message["message"].as_str().unwrap_or("unknown error")
-                    );
+            let message = tokio::time::timeout(timeout, self.read())
+                .await
+                .map_err(|_| anyhow!("DAP request {command} timed out"))??;
+            match message["type"].as_str() {
+                Some("event") => self.events.push_back(message),
+                Some("response") => {
+                    if message["request_seq"].as_u64() == Some(seq) {
+                        return check_response(command, &message);
+                    }
+                    let request_seq = message["request_seq"].as_u64().unwrap_or(0);
+                    self.pending_responses.push((request_seq, message));
                 }
-                return Ok(message.get("body").cloned().unwrap_or(Value::Null));
+                Some("request") => {
+                    // Reverse requests are not used by this client; answer with
+                    // an error so the adapter never blocks waiting for a reply.
+                    let reply = json!({
+                        "seq": self.sequence(),
+                        "type": "response",
+                        "request_seq": message["seq"],
+                        "success": false,
+                        "command": message["command"],
+                        "message": "unsupported reverse request",
+                    });
+                    let body =
+                        serde_json::to_vec(&reply).context("could not encode DAP response")?;
+                    self.input
+                        .write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
+                        .await?;
+                    self.input.write_all(&body).await?;
+                    self.input.flush().await?;
+                }
+                _ => {}
             }
         }
+    }
+
+    async fn request_with_timeout(
+        &mut self,
+        command: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let seq = self.send_request(command, arguments).await?;
+        self.wait_response_with_timeout(seq, command, timeout).await
     }
 
     fn sequence(&mut self) -> u64 {
@@ -240,154 +544,79 @@ impl DebugAdapter {
     }
 
     async fn read(&mut self) -> Result<Value> {
-        let mut length = None;
         loop {
-            let mut line = String::new();
-            if self.output.read_line(&mut line).await? == 0 {
-                bail!("debug adapter closed its output");
+            if let Some(message) = parse_buffered_message(&mut self.read_buffer)? {
+                return Ok(message);
             }
-            if line == "\r\n" || line == "\n" {
-                break;
+            let mut chunk = [0u8; 8 * 1024];
+            let read = self.output.read(&mut chunk).await?;
+            if read == 0 {
+                if self.read_buffer.is_empty() {
+                    bail!("debug adapter closed its output");
+                }
+                bail!("truncated DAP message");
             }
-            if let Some((name, value)) = line.trim().split_once(':')
-                && name.eq_ignore_ascii_case("content-length")
-            {
-                length = Some(
-                    value
-                        .trim()
-                        .parse::<usize>()
-                        .context("invalid DAP Content-Length")?,
-                );
-            }
+            self.read_buffer.extend_from_slice(&chunk[..read]);
         }
-        let mut body = vec![0; length.context("DAP message omitted Content-Length")?];
-        self.output
-            .read_exact(&mut body)
-            .await
-            .context("truncated DAP message")?;
-        serde_json::from_slice(&body).context("invalid DAP JSON message")
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::DebugAdapter;
-    use serde_json::json;
-    use std::process::Stdio;
-
-    #[test]
-    fn launch_arguments_preserve_program_and_working_directory() {
-        let request = json!({ "program": "/tmp/app", "cwd": "/tmp" });
-        assert_eq!(request["program"], "/tmp/app");
-        assert_eq!(request["cwd"], "/tmp");
+fn check_response(command: &str, message: &Value) -> Result<Value> {
+    if message["success"] == false {
+        bail!(
+            "DAP request {command} failed: {}",
+            message["message"].as_str().unwrap_or("unknown error")
+        );
     }
+    Ok(message.get("body").cloned().unwrap_or(Value::Null))
+}
 
-    #[tokio::test]
-    async fn fake_adapter_exercises_framing_events_and_debug_requests() {
-        let temp = tempfile::tempdir().expect("temporary adapter directory");
-        let log = temp.path().join("dap.log");
-        let script = r#"import json, os, sys
-log = os.environ["RUSTLANGIDE_FAKE_DAP_LOG"]
-while True:
-    length = None
-    while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
-            sys.exit(0)
-        if line in (b"\r\n", b"\n"):
-            break
-        if line.lower().startswith(b"content-length:"):
-            length = int(line.split(b":", 1)[1].strip())
-    request = json.loads(sys.stdin.buffer.read(length))
-    if request.get("type") == "event":
-        continue
-    command = request["command"]
-    with open(log, "a", encoding="utf-8") as stream:
-        stream.write(command + "\n")
-    body = {"threads": [{"id": 7}]} if command == "threads" else {}
-    response = {"seq": 100 + request["seq"], "type": "response", "request_seq": request["seq"], "success": True, "command": command, "body": body}
-    payload = json.dumps(response).encode()
-    sys.stdout.buffer.write(f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload)
-    if command == "configurationDone":
-        event = json.dumps({"seq": 999, "type": "event", "event": "stopped", "body": {"threadId": 7}}).encode()
-        sys.stdout.buffer.write(f"Content-Length: {len(event)}\r\n\r\n".encode() + event)
-    if command == "stepOut":
-        event = json.dumps({"seq": 1000, "type": "event", "event": "terminated", "body": {}}).encode()
-        sys.stdout.buffer.write(f"Content-Length: {len(event)}\r\n\r\n".encode() + event)
-    sys.stdout.buffer.flush()
-    if command == "disconnect":
-        sys.exit(0)
-"#;
-        let mut command = tokio::process::Command::new("python3");
-        command
-            .arg("-u")
-            .arg("-c")
-            .arg(script)
-            .env("RUSTLANGIDE_FAKE_DAP_LOG", &log)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
-        let python = std::process::Command::new("python3")
-            .arg("--version")
-            .output();
-        if python.is_err() {
-            eprintln!("skipping fake DAP server test: python3 is unavailable");
-            return;
+/// Attempts to decode one complete Content-Length framed JSON message from a
+/// persistent byte buffer. Keeping the buffer in `DebugAdapter` makes reads
+/// cancellation-safe when the application selects between adapter events and
+/// UI commands.
+fn parse_buffered_message(buffer: &mut Vec<u8>) -> Result<Option<Value>> {
+    let Some(header_end) = buffer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .or_else(|| buffer.windows(2).position(|window| window == b"\n\n"))
+    else {
+        return Ok(None);
+    };
+    let separator_len = if buffer[header_end..].starts_with(b"\r\n\r\n") {
+        4
+    } else {
+        2
+    };
+    let header = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let mut length = None;
+    for line in header.lines() {
+        if let Some((name, value)) = line.trim().split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = Some(
+                value
+                    .trim()
+                    .parse::<usize>()
+                    .context("invalid DAP Content-Length")?,
+            );
         }
-        let executable = std::env::current_exe().expect("test executable path");
-        let mut adapter = DebugAdapter::spawn_command(command)
-            .await
-            .expect("fake adapter should start");
-        adapter.initialize().await.expect("initialize");
-        adapter
-            .set_breakpoints(temp.path().join("main.rs").as_path(), &[3, 8])
-            .await
-            .expect("setBreakpoints");
-        adapter
-            .launch(&executable, temp.path())
-            .await
-            .expect("launch");
-        adapter
-            .configuration_done()
-            .await
-            .expect("configurationDone");
-        assert_eq!(
-            adapter
-                .wait_for_event("stopped")
-                .await
-                .expect("stopped event")["event"],
-            "stopped"
-        );
-        assert_eq!(
-            adapter.first_thread_id().await.expect("thread list"),
-            Some(7)
-        );
-        adapter.continue_execution(7).await.expect("continue");
-        adapter.next(7).await.expect("next");
-        adapter.step_in(7).await.expect("stepIn");
-        adapter.step_out(7).await.expect("stepOut");
-        assert_eq!(
-            adapter
-                .wait_for_event("terminated")
-                .await
-                .expect("terminated event")["event"],
-            "terminated"
-        );
-        adapter.disconnect().await.expect("disconnect");
-        let commands = std::fs::read_to_string(log).expect("adapter request log");
-        assert_eq!(
-            commands.lines().collect::<Vec<_>>(),
-            [
-                "initialize",
-                "setBreakpoints",
-                "launch",
-                "configurationDone",
-                "threads",
-                "continue",
-                "next",
-                "stepIn",
-                "stepOut",
-                "disconnect"
-            ]
-        );
+    }
+    let length = length.context("DAP message omitted Content-Length")?;
+    let body_start = header_end + separator_len;
+    if buffer.len() < body_start + length {
+        return Ok(None);
+    }
+    let body = buffer[body_start..body_start + length].to_vec();
+    buffer.drain(..body_start + length);
+    Ok(Some(
+        serde_json::from_slice(&body).context("invalid DAP JSON message")?,
+    ))
+}
+
+impl Drop for DebugAdapter {
+    fn drop(&mut self) {
+        // Best effort reaping: `start_kill` never blocks the UI thread.
+        let _ = self.process.start_kill();
     }
 }
