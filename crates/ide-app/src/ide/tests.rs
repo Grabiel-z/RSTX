@@ -913,6 +913,7 @@ fn every_menu_action_id_routes_to_an_ide_command() {
             if matches!(
                 literal,
                 "file.open_recent"
+                    | "project.open_recent"
                     | "prefs.font"
                     | "prefs.font.larger"
                     | "prefs.font.smaller"

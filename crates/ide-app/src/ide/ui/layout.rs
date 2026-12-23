@@ -11,6 +11,7 @@ pub(crate) const SOURCE_CONTROL_PANEL_HEIGHT: f32 = 320.0;
 pub(crate) const STATUS_BAR_HEIGHT: f32 = 22.0;
 pub(crate) const EXPLORER_WIDTH: f32 = 220.0;
 pub(crate) const EDITOR_TAB_STRIP_HEIGHT: f32 = 32.0;
+pub(crate) const EDITOR_CONTENT_TOP_INSET: f32 = 1.0;
 pub(crate) const HOVER_GAP: f32 = 6.0;
 pub(crate) const HOVER_EDGE_MARGIN: f32 = 8.0;
 pub(crate) const HOVER_POPUP_WIDTH: f32 = 520.0;

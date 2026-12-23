@@ -653,6 +653,7 @@ pub(crate) const COMMANDS: &[&str] = &[
     "Git: Create Branch",
     "Preferences: Open Settings",
     "Preferences: Open config.toml",
+    "Preferences: Toggle Color Theme",
     "Preferences: Format on Save",
     "Preferences: Inlay Hints",
     "Help: Toolchain Status",

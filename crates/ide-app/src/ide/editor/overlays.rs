@@ -648,7 +648,7 @@ pub(crate) struct HoverPopupGeometry {
 
 pub(crate) fn hover_popup_placement(geometry: HoverPopupGeometry) -> HoverPopupPlacement {
     let token_top =
-        EDITOR_TAB_STRIP_HEIGHT + geometry.line as f32 * geometry.line_height + geometry.scroll_y;
+        EDITOR_CONTENT_TOP_INSET + geometry.line as f32 * geometry.line_height + geometry.scroll_y;
     let token_bottom = token_top + geometry.line_height;
     let left = geometry.local_mouse_x.clamp(
         HOVER_EDGE_MARGIN,
