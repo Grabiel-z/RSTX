@@ -438,6 +438,7 @@ impl RustIde {
         self.workspace.collapsed.clear();
         self.ui.panel_input = None;
         self.record_recent(&folder);
+        self.inspector.reset_workspace_data();
         self.refresh_workspace_entries(cx);
         self.reload_cargo_center(cx);
         self.start_lsp_actor(self.build.toolchain.rust_analyzer_path(), cx);

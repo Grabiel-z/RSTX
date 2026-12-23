@@ -194,6 +194,8 @@ impl RustIde {
                     self.open_test_explorer(false, cx);
                 }
             }
+            IdeCommand::WorkspaceInspector => self.open_workspace_inspector(cx),
+            IdeCommand::RefreshInspector => self.refresh_inspector(cx),
             IdeCommand::DebugStart => self.start_debug(cx),
             IdeCommand::DebugContinue => self.run_debug_step(DebugButton::Continue, cx),
             IdeCommand::DebugStepOver => self.run_debug_step(DebugButton::Next, cx),

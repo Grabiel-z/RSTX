@@ -353,6 +353,15 @@ pub(crate) fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
                 None,
             ),
             menu_entry(t("project.refresh"), "", "project.refresh", true, None),
+            MenuEntry::Separator,
+            menu_entry(t("project.inspector"), "", "project.inspector", true, None),
+            menu_entry(
+                t("project.inspector.refresh"),
+                "",
+                "project.inspector.refresh",
+                true,
+                None,
+            ),
         ],
         MenuId::Preferences => vec![
             menu_entry(t("prefs.settings"), "", "prefs.settings", true, None),

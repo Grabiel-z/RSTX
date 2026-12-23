@@ -7,10 +7,12 @@ use tokio::{
 };
 
 mod command;
+mod graph;
 mod metadata;
 mod test_runner;
 
 pub use command::*;
+pub use graph::*;
 pub use metadata::*;
 pub use test_runner::*;
 

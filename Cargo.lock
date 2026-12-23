@@ -2705,8 +2705,11 @@ dependencies = [
 name = "ide-editor"
 version = "1.0.0"
 dependencies = [
+ "ide-cargo",
  "ropey",
  "taplo",
+ "tempfile",
+ "tokio",
  "tree-sitter",
  "tree-sitter-rust",
  "tree-sitter-toml-ng",

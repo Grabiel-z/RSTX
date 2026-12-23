@@ -81,6 +81,11 @@ impl RustIde {
                     PanelInput::TestFilter => {
                         self.tests.discovery.query.pop();
                     }
+                    PanelInput::InspectorSearch => {
+                        if let Some(query) = self.inspector.active_query_mut() {
+                            query.pop();
+                        }
+                    }
                 }
                 cx.notify();
                 return;
@@ -94,6 +99,11 @@ impl RustIde {
                 match input {
                     PanelInput::CargoArgs => self.cargo_center.program_args.push_str(character),
                     PanelInput::TestFilter => self.tests.discovery.query.push_str(character),
+                    PanelInput::InspectorSearch => {
+                        if let Some(query) = self.inspector.active_query_mut() {
+                            query.push_str(character);
+                        }
+                    }
                 }
                 cx.notify();
             }

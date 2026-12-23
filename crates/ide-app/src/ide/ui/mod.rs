@@ -1,6 +1,7 @@
 use super::*;
 
 mod cargo_center;
+mod inspector;
 mod layout;
 mod menu;
 mod palette;
@@ -9,6 +10,7 @@ mod status_bar;
 mod test_explorer;
 
 pub(crate) use cargo_center::*;
+pub(crate) use inspector::*;
 pub(crate) use layout::*;
 pub(crate) use menu::*;
 pub(crate) use palette::*;

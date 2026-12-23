@@ -115,12 +115,14 @@ impl RustIde {
                         {
                             ide.start_test_discovery(cx);
                         }
+                        ide.on_inspector_project_changed(cx);
                     }
                     Err(error) => {
                         ide.cargo_center.metadata_status = MetadataStatus::Failed;
                         ide.cargo_center.metadata_error = Some(error.clone());
                         ide.ui.status =
                             format!("{}: {error}", ide.preferences.i18n.t("cargo_center.failed"));
+                        ide.on_inspector_metadata_failed(&error, cx);
                         if ide.tests.discovery.status == TestDiscoveryStatus::Loading {
                             ide.tests.discovery.status = TestDiscoveryStatus::Failed;
                             ide.tests.discovery.error = Some(error);

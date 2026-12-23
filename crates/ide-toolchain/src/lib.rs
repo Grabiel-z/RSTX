@@ -10,6 +10,9 @@ use directories::ProjectDirs;
 use flate2::read::GzDecoder;
 use serde::Deserialize;
 
+mod tools;
+pub use tools::*;
+
 #[derive(Clone, Debug)]
 pub struct DataDirectories {
     pub root: PathBuf,

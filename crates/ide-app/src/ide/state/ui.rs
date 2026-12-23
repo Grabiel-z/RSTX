@@ -103,12 +103,14 @@ pub(crate) enum PanelTab {
     Terminal,
     CargoCenter,
     TestExplorer,
+    Inspector,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PanelInput {
     CargoArgs,
     TestFilter,
+    InspectorSearch,
 }
 
 /// UI-only state: modals, menus, panels, layout flags and status message.

@@ -952,3 +952,76 @@ while True:
     assert!(methods.contains(&"textDocument/completion"));
     assert!(methods.contains(&"completionItem/resolve"));
 }
+
+#[tokio::test]
+async fn real_rust_analyzer_finds_trait_implementations() {
+    let Some(server) = rust_analyzer() else {
+        eprintln!(
+            "skipping real rust-analyzer implementation check: set RUST_ANALYZER_PATH or install rust-analyzer in PATH"
+        );
+        return;
+    };
+    let project = tempfile::tempdir().expect("temporary project");
+    let project = project.path();
+    std::fs::create_dir_all(project.join("src")).expect("project source directory");
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = 'rstx-real-trait-check'\nversion = '0.1.0'\nedition = '2021'\n",
+    )
+    .expect("manifest");
+    let path = project.join("src/lib.rs");
+    let source = r#"pub trait Greeter {
+    fn greet(&self) -> String;
+}
+
+#[derive(Clone)]
+pub struct English;
+
+impl Greeter for English {
+    fn greet(&self) -> String {
+        "hi".to_owned()
+    }
+}
+"#;
+    std::fs::write(&path, source).expect("document");
+    let uri = file_uri(&path).expect("file URI");
+    let mut client = LspClient::spawn(&server, project)
+        .await
+        .expect("rust-analyzer should initialize against the temporary project");
+    client
+        .did_open(&uri, "rust", 1, source)
+        .await
+        .expect("didOpen should succeed");
+    let trait_line = source
+        .lines()
+        .position(|line| line.contains("pub trait Greeter"))
+        .expect("trait declaration exists");
+    let character = source
+        .lines()
+        .nth(trait_line)
+        .and_then(|line| line.find("Greeter"))
+        .expect("trait name exists");
+    let position = Position::new(trait_line as u32, character as u32);
+    let mut targets = Vec::new();
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        targets = client
+            .implementation(&uri, position)
+            .await
+            .expect("implementation request should succeed");
+        if !targets.is_empty() {
+            break;
+        }
+    }
+    assert!(
+        !targets.is_empty(),
+        "rust-analyzer should return the Greeter implementation"
+    );
+    assert!(
+        targets
+            .iter()
+            .any(|target| target.path == path && target.line >= 8),
+        "implementation should point inside src/lib.rs; got {targets:?}"
+    );
+    client.shutdown().await.expect("shutdown");
+}

@@ -4,7 +4,7 @@
 
 > *Un IDE. Un lenguaje. Sin complicaciones.*
 
-RSTX es un IDE nativo, ligero y especializado exclusivamente en el desarrollo con Rust. Su propósito es ofrecer un entorno enfocado en Rust, sin funcionalidades genéricas, extensiones innecesarias ni soporte para múltiples lenguajes.
+RSTX es un IDE nativo, ligero y especializado exclusivamente en el desarrollo con Rust. Repositorio oficial: <https://github.com/RSTX-Project/RSTX>. Su propósito es ofrecer un entorno enfocado en Rust, sin funcionalidades genéricas, extensiones innecesarias ni soporte para múltiples lenguajes.
 
 No es un editor de código multipropósito ni busca convertirse en un clon de VS Code o RustRover. La prioridad es simplicidad, rendimiento, integración y mantenibilidad.
 
@@ -13,8 +13,9 @@ No es un editor de código multipropósito ni busca convertirse en un clon de VS
 - **Fase 0 — Base y arquitectura:** completada.
 - **Fase 1 — Rust Intelligence:** completada.
 - **Fase 2 — Cargo Center & Test Explorer:** implementada y publicada en `main`.
-- **Fase actual:** Fase 2 cerrada; la Fase 3 está planificada y todavía no se ha iniciado.
-- **CI:** el flujo de `main` pasó en el último commit (`2982f7a`). No hay todavía tags ni releases publicadas.
+- **Fase 3 — Rust Workspace Inspector:** implementada y publicada en `main`.
+- **Fase actual:** Fases 0–3 cerradas; la Fase 4 está planificada.
+- **CI:** GitHub Actions ejecuta formato, pruebas, Clippy y build release en cada push a `main`. No hay todavía tags ni releases publicadas.
 
 ## Características actuales
 
@@ -62,6 +63,25 @@ No es un editor de código multipropósito ni busca convertirse en un clon de VS
 - Identificación de pruebas fallidas e ignoradas.
 - Reejecución de pruebas fallidas.
 
+### Rust Workspace Inspector
+
+Inspector unificado en el panel inferior, con cinco secciones:
+
+- **Workspace:** resumen del workspace desde Cargo Metadata (nombre, raíz, manifiesto, paquetes, miembros, crates, targets y directorios); árbol expandible de paquetes y targets con detalle por paquete (versión, edición, raíces de crate, dependencias principales y features).
+- **Modules:** árbol de módulos construido con Tree-sitter desde las raíces de crate; reconoce `mod`, `pub mod`, módulos inline, `mod.rs`, archivos `nombre.rs`, `#[path]` y condiciones `cfg`/`cfg_attr`. Muestra visibilidad, archivo, ruta de módulo, padre, hijos y estado (resuelto, inline, condicional o sin resolver), con navegación al archivo y a la declaración.
+- **Dependencies:** grafo resuelto con `cargo metadata --format-version 1 --locked` (sin `--no-deps`, sin `cargo update` y sin modificar `Cargo.lock`); dependencias directas y transitivas, normales, de desarrollo, de compilación, opcionales, locales y Git, con versión solicitada y resuelta, features declaradas y activas, fuente, ruta local, filtro, modo offline y apertura de la declaración en `Cargo.toml`.
+- **Traits:** declaraciones de traits del workspace (visibilidad, supertraits, métodos requeridos y por defecto, tipos y constantes asociados) con búsqueda rápida; las implementaciones se consultan mediante `textDocument/implementation` de rust-analyzer, diferenciando resultados locales y externos.
+- **Toolchain:** herramientas detectadas (rustc, Cargo, rustup, rustfmt, Clippy, rust-analyzer y CodeLLDB) con ruta, versión, estado, toolchain y herramientas administradas por RSTX; toolchain del proyecto (`rust-toolchain`/`rust-toolchain.toml`, canal, toolchain activo, host, targets y componentes instalados). Es informativo: no instala, actualiza ni cambia toolchains.
+
+El inspector se abre desde **Project → Workspace Inspector**, la Command Palette (`Project: Workspace Inspector`), el botón `Inspector` de la barra superior o la pestaña **Inspector** del panel. Tiene actualización manual y se recarga al cambiar de workspace o al modificarse los manifiestos.
+
+Limitaciones conocidas del inspector:
+
+- El grafo de dependencias necesita un `Cargo.lock` actualizado; si falta o está desincronizado se muestra el error de Cargo.
+- La resolución de módulos es sintáctica (Tree-sitter), no semántica; los módulos con `cfg` se marcan como condicionales y los archivos no localizados como sin resolver. El escaneo tiene límites de tamaño y número de nodos.
+- Las implementaciones de traits dependen de rust-analyzer y pueden ser parciales.
+- El Toolchain Inspector no instala ni modifica herramientas; solo muestra información y la forma oficial de instalar lo que falta.
+
 ### Herramientas integradas
 
 - Terminal.
@@ -76,12 +96,11 @@ No es un editor de código multipropósito ni busca convertirse en un clon de VS
 | 0 | Base y arquitectura | Completada |
 | 1 | Rust Intelligence | Completada |
 | 2 | Cargo Center & Test Explorer | Implementada |
-| 3 | Rust Workspace Inspector | Planificada |
+| 3 | Rust Workspace Inspector | Implementada |
 | 4 | Professional Debugging & Git | Planificada |
 | 5 | Developer Experience | Planificada |
 | 6 | Performance, Distribution & Accessibility | Planificada |
 
-- **Fase 3 — Rust Workspace Inspector:** comprender la estructura del proyecto, módulos, dependencias, traits y toolchain.
 - **Fase 4 — Professional Debugging & Git:** ampliar las capacidades del depurador y la gestión integrada de Git.
 - **Fase 5 — Developer Experience:** mejorar temas, minimap, atajos, gestión de proyectos y experiencia de uso.
 - **Fase 6 — Performance, Distribution & Accessibility:** optimización, distribución, accesibilidad, pruebas prolongadas y preparación de versiones.
@@ -141,7 +160,7 @@ sudo apt-get install -y --no-install-recommends \
 Clonar, compilar y ejecutar:
 
 ```sh
-git clone https://github.com/Grabiel-z/RSTX.git
+git clone https://github.com/RSTX-Project/RSTX.git
 cd RSTX
 
 cargo build --release --bin rstx

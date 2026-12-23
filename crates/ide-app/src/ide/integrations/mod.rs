@@ -4,6 +4,7 @@ mod cargo;
 mod debug;
 mod explain;
 mod git;
+mod inspector;
 mod lsp;
 
 pub(crate) use cargo::*;

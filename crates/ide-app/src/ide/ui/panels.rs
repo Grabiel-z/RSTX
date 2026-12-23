@@ -146,6 +146,22 @@ pub(crate) fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl Into
     .child(debug_button(ide, cx, "toolbar.stop", DebugButton::Stop))
     .child(
         div()
+            .id("toolbar-inspector")
+            .mx_1()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .text_size(px(12.))
+            .text_color(rgb(0xaeb6c2))
+            .hover(|style| style.bg(rgb(0x2c313a)))
+            .cursor_pointer()
+            .on_click(cx.listener(|ide, _, _, cx| {
+                ide.execute_command(IdeCommand::WorkspaceInspector, None, cx);
+            }))
+            .child(ide.preferences.i18n.t("toolbar.inspector").to_owned()),
+    )
+    .child(
+        div()
             .id("toolbar-cargo-center")
             .mx_1()
             .px_2()
@@ -335,6 +351,18 @@ pub(crate) fn bottom_panel(
                 .text_color(rgb(0x9da5b4))
                 .child(
                     div()
+                        .id("panel-tab-inspector")
+                        .cursor_pointer()
+                        .child(ide.preferences.i18n.t("panel.inspector").to_owned())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|ide, _, _, cx| {
+                                ide.open_workspace_inspector(cx);
+                            }),
+                        ),
+                )
+                .child(
+                    div()
                         .id("panel-tab-cargo")
                         .cursor_pointer()
                         .child(ide.preferences.i18n.t("panel.cargo_center").to_owned())
@@ -431,6 +459,11 @@ pub(crate) fn bottom_panel(
                         ),
                 ),
         );
+    if ide.ui.panel_tab == PanelTab::Inspector {
+        ide.terminal.focused = false;
+        panel = panel.child(inspector_body(ide, cx));
+        return panel.into_any_element();
+    }
     if ide.ui.panel_tab == PanelTab::CargoCenter {
         ide.terminal.focused = false;
         panel = panel.child(cargo_center_body(ide, cx));

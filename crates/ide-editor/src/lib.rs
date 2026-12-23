@@ -9,6 +9,7 @@ use tree_sitter::{Language, Parser, Point, Query, QueryCursor, StreamingIterator
 
 mod buffer;
 mod files;
+mod insight;
 mod syntax;
 mod toml;
 
@@ -17,6 +18,10 @@ mod tests;
 
 pub use buffer::{BufferChange, EditorBuffer};
 pub use files::*;
+pub use insight::{
+    CrateRoot, ImplSummary, ModuleNode, ModuleStatus, TraitEntry, WorkspaceAnalysis,
+    analyze_workspace, impl_summary_at,
+};
 pub use syntax::{
     FoldRange, OutlineSymbol, SemanticModifiers, SourceLanguage, SyntaxDocument, SyntaxParseJob,
     SyntaxSpan, TokenKind, actual_to_visible_line, fold_range_for_line, hidden_line_ranges,

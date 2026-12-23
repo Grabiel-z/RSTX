@@ -5,8 +5,9 @@ use std::{
 };
 
 use ide_cargo::{
-    CargoExit, CargoProject, DiscoveredTest, TargetKind, TestOutcome, TestRunEvent, TestRunRequest,
-    TestScope, TestStreamEvent, TestSummary, discover_tests, load_metadata, run_test_request,
+    CargoExit, CargoProject, DependencyKind, DiscoveredTest, TargetKind, TestOutcome, TestRunEvent,
+    TestRunRequest, TestScope, TestStreamEvent, TestSummary, discover_tests, load_dependency_graph,
+    load_metadata, run_test_request,
 };
 use tokio::sync::watch;
 
@@ -469,4 +470,143 @@ mod tests {
         "test process {pid} must be killed after cancellation"
     );
     std::fs::remove_dir_all(root).expect("remove fixture");
+}
+
+fn create_inspector_workspace_fixture() -> PathBuf {
+    let root = unique_temp_dir("inspector-workspace");
+    write(
+        &root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"math\", \"helper\"]\n",
+    );
+    write(
+        &root.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\ndefault = []\nextra = []\n\n[dependencies]\nmath = { path = \"../math\" }\n\n[build-dependencies]\nmath = { path = \"../math\" }\n",
+    );
+    write(
+        &root.join("app/src/main.rs"),
+        "fn main() { println!(\"{}\", math::number()); }\n",
+    );
+    write(
+        &root.join("math/Cargo.toml"),
+        "[package]\nname = \"math\"\nversion = \"0.2.0\"\nedition = \"2021\"\n\n[features]\ndefault = []\nfancy_enabled = []\n\n[dependencies]\nhelper = { path = \"../helper\", features = [\"fancy\"] }\n\n[dev-dependencies]\nhelper = { path = \"../helper\" }\n",
+    );
+    write(
+        &root.join("math/src/lib.rs"),
+        "pub fn number() -> u32 { helper::value() }\n",
+    );
+    write(
+        &root.join("helper/Cargo.toml"),
+        "[package]\nname = \"helper\"\nversion = \"0.3.0\"\nedition = \"2021\"\n\n[features]\nfancy = []\n",
+    );
+    write(
+        &root.join("helper/src/lib.rs"),
+        "pub fn value() -> u32 { 42 }\n",
+    );
+    let status = std::process::Command::new("cargo")
+        .args(["generate-lockfile"])
+        .current_dir(&root)
+        .env("CARGO_TERM_COLOR", "never")
+        .status()
+        .expect("cargo generate-lockfile runs");
+    assert!(status.success(), "fixture lockfile generation succeeds");
+    root
+}
+
+#[tokio::test]
+async fn real_workspace_inspector_reads_metadata_and_dependency_graph() {
+    let root = create_inspector_workspace_fixture();
+    let project = load_metadata(&root).await.expect("metadata loads");
+    assert_eq!(project.packages.len(), 3);
+    let app = project.package("app").expect("app package");
+    assert_eq!(app.version, "0.1.0");
+    assert_eq!(app.edition.as_deref(), Some("2024"));
+    assert_eq!(app.targets.len(), 1);
+    assert_eq!(app.targets[0].kind, TargetKind::Bin);
+    assert!(app.features.contains_key("default"));
+    let app_math_kinds = app
+        .dependencies
+        .iter()
+        .filter(|dep| dep.name == "math")
+        .map(|dep| dep.kind)
+        .collect::<Vec<_>>();
+    assert!(app_math_kinds.contains(&DependencyKind::Normal));
+    assert!(app_math_kinds.contains(&DependencyKind::Build));
+    let app_math = app
+        .dependencies
+        .iter()
+        .find(|dep| dep.name == "math" && dep.kind == DependencyKind::Normal)
+        .expect("normal math dependency");
+    assert!(app_math.is_local());
+    assert_eq!(app_math.path.as_deref(), Some(root.join("math").as_path()));
+
+    let math = project.package("math").expect("math package");
+    assert_eq!(math.version, "0.2.0");
+    let helper_normal = math
+        .dependencies
+        .iter()
+        .find(|dep| dep.name == "helper" && dep.kind == DependencyKind::Normal)
+        .expect("normal helper dependency");
+    assert_eq!(helper_normal.features, ["fancy"]);
+    assert!(
+        math.dependencies
+            .iter()
+            .any(|dep| dep.name == "helper" && dep.kind == DependencyKind::Development)
+    );
+
+    let graph = load_dependency_graph(&root, false)
+        .await
+        .expect("dependency graph loads");
+    assert!(graph.workspace_nodes().count() >= 3);
+    let app_node = graph.node(&app.id).expect("app graph node");
+    let math_node = graph.node(&math.id).expect("math graph node");
+    assert_eq!(
+        app_node.kinds_for(&math.id),
+        [DependencyKind::Normal, DependencyKind::Build]
+    );
+    let helper_id = math_node
+        .dependencies
+        .iter()
+        .find(|edge| {
+            graph
+                .node(&edge.package_id)
+                .is_some_and(|node| node.name == "helper")
+        })
+        .map(|edge| edge.package_id.clone())
+        .expect("helper resolved node");
+    let helper_kinds = math_node.kinds_for(&helper_id);
+    assert!(helper_kinds.contains(&DependencyKind::Normal));
+    assert!(helper_kinds.contains(&DependencyKind::Development));
+    let helper_node = graph.node(&helper_id).expect("helper graph node");
+    assert_eq!(helper_node.version, "0.3.0");
+    assert!(helper_node.is_local());
+    let reachable = graph.reachable_dependencies(&app.id, 8, 100);
+    assert!(
+        reachable
+            .iter()
+            .any(|entry| entry.package_id == math.id && entry.depth == 1)
+    );
+    assert!(
+        reachable
+            .iter()
+            .any(|entry| entry.package_id == helper_id && entry.depth == 2)
+    );
+    assert!(!reachable.iter().any(|entry| entry.package_id == app.id));
+
+    let offline = load_dependency_graph(&root, true)
+        .await
+        .expect("offline graph uses local path dependencies");
+    assert_eq!(offline.nodes.len(), graph.nodes.len());
+
+    let missing_lock = unique_temp_dir("missing-lock");
+    write(
+        &missing_lock.join("Cargo.toml"),
+        "[package]\nname = \"missing-lock\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&missing_lock.join("src/lib.rs"), "");
+    let error = load_dependency_graph(&missing_lock, false)
+        .await
+        .expect_err("missing lockfile is reported");
+    assert!(error.to_string().contains("Cargo.lock"));
+    std::fs::remove_dir_all(&root).expect("remove fixture");
+    std::fs::remove_dir_all(&missing_lock).expect("remove fixture");
 }

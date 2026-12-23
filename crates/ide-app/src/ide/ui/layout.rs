@@ -4,6 +4,7 @@ pub(crate) const MENU_BAR_HEIGHT: f32 = 27.0;
 pub(crate) const TOP_BAR_HEIGHT: f32 = 33.0;
 pub(crate) const BOTTOM_PANEL_HEIGHT: f32 = 150.0;
 pub(crate) const CARGO_CENTER_PANEL_HEIGHT: f32 = 340.0;
+pub(crate) const INSPECTOR_PANEL_HEIGHT: f32 = 420.0;
 pub(crate) const STATUS_BAR_HEIGHT: f32 = 22.0;
 pub(crate) const EXPLORER_WIDTH: f32 = 220.0;
 pub(crate) const EDITOR_TAB_STRIP_HEIGHT: f32 = 1.0;
@@ -20,6 +21,8 @@ pub(crate) fn bottom_panel_height(ide: &RustIde) -> f32 {
         PanelTab::CargoCenter | PanelTab::TestExplorer
     ) {
         CARGO_CENTER_PANEL_HEIGHT
+    } else if ide.ui.panel_tab == PanelTab::Inspector {
+        INSPECTOR_PANEL_HEIGHT
     } else {
         BOTTOM_PANEL_HEIGHT
     }

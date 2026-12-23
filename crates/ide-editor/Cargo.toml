@@ -10,3 +10,8 @@ tree-sitter = "0.27"
 tree-sitter-rust = "0.24"
 tree-sitter-toml-ng = "0.7"
 taplo = "0.14"
+
+[dev-dependencies]
+tempfile = "3"
+ide-cargo = { path = "../ide-cargo" }
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "process"] }

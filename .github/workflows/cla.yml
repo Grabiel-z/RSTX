@@ -23,11 +23,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           path-to-signatures: 'signatures/cla.json'
-          path-to-document: 'https://github.com/Grabiel-z/RSTX/blob/main/CLA.md'
+          path-to-document: 'https://github.com/RSTX-Project/RSTX/blob/main/CLA.md'
           branch: 'main'
           allowlist: 'Grabiel-z,dependabot[bot]'
           custom-notsigned-prcomment: >-
             Gracias por tu contribución a **RSTX (Rust Text)**.
             Antes de poder fusionar este Pull Request, por favor lee el acuerdo de licencia para contribuidores en
-            [CLA.md](https://github.com/Grabiel-z/RSTX/blob/main/CLA.md) y responde con el siguiente comentario exacto:
+            [CLA.md](https://github.com/RSTX-Project/RSTX/blob/main/CLA.md) y responde con el siguiente comentario exacto:
             `I have read the CLA Document and I hereby sign the CLA`
