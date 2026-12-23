@@ -83,6 +83,8 @@ pub(crate) struct OpenDocument {
     pub(crate) fold_ranges: Vec<FoldRange>,
     pub(crate) fold_version: u64,
     pub(crate) folded_lines: HashSet<usize>,
+    pub(crate) semantic_revision: u64,
+    pub(crate) semantic_spans: Vec<SyntaxSpan>,
 }
 
 impl OpenDocument {
@@ -112,6 +114,8 @@ impl OpenDocument {
             fold_ranges: Vec::new(),
             fold_version: u64::MAX,
             folded_lines: HashSet::new(),
+            semantic_revision: 0,
+            semantic_spans: Vec::new(),
         }
     }
 
@@ -164,6 +168,23 @@ impl OpenDocument {
         self.highlight_cache.spans.clear();
     }
 
+    /// Stores semantic tokens for `revision` when the buffer has not changed.
+    pub(crate) fn set_semantic_spans(&mut self, revision: u64, spans: Vec<SyntaxSpan>) -> bool {
+        if revision != self.revision {
+            return false;
+        }
+        self.semantic_revision = revision;
+        self.semantic_spans = spans;
+        self.invalidate_highlight_cache();
+        true
+    }
+
+    pub(crate) fn clear_semantic_spans(&mut self) {
+        self.semantic_revision = 0;
+        self.semantic_spans.clear();
+        self.invalidate_highlight_cache();
+    }
+
     pub(crate) fn highlight_spans(&mut self, visible_range: Range<usize>) -> Vec<SyntaxSpan> {
         if self.safe_mode() {
             return Vec::new();
@@ -194,7 +215,34 @@ impl OpenDocument {
                 spans,
             };
         }
-        self.highlight_cache.spans.clone()
+        let base = &self.highlight_cache.spans;
+        if self.semantic_revision != self.revision || self.semantic_spans.is_empty() {
+            return base.clone();
+        }
+        let rope = self.buffer.text();
+        let len_lines = rope.len_lines();
+        let cache_start_byte = if cache_start >= len_lines {
+            rope.len_bytes()
+        } else {
+            rope.line_to_byte(cache_start)
+        };
+        let cache_end_byte = if cache_end >= len_lines {
+            rope.len_bytes()
+        } else {
+            rope.line_to_byte(cache_end)
+        };
+        let cache_bytes = cache_start_byte..cache_end_byte;
+        let overlay = self
+            .semantic_spans
+            .iter()
+            .filter(|span| span.range.end > cache_bytes.start && span.range.start < cache_bytes.end)
+            .map(|span| SyntaxSpan {
+                range: span.range.start.max(cache_bytes.start)..span.range.end.min(cache_bytes.end),
+                kind: span.kind,
+                modifiers: span.modifiers,
+            })
+            .collect::<Vec<_>>();
+        ide_editor::merge_syntax_spans(base, &overlay)
     }
 }
 

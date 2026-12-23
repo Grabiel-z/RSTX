@@ -29,6 +29,7 @@ mod completion;
 mod conversion;
 mod diagnostics;
 mod protocol;
+mod semantic;
 mod transport;
 mod workspace_edit;
 
@@ -36,12 +37,25 @@ mod workspace_edit;
 mod tests;
 
 pub use client::{LspClient, LspHandle};
-pub use completion::{CompletionEntry, completion_entries, completion_labels, parse_snippet};
+pub use completion::{
+    CompletionEntry, apply_completion_edits, completion_entries, completion_labels,
+    completion_workspace_edit, parse_snippet,
+};
 
-pub use conversion::{file_uri, text_change_range, uri_path, utf16_position};
+pub use conversion::{
+    file_uri, text_change_range, uri_path, utf16_position, utf16_position_to_char,
+};
 pub use protocol::{
-    QuickFix, SymbolEntry, definition_path_line, document_symbols_from_value, hover_text,
-    inlay_hint_text, quick_fixes, references_paths,
+    CallHierarchyCall, CallHierarchySymbol, MacroExpansion, NavigationTarget, QuickFix,
+    SymbolEntry, WorkspaceSymbolEntry, call_hierarchy_calls_from_value,
+    call_hierarchy_symbols_from_value, definition_path_line, document_symbols_from_value,
+    hover_text, inlay_hint_text, macro_expansion_from_value, navigation_targets_from_value,
+    quick_fixes, references_paths, workspace_symbols_from_value,
+};
+pub(crate) use semantic::server_capabilities_from_initialize;
+pub use semantic::{
+    MAX_SEMANTIC_TOKENS, SemanticToken, SemanticTokensLegend, ServerCapabilities,
+    decode_semantic_tokens,
 };
 pub use workspace_edit::{
     WorkspaceEditOutcome, WorkspaceResourceUpdate, apply_lsp_text_edits, apply_workspace_edit,

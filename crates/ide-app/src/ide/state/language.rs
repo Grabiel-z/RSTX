@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) type SemanticTokensReply = Result<Option<(u64, Vec<ide_lsp::SemanticToken>)>, String>;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HoverAnchor {
     pub(crate) line: usize,
@@ -29,6 +31,24 @@ pub(crate) enum LspRequestKind {
     Hover,
     Completion,
     InlayHints,
+    WorkspaceSymbols,
+    MacroExpansion,
+    SemanticTokens,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CallDirection {
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CallHierarchyState {
+    pub(crate) root: ide_lsp::CallHierarchySymbol,
+    pub(crate) direction: CallDirection,
+    pub(crate) items: Vec<ide_lsp::CallHierarchyCall>,
+    pub(crate) index: usize,
+    pub(crate) loading: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -165,6 +185,46 @@ pub(crate) enum LspCommand {
         request_id: Option<u64>,
         reply: tokio::sync::oneshot::Sender<Option<String>>,
     },
+    TypeDefinition {
+        path: PathBuf,
+        position: ide_lsp::Position,
+        reply: tokio::sync::oneshot::Sender<Vec<ide_lsp::NavigationTarget>>,
+    },
+    Implementation {
+        path: PathBuf,
+        position: ide_lsp::Position,
+        reply: tokio::sync::oneshot::Sender<Vec<ide_lsp::NavigationTarget>>,
+    },
+    WorkspaceSymbols {
+        query: String,
+        request_id: Option<u64>,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<ide_lsp::WorkspaceSymbolEntry>, String>>,
+    },
+    PrepareCallHierarchy {
+        path: PathBuf,
+        position: ide_lsp::Position,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<ide_lsp::CallHierarchySymbol>, String>>,
+    },
+    IncomingCalls {
+        item: ide_lsp::CallHierarchySymbol,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<ide_lsp::CallHierarchyCall>, String>>,
+    },
+    OutgoingCalls {
+        item: ide_lsp::CallHierarchySymbol,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<ide_lsp::CallHierarchyCall>, String>>,
+    },
+    ExpandMacro {
+        path: PathBuf,
+        position: ide_lsp::Position,
+        request_id: Option<u64>,
+        reply: tokio::sync::oneshot::Sender<Result<Option<ide_lsp::MacroExpansion>, String>>,
+    },
+    SemanticTokens {
+        path: PathBuf,
+        revision: u64,
+        request_id: Option<u64>,
+        reply: tokio::sync::oneshot::Sender<SemanticTokensReply>,
+    },
 }
 
 /// Language intelligence state: LSP actor, diagnostics, completion, hover,
@@ -199,6 +259,17 @@ pub(crate) struct LanguageState {
     pub(crate) hover_anchor: Option<HoverAnchor>,
     pub(crate) path_completions: Vec<String>,
     pub(crate) path_completion_generation: u64,
+    pub(crate) workspace_symbol_request_id: Option<u64>,
+    pub(crate) workspace_symbol_generation: u64,
+    pub(crate) workspace_symbols: Vec<ide_lsp::WorkspaceSymbolEntry>,
+    pub(crate) call_hierarchy: Option<CallHierarchyState>,
+    pub(crate) call_hierarchy_generation: u64,
+    pub(crate) macro_request_id: Option<u64>,
+    pub(crate) macro_generation: u64,
+    pub(crate) semantic_request_id: Option<u64>,
+    pub(crate) semantic_generation: u64,
+    pub(crate) semantic_supported: Option<bool>,
+    pub(crate) error_explanations: Vec<(String, String)>,
 }
 
 impl LanguageState {
@@ -209,4 +280,72 @@ impl LanguageState {
             ..Self::default()
         }
     }
+}
+
+/// Maps a semantic token type name from the server legend to an editor role.
+pub(crate) fn semantic_token_kind(token_type: &str) -> TokenKind {
+    match token_type {
+        "namespace" | "module" | "toolModule" => TokenKind::Module,
+        "type" | "class" | "enum" | "interface" | "struct" | "union" | "typeParameter"
+        | "typeAlias" | "builtin" => TokenKind::Type,
+        "parameter" => TokenKind::Parameter,
+        "variable" | "selfKeyword" | "local" => TokenKind::Variable,
+        "property" | "enumMember" | "field" | "event" => TokenKind::Property,
+        "function" => TokenKind::Function,
+        "method" => TokenKind::Method,
+        "macro" | "procMacro" | "derive" | "deriveHelper" => TokenKind::Macro,
+        "keyword" | "modifier" | "operator" => TokenKind::Keyword,
+        "comment" | "documentation" => TokenKind::Comment,
+        "string" | "regexp" | "formatSpecifier" | "escapeSequence" => TokenKind::String,
+        "number" => TokenKind::Number,
+        "lifetime" | "label" => TokenKind::Lifetime,
+        "attribute" | "builtinAttribute" | "decorator" => TokenKind::Attribute,
+        _ => TokenKind::Plain,
+    }
+}
+
+fn utf16_column_to_chars(line: &str, column: u32) -> usize {
+    let mut utf16 = 0u32;
+    let mut chars = 0usize;
+    for character in line.chars() {
+        if utf16 >= column {
+            break;
+        }
+        utf16 = utf16.saturating_add(character.len_utf16() as u32);
+        chars += 1;
+    }
+    chars
+}
+
+/// Converts semantic tokens (UTF-16 LSP coordinates) into byte spans for the
+/// current document text.
+pub(crate) fn semantic_spans_from_tokens(
+    rope: &Rope,
+    tokens: &[ide_lsp::SemanticToken],
+) -> Vec<SyntaxSpan> {
+    let mut spans = Vec::with_capacity(tokens.len());
+    for token in tokens.iter().take(ide_lsp::MAX_SEMANTIC_TOKENS) {
+        let line_index = token.line as usize;
+        if line_index >= rope.len_lines() || token.length == 0 {
+            continue;
+        }
+        let line = rope.line(line_index).to_string();
+        let start_chars = utf16_column_to_chars(&line, token.start);
+        let end_chars = utf16_column_to_chars(&line, token.start.saturating_add(token.length));
+        if end_chars <= start_chars {
+            continue;
+        }
+        let line_start = rope.line_to_char(line_index);
+        let start = rope.char_to_byte((line_start + start_chars).min(rope.len_chars()));
+        let end = rope.char_to_byte((line_start + end_chars).min(rope.len_chars()));
+        if start >= end {
+            continue;
+        }
+        spans.push(SyntaxSpan {
+            range: start..end,
+            kind: semantic_token_kind(&token.token_type),
+            modifiers: SemanticModifiers::from_names(&token.modifiers),
+        });
+    }
+    spans
 }

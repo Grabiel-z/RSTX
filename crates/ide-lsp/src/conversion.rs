@@ -24,6 +24,35 @@ pub fn text_change_range(source: &str, start_char: usize, old_end_char: usize) -
     )
 }
 
+/// Converts an LSP UTF-16 position into a character index in `source`.
+pub fn utf16_position_to_char(source: &str, position: Position) -> usize {
+    let mut line_start = 0usize;
+    let mut chars = 0usize;
+    for _ in 0..position.line {
+        let Some(newline) = source[line_start..].find('\n') else {
+            return source.chars().count();
+        };
+        chars += source[line_start..line_start + newline].chars().count() + 1;
+        line_start += newline + 1;
+    }
+    let line = source[line_start..]
+        .split_once('\n')
+        .map_or(&source[line_start..], |(line, _)| line);
+    let mut utf16 = 0usize;
+    let mut line_chars = 0usize;
+    for character in line.chars() {
+        if utf16 + character.len_utf16() > position.character as usize {
+            break;
+        }
+        utf16 += character.len_utf16();
+        line_chars += 1;
+        if utf16 == position.character as usize {
+            break;
+        }
+    }
+    chars + line_chars
+}
+
 pub fn file_uri(path: &Path) -> Result<Uri> {
     let url = url::Url::from_file_path(path)
         .map_err(|_| anyhow::anyhow!("path cannot be represented as a file URI"))?;

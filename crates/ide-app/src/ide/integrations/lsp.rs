@@ -39,6 +39,14 @@ impl RustIde {
                         ide.language.hover_request_id = None;
                         ide.language.completion_request_id = None;
                         ide.language.inlay_request_id = None;
+                        ide.language.semantic_request_id = None;
+                        ide.language.semantic_supported = None;
+                        ide.language.semantic_generation =
+                            ide.language.semantic_generation.wrapping_add(1);
+                        for tab in &mut ide.workspace.tabs {
+                            tab.clear_semantic_spans();
+                        }
+                        ide.schedule_semantic_tokens(cx);
                     }
                 })
                 .ok();
@@ -199,6 +207,65 @@ impl RustIde {
                             } else { None };
                             let _ = reply.send(text);
                         }
+                        LspCommand::TypeDefinition { path, position, reply } => {
+                            let targets = if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                client.type_definition(&uri, position).await.unwrap_or_default()
+                            } else { Vec::new() };
+                            let _ = reply.send(targets);
+                        }
+                        LspCommand::Implementation { path, position, reply } => {
+                            let targets = if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                client.implementation(&uri, position).await.unwrap_or_default()
+                            } else { Vec::new() };
+                            let _ = reply.send(targets);
+                        }
+                        LspCommand::WorkspaceSymbols { query, request_id, reply } => {
+                            let result = if !client.capabilities().supports_workspace_symbols {
+                                Err("language server does not support workspace symbols".to_owned())
+                            } else {
+                                client.workspace_symbols_with_id(request_id, &query).await.map_err(|error| error.to_string())
+                            };
+                            let _ = reply.send(result);
+                        }
+                        LspCommand::PrepareCallHierarchy { path, position, reply } => {
+                            let result = if !client.capabilities().supports_call_hierarchy {
+                                Err("language server does not support call hierarchy".to_owned())
+                            } else if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                client.prepare_call_hierarchy(&uri, position).await.map_err(|error| error.to_string())
+                            } else { Ok(Vec::new()) };
+                            let _ = reply.send(result);
+                        }
+                        LspCommand::IncomingCalls { item, reply } => {
+                            let result = if !client.capabilities().supports_call_hierarchy {
+                                Err("language server does not support call hierarchy".to_owned())
+                            } else {
+                                client.incoming_calls(&item).await.map_err(|error| error.to_string())
+                            };
+                            let _ = reply.send(result);
+                        }
+                        LspCommand::OutgoingCalls { item, reply } => {
+                            let result = if !client.capabilities().supports_call_hierarchy {
+                                Err("language server does not support call hierarchy".to_owned())
+                            } else {
+                                client.outgoing_calls(&item).await.map_err(|error| error.to_string())
+                            };
+                            let _ = reply.send(result);
+                        }
+                        LspCommand::ExpandMacro { path, position, request_id, reply } => {
+                            let result = if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                client.expand_macro_with_id(request_id, &uri, position).await.map_err(|error| error.to_string())
+                            } else { Ok(None) };
+                            let _ = reply.send(result);
+                        }
+                        LspCommand::SemanticTokens { path, revision, request_id, reply } => {
+                            let _ = request_id;
+                            let result = if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                client.semantic_tokens_full(&uri).await
+                                    .map(|tokens| tokens.map(|tokens| (revision, tokens)))
+                                    .map_err(|error| error.to_string())
+                            } else { Ok(None) };
+                            let _ = reply.send(result);
+                        }
                     }
                     let diagnostics: Vec<(PathBuf, Vec<ide_lsp::Diagnostic>)> = client.take_diagnostics().into_iter().filter_map(|(uri, diagnostics)| ide_lsp::uri_path(&uri).map(|path| (path, diagnostics))).collect();
                     if !diagnostics.is_empty() { let _ = updates.send(LspActorUpdate::Diagnostics(diagnostics)); }
@@ -294,6 +361,9 @@ impl RustIde {
             LspRequestKind::Hover => self.language.hover_request_id.take(),
             LspRequestKind::Completion => self.language.completion_request_id.take(),
             LspRequestKind::InlayHints => self.language.inlay_request_id.take(),
+            LspRequestKind::WorkspaceSymbols => self.language.workspace_symbol_request_id.take(),
+            LspRequestKind::MacroExpansion => self.language.macro_request_id.take(),
+            LspRequestKind::SemanticTokens => self.language.semantic_request_id.take(),
         };
         if let (Some(id), Some(control)) = (id, &self.language.lsp_control) {
             let _ = control.cancel.send(id);
@@ -339,6 +409,7 @@ impl RustIde {
             self.cancel_lsp_request(LspRequestKind::Completion);
             self.cancel_lsp_request(LspRequestKind::Hover);
             self.cancel_lsp_request(LspRequestKind::InlayHints);
+            self.schedule_semantic_tokens(cx);
         }
         let Some(sender) = self.language.lsp_sender.clone() else {
             return;
@@ -1222,4 +1293,571 @@ pub(crate) fn complete_project_paths(
     matches.sort();
     matches.truncate(40);
     matches
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum NavigationDestination {
+    TypeDefinition,
+    Implementation,
+}
+
+impl RustIde {
+    pub(crate) fn go_to_type_definition(&mut self, cx: &mut Context<Self>) {
+        self.request_navigation(NavigationDestination::TypeDefinition, cx);
+    }
+
+    pub(crate) fn go_to_implementation(&mut self, cx: &mut Context<Self>) {
+        self.request_navigation(NavigationDestination::Implementation, cx);
+    }
+
+    fn request_navigation(&mut self, destination: NavigationDestination, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_document() else {
+            return;
+        };
+        if !tab.lsp_enabled() {
+            return;
+        }
+        let path = tab.path.clone();
+        let position = cursor_lsp_position(&tab.buffer);
+        let Some(sender) = self.language.lsp_sender.clone() else {
+            self.ui.status = self.preferences.i18n.t("lsp.unavailable").to_owned();
+            cx.notify();
+            return;
+        };
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let sent = match destination {
+            NavigationDestination::TypeDefinition => sender.send(LspCommand::TypeDefinition {
+                path,
+                position,
+                reply,
+            }),
+            NavigationDestination::Implementation => sender.send(LspCommand::Implementation {
+                path,
+                position,
+                reply,
+            }),
+        };
+        if sent.is_err() {
+            self.ui.status = self.preferences.i18n.t("lsp.unavailable").to_owned();
+            cx.notify();
+            return;
+        }
+        let title = self.preferences.i18n.t(match destination {
+            NavigationDestination::TypeDefinition => "goto.type_definition",
+            NavigationDestination::Implementation => "goto.implementation",
+        });
+        let title = title.to_owned();
+        cx.spawn(async move |this, cx| {
+            let targets = response.await.unwrap_or_default();
+            this.update(cx, |ide, cx| {
+                ide.present_navigation_targets(targets, &title, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn present_navigation_targets(
+        &mut self,
+        targets: Vec<ide_lsp::NavigationTarget>,
+        title: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match targets.len() {
+            0 => {
+                self.ui.status = self.preferences.i18n.t("lsp.no_results").to_owned();
+            }
+            1 => self.open_location(&targets[0], cx),
+            _ => {
+                self.cancel_search();
+                self.ui.navigation_title = title.to_owned();
+                self.ui.navigation_picker = targets;
+                self.ui.command_index = 0;
+                self.ui.query.clear();
+                self.ui.code_view = None;
+                self.ui.modal = Some(Modal::NavigationPicker);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_navigation_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self
+            .ui
+            .navigation_picker
+            .get(self.ui.command_index)
+            .cloned()
+        else {
+            self.ui.modal = None;
+            cx.notify();
+            return;
+        };
+        self.ui.navigation_picker.clear();
+        self.open_location(&target, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_workspace_symbols(&mut self, cx: &mut Context<Self>) {
+        self.cancel_search();
+        self.ui.modal = Some(Modal::WorkspaceSymbols);
+        self.ui.query.clear();
+        self.ui.command_index = 0;
+        self.ui.code_view = None;
+        self.language.workspace_symbols.clear();
+        if self.language.lsp_sender.is_none() {
+            self.ui.status = self.preferences.i18n.t("lsp.unavailable").to_owned();
+            cx.notify();
+            return;
+        }
+        self.request_workspace_symbols(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn update_workspace_symbols(&mut self, cx: &mut Context<Self>) {
+        if self.language.workspace_symbol_generation == 0 && self.ui.query.is_empty() {
+            return;
+        }
+        self.request_workspace_symbols(cx);
+    }
+
+    fn request_workspace_symbols(&mut self, cx: &mut Context<Self>) {
+        self.cancel_lsp_request(LspRequestKind::WorkspaceSymbols);
+        let Some(sender) = self.language.lsp_sender.clone() else {
+            return;
+        };
+        self.language.workspace_symbol_generation =
+            self.language.workspace_symbol_generation.wrapping_add(1);
+        let generation = self.language.workspace_symbol_generation;
+        let query = self.ui.query.trim().to_owned();
+        let request_id = self.start_lsp_request();
+        self.language.workspace_symbol_request_id = request_id;
+        let (reply, response) = tokio::sync::oneshot::channel();
+        if sender
+            .send(LspCommand::WorkspaceSymbols {
+                query,
+                request_id,
+                reply,
+            })
+            .is_err()
+        {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let result = response
+                .await
+                .unwrap_or_else(|_| Err("language server unavailable".to_owned()));
+            this.update(cx, |ide, cx| {
+                if ide.language.workspace_symbol_generation != generation {
+                    return;
+                }
+                ide.language.workspace_symbol_request_id = None;
+                match result {
+                    Ok(symbols) => {
+                        let root = &ide.workspace.root;
+                        ide.language.workspace_symbols = symbols
+                            .into_iter()
+                            .filter(|symbol| symbol.path.starts_with(root))
+                            .collect();
+                        ide.ui.command_index = 0;
+                    }
+                    Err(error) => {
+                        ide.ui.status = format!(
+                            "{}: {error}",
+                            ide.preferences.i18n.t("workspace_symbols.unavailable")
+                        );
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_workspace_symbol_selection(&mut self, cx: &mut Context<Self>) {
+        let query = self.ui.query.to_lowercase();
+        let Some(symbol) = self
+            .language
+            .workspace_symbols
+            .iter()
+            .filter(|symbol| workspace_symbol_matches(symbol, &query))
+            .nth(self.ui.command_index)
+            .cloned()
+        else {
+            self.ui.modal = None;
+            cx.notify();
+            return;
+        };
+        let target = ide_lsp::NavigationTarget {
+            path: symbol.path,
+            line: symbol.line,
+            character: symbol.character,
+        };
+        self.open_location(&target, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_call_hierarchy(&mut self, direction: CallDirection, cx: &mut Context<Self>) {
+        if self.ui.modal == Some(Modal::CallHierarchy) && self.language.call_hierarchy.is_some() {
+            self.expand_call_hierarchy(direction, cx);
+            return;
+        }
+        let Some(tab) = self.active_document() else {
+            return;
+        };
+        if !tab.lsp_enabled() {
+            return;
+        }
+        let path = tab.path.clone();
+        let position = cursor_lsp_position(&tab.buffer);
+        let Some(sender) = self.language.lsp_sender.clone() else {
+            self.ui.status = self.preferences.i18n.t("lsp.unavailable").to_owned();
+            cx.notify();
+            return;
+        };
+        let (reply, response) = tokio::sync::oneshot::channel();
+        if sender
+            .send(LspCommand::PrepareCallHierarchy {
+                path,
+                position,
+                reply,
+            })
+            .is_err()
+        {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let result = response
+                .await
+                .unwrap_or_else(|_| Err("language server unavailable".to_owned()));
+            this.update(cx, |ide, cx| match result {
+                Ok(symbols) => {
+                    if let Some(symbol) = symbols.into_iter().next() {
+                        ide.request_call_hierarchy(symbol, direction, cx);
+                    } else {
+                        ide.ui.status = ide
+                            .preferences
+                            .i18n
+                            .t("call_hierarchy.no_symbol")
+                            .to_owned();
+                    }
+                }
+                Err(error) => {
+                    ide.ui.status = format!(
+                        "{}: {error}",
+                        ide.preferences.i18n.t("call_hierarchy.unavailable")
+                    );
+                }
+            })
+            .ok();
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn expand_call_hierarchy(
+        &mut self,
+        direction: CallDirection,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.language.call_hierarchy.as_ref().and_then(|state| {
+            state
+                .items
+                .get(state.index)
+                .map(|call| call.symbol.clone())
+                .or_else(|| state.items.is_empty().then(|| state.root.clone()))
+        });
+        if let Some(symbol) = selected {
+            self.request_call_hierarchy(symbol, direction, cx);
+        }
+    }
+
+    pub(crate) fn request_call_hierarchy(
+        &mut self,
+        symbol: ide_lsp::CallHierarchySymbol,
+        direction: CallDirection,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sender) = self.language.lsp_sender.clone() else {
+            self.ui.status = self.preferences.i18n.t("lsp.unavailable").to_owned();
+            cx.notify();
+            return;
+        };
+        self.cancel_search();
+        self.ui.query.clear();
+        self.ui.code_view = None;
+        self.language.call_hierarchy_generation =
+            self.language.call_hierarchy_generation.wrapping_add(1);
+        let generation = self.language.call_hierarchy_generation;
+        self.language.call_hierarchy = Some(CallHierarchyState {
+            root: symbol.clone(),
+            direction,
+            items: Vec::new(),
+            index: 0,
+            loading: true,
+        });
+        self.ui.modal = Some(Modal::CallHierarchy);
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let sent = match direction {
+            CallDirection::Incoming => sender.send(LspCommand::IncomingCalls {
+                item: symbol,
+                reply,
+            }),
+            CallDirection::Outgoing => sender.send(LspCommand::OutgoingCalls {
+                item: symbol,
+                reply,
+            }),
+        };
+        if sent.is_err() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let result = response
+                .await
+                .unwrap_or_else(|_| Err("language server unavailable".to_owned()));
+            this.update(cx, |ide, cx| {
+                if ide.language.call_hierarchy_generation != generation {
+                    return;
+                }
+                let message = match &result {
+                    Ok(_) => None,
+                    Err(error) => Some(format!(
+                        "{}: {error}",
+                        ide.preferences.i18n.t("call_hierarchy.unavailable")
+                    )),
+                };
+                if let Some(state) = ide.language.call_hierarchy.as_mut() {
+                    state.loading = false;
+                    match result {
+                        Ok(calls) => {
+                            state.items = calls;
+                            state.index = 0;
+                        }
+                        Err(_) => {
+                            state.items.clear();
+                        }
+                    }
+                }
+                if let Some(message) = message {
+                    ide.ui.status = message;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn select_call_hierarchy(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self
+            .language
+            .call_hierarchy
+            .as_ref()
+            .and_then(|state| state.items.get(state.index))
+            .map(|call| ide_lsp::NavigationTarget {
+                path: call.symbol.path.clone(),
+                line: call.call_lines.first().copied().unwrap_or(call.symbol.line),
+                character: call.symbol.character,
+            })
+        else {
+            return;
+        };
+        self.language.call_hierarchy = None;
+        self.open_location(&target, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn expand_macro_at_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_document() else {
+            return;
+        };
+        if !tab.lsp_enabled() {
+            return;
+        }
+        let path = tab.path.clone();
+        let position = cursor_lsp_position(&tab.buffer);
+        let Some(sender) = self.language.lsp_sender.clone() else {
+            self.ui.status = self.preferences.i18n.t("lsp.unavailable").to_owned();
+            cx.notify();
+            return;
+        };
+        self.cancel_lsp_request(LspRequestKind::MacroExpansion);
+        self.language.macro_generation = self.language.macro_generation.wrapping_add(1);
+        let generation = self.language.macro_generation;
+        let request_id = self.start_lsp_request();
+        self.language.macro_request_id = request_id;
+        let (reply, response) = tokio::sync::oneshot::channel();
+        if sender
+            .send(LspCommand::ExpandMacro {
+                path,
+                position,
+                request_id,
+                reply,
+            })
+            .is_err()
+        {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let result = response
+                .await
+                .unwrap_or_else(|_| Err("language server unavailable".to_owned()));
+            this.update(cx, |ide, cx| {
+                if ide.language.macro_generation != generation {
+                    return;
+                }
+                ide.language.macro_request_id = None;
+                match result {
+                    Ok(Some(expansion)) => {
+                        let title = ide.preferences.i18n.t("macro.title").to_owned();
+                        ide.ui.code_view = Some(CodeView {
+                            title: format!("{title} · {}", expansion.name),
+                            subtitle: expansion.name,
+                            code: expansion.expansion,
+                            language: SourceLanguage::Rust,
+                            copyable: true,
+                        });
+                        ide.ui.modal = Some(Modal::CodeView);
+                        ide.ui.query.clear();
+                    }
+                    Ok(None) => {
+                        ide.ui.status = ide.preferences.i18n.t("macro.no_expansion").to_owned();
+                    }
+                    Err(error) => {
+                        ide.ui.status =
+                            format!("{}: {error}", ide.preferences.i18n.t("macro.failed"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn schedule_semantic_tokens(&mut self, cx: &mut Context<Self>) {
+        if self.language.semantic_supported == Some(false) {
+            return;
+        }
+        let Some(tab) = self.active_document() else {
+            return;
+        };
+        if !tab.lsp_enabled()
+            || tab
+                .path
+                .extension()
+                .is_none_or(|extension| extension != "rs")
+        {
+            return;
+        }
+        let path = tab.path.clone();
+        let revision = tab.revision;
+        self.cancel_lsp_request(LspRequestKind::SemanticTokens);
+        self.language.semantic_generation = self.language.semantic_generation.wrapping_add(1);
+        let generation = self.language.semantic_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let request = this
+                .update(cx, |ide, _| {
+                    if ide.language.semantic_generation != generation {
+                        return None;
+                    }
+                    let sender = ide.language.lsp_sender.clone()?;
+                    let tab = ide
+                        .workspace
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.path == path && tab.revision == revision)?;
+                    let _ = tab;
+                    ide.cancel_lsp_request(LspRequestKind::SemanticTokens);
+                    let request_id = ide.start_lsp_request();
+                    ide.language.semantic_request_id = request_id;
+                    let (reply, response) = tokio::sync::oneshot::channel();
+                    sender
+                        .send(LspCommand::SemanticTokens {
+                            path: path.clone(),
+                            revision,
+                            request_id,
+                            reply,
+                        })
+                        .ok()?;
+                    Some(response)
+                })
+                .ok()
+                .flatten();
+            let Some(response) = request else {
+                return;
+            };
+            let result = response
+                .await
+                .unwrap_or_else(|_| Err("language server unavailable".to_owned()));
+            this.update(cx, |ide, cx| {
+                if ide.language.semantic_generation != generation {
+                    return;
+                }
+                ide.language.semantic_request_id = None;
+                match result {
+                    Ok(Some((revision, tokens))) => {
+                        ide.language.semantic_supported = Some(true);
+                        if let Some(tab) =
+                            ide.workspace.tabs.iter_mut().find(|tab| tab.path == path)
+                            && tab.revision == revision
+                        {
+                            let rope = tab.buffer.text().clone();
+                            let spans = semantic_spans_from_tokens(&rope, &tokens);
+                            if tab.set_semantic_spans(revision, spans) {
+                                cx.notify();
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        ide.language.semantic_supported = Some(false);
+                        for tab in &mut ide.workspace.tabs {
+                            tab.clear_semantic_spans();
+                        }
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        // Keep the Tree-sitter highlighting as the fallback.
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn copy_code_view(&mut self, cx: &mut Context<Self>) {
+        if let Some(code) = self.ui.code_view.as_ref().map(|view| view.code.clone()) {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(code));
+            self.ui.status = self.preferences.i18n.t("intel.copied").to_owned();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_code_view(&mut self, cx: &mut Context<Self>) {
+        if self.ui.modal == Some(Modal::CodeView) {
+            self.ui.modal = None;
+            self.ui.code_view = None;
+            cx.notify();
+        }
+    }
+}
+
+pub(crate) fn workspace_symbol_matches(
+    symbol: &ide_lsp::WorkspaceSymbolEntry,
+    query: &str,
+) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    fuzzy_match(&symbol.name, query)
+        || fuzzy_match(&symbol.container, query)
+        || fuzzy_match(&symbol.kind, query)
+        || fuzzy_match(&symbol.path.to_string_lossy(), query)
 }

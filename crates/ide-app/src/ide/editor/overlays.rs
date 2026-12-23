@@ -59,7 +59,7 @@ pub(crate) fn completion_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) -> 
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |ide, _, _, cx| {
-                        ide.accept_completion(&completion.insert_text, &completion.tabstops, cx);
+                        ide.accept_completion_entry(&completion, cx);
                         ide.language.completions.clear();
                         cx.notify();
                     }),
@@ -199,12 +199,14 @@ pub(crate) fn rename_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl
 pub(crate) enum HoverBlock {
     Code { language: String, code: String },
     Rule,
+    Heading(String),
     Paragraph(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HoverInline {
     Text(String),
+    Strong(String),
     Code(String),
     Link(String),
 }
@@ -228,6 +230,14 @@ pub(crate) fn parse_hover_markdown(source: &str) -> Vec<HoverBlock> {
                 in_code = false;
             } else {
                 code_lines.push(line.to_owned());
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') && trimmed.trim_start_matches('#').starts_with(' ') {
+            flush_hover_paragraph(&mut paragraph, &mut blocks);
+            let heading = trimmed.trim_start_matches('#').trim();
+            if !heading.is_empty() {
+                blocks.push(HoverBlock::Heading(heading.to_owned()));
             }
             continue;
         }
@@ -289,6 +299,17 @@ pub(crate) fn parse_hover_inline(text: &str) -> Vec<HoverInline> {
             plain.push(character);
             index += 1 + character.len_utf8();
             continue;
+        }
+        if rest.starts_with("**")
+            && let Some(end) = rest[2..].find("**")
+        {
+            let strong = &rest[2..2 + end];
+            if !strong.is_empty() {
+                push_hover_plain(&mut spans, &mut plain);
+                spans.push(HoverInline::Strong(strong.trim().to_owned()));
+                index += 2 + end + 2;
+                continue;
+            }
         }
         if rest.starts_with('`') {
             let ticks = rest.bytes().take_while(|byte| *byte == b'`').count();
@@ -403,6 +424,18 @@ pub(crate) fn hover_paragraph(paragraph: &str) -> gpui::AnyElement {
                             .flex_none()
                             .whitespace_nowrap()
                             .text_color(rgb(0x61afef))
+                            .child(token),
+                    );
+                }
+            }
+            HoverInline::Strong(text) => {
+                for token in split_hover_tokens(&text) {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xd7dae0))
                             .child(token),
                     );
                 }
@@ -576,6 +609,14 @@ pub(crate) fn hover_popup_estimated_height(blocks: &[HoverBlock]) -> f32 {
         }
         height += match block {
             HoverBlock::Rule => RULE_HEIGHT,
+            HoverBlock::Heading(heading) => {
+                let lines = heading
+                    .chars()
+                    .count()
+                    .div_ceil(PARAGRAPH_CHARS_PER_LINE)
+                    .max(1);
+                lines as f32 * LINE_HEIGHT + 4.0
+            }
             HoverBlock::Paragraph(paragraph) => {
                 let lines = paragraph
                     .chars()
@@ -666,6 +707,16 @@ pub(crate) fn hover_popup(ide: &RustIde, window: &Window) -> impl IntoElement {
         match block {
             HoverBlock::Rule => {
                 popup = popup.child(div().flex_none().h(px(1.)).my(px(6.)).bg(rgb(0x3e4451)));
+            }
+            HoverBlock::Heading(heading) => {
+                popup = popup.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xd7dae0))
+                        .child(heading.clone()),
+                );
             }
             HoverBlock::Paragraph(paragraph) => {
                 popup = popup.child(hover_paragraph(paragraph));

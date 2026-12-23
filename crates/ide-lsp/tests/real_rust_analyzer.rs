@@ -331,3 +331,624 @@ while True:
         "server exit should surface as an LSP error"
     );
 }
+
+fn position_of(source: &str, needle: &str, occurrence: usize) -> Position {
+    let mut from = 0;
+    let mut index = 0;
+    loop {
+        let found = source[from..]
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing `{needle}` occurrence {occurrence}"));
+        let offset = from + found;
+        if index == occurrence {
+            let before = &source[..offset];
+            let line = before.matches('\n').count() as u32;
+            let line_start = before.rfind('\n').map_or(0, |position| position + 1);
+            let character = source[line_start..offset].encode_utf16().count() as u32;
+            return Position::new(line, character);
+        }
+        index += 1;
+        from = offset + needle.len();
+    }
+}
+
+#[tokio::test]
+async fn real_rust_analyzer_rust_intelligence_features() {
+    let Some(server) = rust_analyzer() else {
+        eprintln!(
+            "skipping real rust-analyzer intelligence check: set RUST_ANALYZER_PATH or install rust-analyzer in PATH"
+        );
+        return;
+    };
+    let project = tempfile::tempdir().expect("temporary project");
+    let project_path = project.path();
+    std::fs::create_dir_all(project_path.join("src")).expect("project source directory");
+    std::fs::write(
+        project_path.join("Cargo.toml"),
+        "[package]\nname = 'rstx-intel-check'\nversion = '0.1.0'\nedition = '2021'\n",
+    )
+    .expect("manifest");
+    let shapes_source = r#"pub trait Shape {
+    fn area(&self) -> f64;
+}
+
+#[derive(Debug, Clone)]
+pub struct Circle {
+    pub radius: f64,
+}
+
+pub struct Square {
+    pub side: f64,
+}
+
+impl Shape for Circle {
+    fn area(&self) -> f64 {
+        3.14 * self.radius * self.radius
+    }
+}
+
+impl Shape for Square {
+    fn area(&self) -> f64 {
+        self.side * self.side
+    }
+}
+"#;
+    let util_source = r#"#[macro_export]
+macro_rules! twice {
+    ($value:expr) => {
+        $value * 2
+    };
+}
+
+/// Utility function with documentation.
+pub fn utility() -> i32 {
+    42
+}
+
+pub fn use_twice() -> i32 {
+    crate::twice!(21)
+}
+"#;
+    let main_source = r#"mod shapes;
+mod util;
+
+use shapes::{Circle, Shape};
+
+/// Adds two numbers.
+pub fn add(left: i32, right: i32) -> i32 {
+    left + right
+}
+
+fn helper() -> i32 {
+    add(1, 2)
+}
+
+fn helper2() -> i32 {
+    add(3, 4)
+}
+
+fn main() {
+    let circle = Circle { radius: 2.0 };
+    let radius = circle.radius;
+    let shape: Box<dyn Shape> = Box::new(Circle { radius: 3.0 });
+    let area = shape.area();
+    let total = helper() + helper2();
+    let values = vec![1, 2, 3];
+    let name = "RSTX".to_string();
+    println!("Hello, {}", name);
+    let map = HashMap::new();
+    let _ = (area, total, radius, values, map, util::utility());
+}
+"#;
+    let main_path = project_path.join("src/main.rs");
+    let shapes_path = project_path.join("src/shapes.rs");
+    let util_path = project_path.join("src/util.rs");
+    std::fs::write(&main_path, main_source).expect("main document");
+    std::fs::write(&shapes_path, shapes_source).expect("shapes document");
+    std::fs::write(&util_path, util_source).expect("util document");
+    let main_uri = file_uri(&main_path).expect("main URI");
+    let shapes_uri = file_uri(&shapes_path).expect("shapes URI");
+    let util_uri = file_uri(&util_path).expect("util URI");
+    let mut client = LspClient::spawn(&server, project_path)
+        .await
+        .expect("rust-analyzer should initialize against the temporary project");
+    let capabilities = client.capabilities().clone();
+    assert!(
+        capabilities.semantic_tokens_legend.is_some(),
+        "rust-analyzer should advertise a semantic tokens legend"
+    );
+    client
+        .did_open(&main_uri, "rust", 1, main_source)
+        .await
+        .expect("open main");
+    client
+        .did_open(&shapes_uri, "rust", 1, shapes_source)
+        .await
+        .expect("open shapes");
+    client
+        .did_open(&util_uri, "rust", 1, util_source)
+        .await
+        .expect("open util");
+
+    // Workspace symbols span several modules and symbol kinds.
+    let mut symbols = Vec::new();
+    for _ in 0..60 {
+        symbols.clear();
+        for query in ["add", "Circle", "utility", "Shape"] {
+            symbols.extend(
+                client
+                    .workspace_symbols(query)
+                    .await
+                    .expect("workspace/symbol should succeed"),
+            );
+        }
+        let has_add = symbols
+            .iter()
+            .any(|symbol| symbol.name == "add" && symbol.kind == "fn");
+        let has_circle = symbols
+            .iter()
+            .any(|symbol| symbol.name == "Circle" && symbol.kind == "struct");
+        let has_utility = symbols
+            .iter()
+            .any(|symbol| symbol.name == "utility" && symbol.path.ends_with("util.rs"));
+        let has_shape = symbols
+            .iter()
+            .any(|symbol| symbol.name == "Shape" && symbol.kind == "trait");
+        if has_add && has_circle && has_utility && has_shape {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        symbols.iter().any(|symbol| symbol.name == "add"),
+        "workspace symbols should include add; got {:?}",
+        symbols
+            .iter()
+            .map(|symbol| &symbol.name)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        symbols
+            .iter()
+            .any(|symbol| symbol.name == "Circle" && symbol.path.ends_with("shapes.rs")),
+        "workspace symbols should include Circle from shapes.rs"
+    );
+    assert!(
+        symbols
+            .iter()
+            .any(|symbol| symbol.name == "utility" && symbol.path.ends_with("util.rs")),
+        "workspace symbols should include symbols from other modules"
+    );
+    let filtered = client
+        .workspace_symbols("Circle")
+        .await
+        .expect("filtered workspace symbols");
+    assert!(
+        filtered.iter().any(|symbol| symbol.name == "Circle"),
+        "workspace symbol query should match Circle"
+    );
+
+    // Go to Type Definition: variable -> its struct type.
+    let circle_position = position_of(main_source, "circle.radius", 0);
+    let mut type_targets = Vec::new();
+    for _ in 0..60 {
+        type_targets = client
+            .type_definition(&main_uri, circle_position)
+            .await
+            .expect("typeDefinition should succeed");
+        if type_targets
+            .iter()
+            .any(|target| target.path.ends_with("shapes.rs"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        type_targets
+            .iter()
+            .any(|target| target.path.ends_with("shapes.rs")),
+        "typeDefinition for `circle` should resolve to shapes.rs; got {type_targets:?}"
+    );
+
+    // Go to Implementation: trait -> both Circle and Square implementations.
+    let trait_position = position_of(shapes_source, "Shape", 0);
+    let mut implementations = Vec::new();
+    for _ in 0..60 {
+        implementations = client
+            .implementation(&shapes_uri, trait_position)
+            .await
+            .expect("implementation should succeed");
+        if implementations.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        implementations.len() >= 2
+            && implementations
+                .iter()
+                .all(|target| target.path.ends_with("shapes.rs")),
+        "trait Shape should list both implementations; got {implementations:?}"
+    );
+
+    // Call hierarchy: incoming calls to add, outgoing calls from helper.
+    let add_position = position_of(main_source, "pub fn add", 0);
+    let add_name_position = Position::new(add_position.line, add_position.character + 7);
+    let mut add_symbols = Vec::new();
+    for _ in 0..60 {
+        add_symbols = client
+            .prepare_call_hierarchy(&main_uri, add_name_position)
+            .await
+            .expect("prepareCallHierarchy should succeed");
+        if !add_symbols.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let add_symbol = add_symbols.first().expect("add hierarchy item");
+    assert_eq!(add_symbol.name, "add");
+    let mut incoming = Vec::new();
+    for _ in 0..60 {
+        incoming = client
+            .incoming_calls(add_symbol)
+            .await
+            .expect("incomingCalls should succeed");
+        if incoming.iter().any(|call| call.symbol.name == "helper")
+            && incoming.iter().any(|call| call.symbol.name == "helper2")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        incoming.iter().any(|call| call.symbol.name == "helper"),
+        "incoming calls of add should include helper; got {:?}",
+        incoming
+            .iter()
+            .map(|call| &call.symbol.name)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        incoming.iter().any(|call| call.symbol.name == "helper2"),
+        "incoming calls of add should include helper2"
+    );
+    let helper_position = position_of(main_source, "fn helper()", 0);
+    let helper_name_position = Position::new(helper_position.line, helper_position.character + 3);
+    let mut helper_symbols = Vec::new();
+    for _ in 0..60 {
+        helper_symbols = client
+            .prepare_call_hierarchy(&main_uri, helper_name_position)
+            .await
+            .expect("prepareCallHierarchy for helper");
+        if !helper_symbols.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let helper_symbol = helper_symbols.first().expect("helper hierarchy item");
+    let mut outgoing = Vec::new();
+    for _ in 0..60 {
+        outgoing = client
+            .outgoing_calls(helper_symbol)
+            .await
+            .expect("outgoingCalls should succeed");
+        if outgoing.iter().any(|call| call.symbol.name == "add") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        outgoing.iter().any(|call| call.symbol.name == "add"),
+        "outgoing calls of helper should include add; got {:?}",
+        outgoing
+            .iter()
+            .map(|call| &call.symbol.name)
+            .collect::<Vec<_>>()
+    );
+
+    // Macro expansion: declarative macro, vec! and println!.
+    let twice_position = position_of(util_source, "twice!(21)", 0);
+    let mut twice_expansion = None;
+    for _ in 0..60 {
+        match client.expand_macro(&util_uri, twice_position).await {
+            Ok(expansion) if expansion.is_some() => {
+                twice_expansion = expansion;
+                break;
+            }
+            Ok(_) => {}
+            Err(error) if error.to_string().contains("content modified") => {}
+            Err(error) => panic!("expandMacro for twice: {error}"),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let twice_expansion = twice_expansion.expect("twice! should expand");
+    assert!(
+        twice_expansion.expansion.contains("21 * 2"),
+        "twice!(21) should expand to `21 * 2`; got {:?}",
+        twice_expansion.expansion
+    );
+    let println_position = position_of(main_source, "println!", 0);
+    let mut println_expansion = None;
+    for _ in 0..60 {
+        match client.expand_macro(&main_uri, println_position).await {
+            Ok(expansion) if expansion.is_some() => {
+                println_expansion = expansion;
+                break;
+            }
+            Ok(_) => {}
+            Err(error) if error.to_string().contains("content modified") => {}
+            Err(error) => panic!("expandMacro for println: {error}"),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let println_expansion = println_expansion.expect("println! should expand");
+    assert!(
+        println_expansion.expansion.contains("print"),
+        "println! expansion should use print internals; got {:?}",
+        println_expansion.expansion
+    );
+    let vec_position = position_of(main_source, "vec![", 0);
+    let mut vec_expansion = None;
+    for _ in 0..60 {
+        match client.expand_macro(&main_uri, vec_position).await {
+            Ok(expansion) if expansion.is_some() => {
+                vec_expansion = expansion;
+                break;
+            }
+            Ok(_) => {}
+            Err(error) if error.to_string().contains("content modified") => {}
+            Err(error) => panic!("expandMacro for vec: {error}"),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        vec_expansion.is_some(),
+        "vec! should return a macro expansion from rust-analyzer"
+    );
+
+    // Semantic tokens: decode with the server legend.
+    let mut semantic_tokens = Vec::new();
+    for _ in 0..60 {
+        semantic_tokens = client
+            .semantic_tokens_full(&main_uri)
+            .await
+            .expect("semanticTokens/full should succeed")
+            .unwrap_or_default();
+        let has_function = semantic_tokens
+            .iter()
+            .any(|token| token.token_type == "function");
+        let has_macro = semantic_tokens
+            .iter()
+            .any(|token| token.token_type == "macro");
+        if has_function && has_macro {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        !semantic_tokens.is_empty(),
+        "rust-analyzer should return semantic tokens"
+    );
+    assert!(
+        semantic_tokens
+            .iter()
+            .any(|token| token.token_type == "function"),
+        "semantic tokens should include functions; got {:?}",
+        semantic_tokens
+            .iter()
+            .map(|token| (&token.token_type, &token.modifiers))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        semantic_tokens
+            .iter()
+            .any(|token| token.token_type == "macro" || token.token_type == "struct"),
+        "semantic tokens should include Rust semantic roles"
+    );
+    let legend = capabilities
+        .semantic_tokens_legend
+        .as_ref()
+        .expect("legend");
+    assert!(
+        legend.token_types.iter().any(|kind| kind == "function"),
+        "legend should contain the function token type"
+    );
+
+    // Auto Import: completion for HashMap carries additionalTextEdits with the use.
+    let hash_map_start = position_of(main_source, "HashMap::new", 0);
+    let hash_map_position = Position::new(
+        hash_map_start.line,
+        hash_map_start.character + "HashMap".encode_utf16().count() as u32,
+    );
+    let mut hash_map_entry = None;
+    for _ in 0..60 {
+        let items = client
+            .completion(&main_uri, hash_map_position)
+            .await
+            .expect("completion should succeed")
+            .map(|response| ide_lsp::completion_entries(Some(response)))
+            .unwrap_or_default();
+        hash_map_entry = items.into_iter().find(|item| {
+            item.insert_text.contains("HashMap")
+                && item.additional_text_edits.iter().any(|edit| {
+                    edit.new_text.contains("use std::collections::HashMap")
+                        || edit.new_text.contains("HashMap")
+                })
+        });
+        if hash_map_entry.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let entry = hash_map_entry.expect("HashMap completion should propose an auto import");
+    let insertion = ide_lsp::TextEdit {
+        range: ide_lsp::Range::new(hash_map_start, hash_map_position),
+        new_text: entry.insert_text.clone(),
+    };
+    let (updated, insertion_start) =
+        ide_lsp::apply_completion_edits(main_source, &insertion, &entry);
+    assert!(
+        updated.contains("use std::collections::HashMap"),
+        "applying HashMap completion should add the use; got:\n{updated}"
+    );
+    assert!(
+        updated.contains("let map = HashMap::new();"),
+        "applying HashMap completion should keep the call; got:\n{updated}"
+    );
+    assert!(
+        insertion_start <= updated.chars().count(),
+        "completion start offset should be inside the document"
+    );
+
+    // Hover still returns docs and inlay hints still work.
+    let add_call_position = position_of(main_source, "add(1, 2)", 0);
+    let mut hover_text = None;
+    for _ in 0..60 {
+        let hover = client
+            .hover(&main_uri, add_call_position)
+            .await
+            .expect("hover should succeed");
+        hover_text = ide_lsp::hover_text(hover);
+        if hover_text
+            .as_deref()
+            .is_some_and(|text| text.contains("Adds two numbers"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let hover_text = hover_text.expect("hover on add");
+    assert!(
+        hover_text.contains("Adds two numbers"),
+        "hover should include function docs; got {hover_text}"
+    );
+    let mut hints = Vec::new();
+    for _ in 0..60 {
+        hints = client
+            .inlay_hints(
+                &main_uri,
+                Position::new(0, 0),
+                Position::new(
+                    main_source.lines().count() as u32 - 1,
+                    main_source
+                        .lines()
+                        .last()
+                        .map_or(0, |line| line.encode_utf16().count() as u32),
+                ),
+            )
+            .await
+            .expect("inlay hints should succeed");
+        if !hints.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        !hints.is_empty(),
+        "rust-analyzer should still return inlay hints"
+    );
+
+    client
+        .shutdown()
+        .await
+        .expect("rust-analyzer should shut down cleanly");
+}
+
+#[tokio::test]
+async fn completion_resolves_auto_import_edits_with_a_fake_server() {
+    use std::process::Stdio;
+    let temp = tempfile::tempdir().expect("temporary project");
+    std::fs::write(
+        temp.path().join("Cargo.toml"),
+        "[package]\nname='fake-resolve-project'\nversion='0.1.0'\n",
+    )
+    .expect("manifest");
+    let document = temp.path().join("src.rs");
+    std::fs::write(&document, "fn main() {}\n").expect("document");
+    let uri = file_uri(&document).expect("file URI");
+    let log = temp.path().join("protocol.log");
+    let python = std::process::Command::new("python3")
+        .arg("--version")
+        .output();
+    if python.is_err() {
+        eprintln!("skipping fake resolve server test: python3 is unavailable");
+        return;
+    }
+    let script = r#"import json, os, sys
+log = os.environ["RUSTLANGIDE_FAKE_LSP_LOG"]
+def read_message():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            sys.exit(0)
+        if line in (b"\r\n", b"\n"):
+            break
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(length))
+while True:
+    request = read_message()
+    method = request.get("method", "")
+    with open(log, "a", encoding="utf-8") as stream:
+        stream.write(method + "\n")
+    if "id" in request:
+        if method == "initialize":
+            result = {"capabilities": {"completionProvider": {"resolveProvider": True}}}
+        elif method == "textDocument/completion":
+            result = {"isIncomplete": False, "items": [{
+                "label": "HashMap(use std::collections::HashMap)",
+                "kind": 22,
+                "detail": "HashMap",
+                "insertText": "HashMap",
+                "data": {"imports": [{"full_import_path": "std::collections::HashMap"}]}
+            }]}
+        elif method == "completionItem/resolve":
+            item = dict(request.get("params") or {})
+            item["additionalTextEdits"] = [{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                "newText": "use std::collections::HashMap;\n"
+            }]
+            result = item
+        else:
+            result = None
+        body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+        sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+        sys.stdout.buffer.flush()
+    if method == "exit":
+        sys.exit(0)
+"#;
+    let mut command = tokio::process::Command::new("python3");
+    command
+        .arg("-u")
+        .arg("-c")
+        .arg(script)
+        .env("RUSTLANGIDE_FAKE_LSP_LOG", &log)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut client = LspClient::spawn_command(command, temp.path())
+        .await
+        .expect("fake server should initialize");
+    client
+        .did_open(&uri, "rust", 1, "fn main() {}\n")
+        .await
+        .expect("didOpen");
+    let response = client
+        .completion(&uri, Position::new(0, 12))
+        .await
+        .expect("completion request");
+    let entries = ide_lsp::completion_entries(response);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].insert_text, "HashMap");
+    assert_eq!(entries[0].additional_text_edits.len(), 1);
+    assert_eq!(
+        entries[0].additional_text_edits[0].new_text,
+        "use std::collections::HashMap;\n"
+    );
+    client.shutdown().await.expect("shutdown");
+    let methods = std::fs::read_to_string(log).expect("protocol log");
+    let methods = methods.lines().collect::<Vec<_>>();
+    assert!(methods.contains(&"textDocument/completion"));
+    assert!(methods.contains(&"completionItem/resolve"));
+}

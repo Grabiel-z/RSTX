@@ -14,6 +14,11 @@ pub struct CompletionEntry {
     pub tabstops: Vec<StdRange<usize>>,
     pub kind: String,
     pub detail: String,
+    /// Optional range returned in `textEdit` (already in UTF-16 LSP
+    /// coordinates). When present it replaces the typed word on accept.
+    pub edit_range: Option<Range>,
+    /// `CompletionItem.additionalTextEdits`, for example Auto Import edits.
+    pub additional_text_edits: Vec<TextEdit>,
 }
 
 pub fn completion_entries(response: Option<CompletionResponse>) -> Vec<CompletionEntry> {
@@ -26,9 +31,18 @@ pub fn completion_entries(response: Option<CompletionResponse>) -> Vec<Completio
     };
     items
         .into_iter()
-        .take(30)
+        .take(200)
         .map(|item| {
-            let (insert_text, tabstops) = item.insert_text.map_or_else(
+            let (raw_insert, edit_range) = match &item.text_edit {
+                Some(lsp_types::CompletionTextEdit::Edit(edit)) => {
+                    (Some(edit.new_text.clone()), Some(edit.range))
+                }
+                Some(lsp_types::CompletionTextEdit::InsertAndReplace(edit)) => {
+                    (Some(edit.new_text.clone()), Some(edit.replace))
+                }
+                None => (item.insert_text.clone(), None),
+            };
+            let (insert_text, tabstops) = raw_insert.map_or_else(
                 || (item.label.clone(), Vec::new()),
                 |text| {
                     if item.insert_text_format == Some(lsp_types::InsertTextFormat::SNIPPET) {
@@ -44,9 +58,57 @@ pub fn completion_entries(response: Option<CompletionResponse>) -> Vec<Completio
                 tabstops,
                 kind: completion_kind_name(item.kind),
                 detail: item.detail.unwrap_or_default(),
+                edit_range,
+                additional_text_edits: item.additional_text_edits.unwrap_or_default(),
             }
         })
         .collect()
+}
+
+/// Builds the `WorkspaceEdit` that inserts a completion and applies its
+/// additional edits (for example `use` imports) in one transaction.
+#[allow(clippy::mutable_key_type)]
+pub fn completion_workspace_edit(
+    uri: &Uri,
+    entry: &CompletionEntry,
+    insertion: TextEdit,
+) -> WorkspaceEdit {
+    let mut edits = entry.additional_text_edits.clone();
+    edits.push(insertion);
+    let mut changes = HashMap::new();
+    changes.insert(uri.clone(), edits);
+    WorkspaceEdit {
+        changes: Some(changes),
+        document_changes: None,
+        change_annotations: None,
+    }
+}
+
+/// Applies a completion (additional edits plus insertion) to in-memory text.
+///
+/// Returns the final document and the character offset where the inserted
+/// completion starts, so snippet tabstops can be selected after the edit.
+pub fn apply_completion_edits(
+    source: &str,
+    insertion: &TextEdit,
+    entry: &CompletionEntry,
+) -> (String, usize) {
+    let insertion_start = utf16_position_to_char(source, insertion.range.start);
+    let shift = entry
+        .additional_text_edits
+        .iter()
+        .filter(|edit| edit.range.end <= insertion.range.start)
+        .map(|edit| {
+            let start = utf16_position_to_char(source, edit.range.start);
+            let end = utf16_position_to_char(source, edit.range.end);
+            edit.new_text.chars().count() as isize - (end - start) as isize
+        })
+        .sum::<isize>();
+    let mut edits = entry.additional_text_edits.clone();
+    edits.push(insertion.clone());
+    let text = apply_lsp_text_edits(source, &edits);
+    let start = (insertion_start as isize + shift).max(0) as usize;
+    (text, start)
 }
 
 pub(crate) fn completion_kind_name(kind: Option<CompletionItemKind>) -> String {
@@ -60,6 +122,7 @@ pub(crate) fn completion_kind_name(kind: Option<CompletionItemKind>) -> String {
         Some(CompletionItemKind::ENUM) => "enum".to_owned(),
         Some(CompletionItemKind::FIELD) => "field".to_owned(),
         Some(CompletionItemKind::CONSTANT) => "const".to_owned(),
+        Some(CompletionItemKind::INTERFACE) => "trait".to_owned(),
         _ => "item".to_owned(),
     }
 }

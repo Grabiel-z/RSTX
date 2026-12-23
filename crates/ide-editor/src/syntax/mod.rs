@@ -46,12 +46,71 @@ pub enum TokenKind {
     Question,
     Emphasis,
     Plain,
+    Variable,
+    Parameter,
+    Property,
+    Macro,
+    Module,
+    Method,
+    Lifetime,
+    Attribute,
+}
+
+/// Semantic token modifiers from the language server legend, mapped to the
+/// modifiers the editor can distinguish visually.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct SemanticModifiers(u16);
+
+impl SemanticModifiers {
+    pub const ASYNC: Self = Self(1 << 0);
+    pub const UNSAFE: Self = Self(1 << 1);
+    pub const MUTABLE: Self = Self(1 << 2);
+    pub const PUBLIC: Self = Self(1 << 3);
+    pub const STATIC: Self = Self(1 << 4);
+    pub const READONLY: Self = Self(1 << 5);
+    pub const DEPRECATED: Self = Self(1 << 6);
+    pub const DECLARATION: Self = Self(1 << 7);
+    pub const DEFAULT_LIBRARY: Self = Self(1 << 8);
+    pub const DOCUMENTATION: Self = Self(1 << 9);
+
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub fn from_names(names: &[String]) -> Self {
+        let mut modifiers = Self::empty();
+        for name in names {
+            modifiers = modifiers.union(match name.as_str() {
+                "async" => Self::ASYNC,
+                "unsafe" => Self::UNSAFE,
+                "mutable" | "modification" => Self::MUTABLE,
+                "public" => Self::PUBLIC,
+                "static" => Self::STATIC,
+                "readonly" => Self::READONLY,
+                "deprecated" => Self::DEPRECATED,
+                "declaration" => Self::DECLARATION,
+                "defaultLibrary" => Self::DEFAULT_LIBRARY,
+                "documentation" => Self::DOCUMENTATION,
+                _ => Self::empty(),
+            });
+        }
+        modifiers
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SyntaxSpan {
     pub range: Range<usize>,
     pub kind: TokenKind,
+    pub modifiers: SemanticModifiers,
 }
 
 pub struct SyntaxParseJob {
@@ -261,6 +320,7 @@ impl SyntaxDocument {
                     spans.push(SyntaxSpan {
                         range: clipped_start..clipped_end,
                         kind,
+                        modifiers: SemanticModifiers::empty(),
                     });
                 }
             }
@@ -452,4 +512,55 @@ fn comment_kind(comment: &str) -> TokenKind {
     } else {
         TokenKind::Comment
     }
+}
+
+/// Combines syntax (Tree-sitter) spans with semantic spans. Semantic spans
+/// take precedence and base spans are split so no two output spans overlap.
+pub fn merge_syntax_spans(base: &[SyntaxSpan], semantic: &[SyntaxSpan]) -> Vec<SyntaxSpan> {
+    if semantic.is_empty() {
+        return base.to_vec();
+    }
+    let mut boundaries = Vec::with_capacity((base.len() + semantic.len()) * 2);
+    for span in base.iter().chain(semantic.iter()) {
+        if span.range.start < span.range.end {
+            boundaries.push(span.range.start);
+            boundaries.push(span.range.end);
+        }
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let mut merged: Vec<SyntaxSpan> = Vec::new();
+    for pair in boundaries.windows(2) {
+        let start = pair[0];
+        let end = pair[1];
+        if start >= end {
+            continue;
+        }
+        let Some(covering) = semantic
+            .iter()
+            .rev()
+            .find(|span| span.range.start <= start && span.range.end >= end)
+            .or_else(|| {
+                base.iter()
+                    .rev()
+                    .find(|span| span.range.start <= start && span.range.end >= end)
+            })
+        else {
+            continue;
+        };
+        if let Some(last) = merged.last_mut()
+            && last.range.end == start
+            && last.kind == covering.kind
+            && last.modifiers == covering.modifiers
+        {
+            last.range.end = end;
+        } else {
+            merged.push(SyntaxSpan {
+                range: start..end,
+                kind: covering.kind,
+                modifiers: covering.modifiers,
+            });
+        }
+    }
+    merged
 }

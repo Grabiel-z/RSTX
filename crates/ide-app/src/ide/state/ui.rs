@@ -62,6 +62,36 @@ pub(crate) enum Modal {
     Status,
     Shortcuts,
     About,
+    WorkspaceSymbols,
+    NavigationPicker,
+    CallHierarchy,
+    CodeView,
+}
+
+impl Modal {
+    pub(crate) fn accepts_text(self) -> bool {
+        matches!(
+            self,
+            Modal::QuickOpen
+                | Modal::Find
+                | Modal::Search
+                | Modal::Replace
+                | Modal::Commands
+                | Modal::GotoSymbol
+                | Modal::GotoLine
+                | Modal::WorkspaceSymbols
+        )
+    }
+}
+
+/// Read-only overlay content used for macro expansions and error explanations.
+#[derive(Clone, Debug)]
+pub(crate) struct CodeView {
+    pub(crate) title: String,
+    pub(crate) subtitle: String,
+    pub(crate) code: String,
+    pub(crate) language: SourceLanguage,
+    pub(crate) copyable: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -79,6 +109,9 @@ pub(crate) struct UiState {
     pub(crate) query: String,
     pub(crate) command_index: usize,
     pub(crate) modal_lines: Vec<String>,
+    pub(crate) code_view: Option<CodeView>,
+    pub(crate) navigation_picker: Vec<ide_lsp::NavigationTarget>,
+    pub(crate) navigation_title: String,
     pub(crate) open_menu: Option<MenuId>,
     pub(crate) open_submenu: Option<&'static str>,
     pub(crate) sidebar_open: bool,
@@ -95,6 +128,9 @@ impl Default for UiState {
             query: String::new(),
             command_index: 0,
             modal_lines: Vec::new(),
+            code_view: None,
+            navigation_picker: Vec::new(),
+            navigation_title: String::new(),
             open_menu: None,
             open_submenu: None,
             sidebar_open: true,

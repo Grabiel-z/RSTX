@@ -768,6 +768,13 @@ pub(crate) fn theme_fingerprint(theme: &ide_theme::Theme) -> u64 {
     theme.fixme.hash(&mut hasher);
     theme.question.hash(&mut hasher);
     theme.emphasis.hash(&mut hasher);
+    theme.variable.hash(&mut hasher);
+    theme.parameter.hash(&mut hasher);
+    theme.property.hash(&mut hasher);
+    theme.macro_color.hash(&mut hasher);
+    theme.module.hash(&mut hasher);
+    theme.lifetime.hash(&mut hasher);
+    theme.attribute.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -864,26 +871,32 @@ pub(crate) fn build_prepared_line(
         if segment.is_empty() {
             continue;
         }
-        let kind = relevant
+        let (kind, modifiers) = relevant
             .iter()
             .find(|span| span.range.start <= start && span.range.end >= end)
-            .map_or(TokenKind::Plain, |span| span.kind);
+            .map_or((TokenKind::Plain, SemanticModifiers::empty()), |span| {
+                (span.kind, span.modifiers)
+            });
         let color = token_color(kind, theme);
         let selected = selections
             .iter()
             .any(|selection| start < selection.end && end > selection.start);
         text.push_str(segment);
+        let token_font = styled_font(font, modifiers);
         push_text_run(
             &mut runs,
             segment,
             color,
             selected.then_some(0x3e4451),
-            font,
+            &token_font,
         );
     }
     for (diagnostic_line, message, color) in diagnostics {
         if *diagnostic_line == line_index {
-            let annotation = format!("  // {message}");
+            // Inline annotations must stay on one visual line; rust-analyzer
+            // messages can contain line breaks that would overflow the row.
+            let single_line = message.split_whitespace().collect::<Vec<_>>().join(" ");
+            let annotation = format!("  // {single_line}");
             text.push_str(&annotation);
             push_text_run(&mut runs, &annotation, *color, None, font);
         }
@@ -918,7 +931,32 @@ pub(crate) fn token_color(kind: TokenKind, theme: ide_theme::Theme) -> u32 {
         TokenKind::Question => theme.question,
         TokenKind::Emphasis => theme.emphasis,
         TokenKind::Plain => theme.foreground,
+        TokenKind::Variable => theme.variable,
+        TokenKind::Parameter => theme.parameter,
+        TokenKind::Property => theme.property,
+        TokenKind::Macro => theme.macro_color,
+        TokenKind::Module => theme.module,
+        TokenKind::Method => theme.function,
+        TokenKind::Lifetime => theme.lifetime,
+        TokenKind::Attribute => theme.attribute,
     }
+}
+
+/// Applies semantic modifiers (async, unsafe, mutable, public) to the token
+/// font so they stay visible without changing the token role color.
+pub(crate) fn styled_font(font: &Font, modifiers: SemanticModifiers) -> Font {
+    let mut styled = font.clone();
+    if modifiers.contains(SemanticModifiers::ASYNC)
+        || modifiers.contains(SemanticModifiers::MUTABLE)
+    {
+        styled.style = FontStyle::Italic;
+    }
+    if modifiers.contains(SemanticModifiers::UNSAFE) {
+        styled.weight = FontWeight::BOLD;
+    } else if modifiers.contains(SemanticModifiers::PUBLIC) {
+        styled.weight = FontWeight::MEDIUM;
+    }
+    styled
 }
 
 impl RustIde {

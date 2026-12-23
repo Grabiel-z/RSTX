@@ -194,6 +194,130 @@ impl RustIde {
         self.select_snippet_tabstop(insertion_start);
     }
 
+    /// Accepts a completion item. Items with `additionalTextEdits` (Auto
+    /// Import) or an explicit `textEdit` range are applied through the shared
+    /// transactional WorkspaceEdit engine so a failure leaves the buffer intact.
+    pub(crate) fn accept_completion_entry(
+        &mut self,
+        entry: &ide_lsp::CompletionEntry,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_document().is_some_and(OpenDocument::safe_mode) {
+            return;
+        }
+        if entry.additional_text_edits.is_empty() && entry.edit_range.is_none() {
+            self.accept_completion(&entry.insert_text, &entry.tabstops, cx);
+            return;
+        }
+        let Some(index) = self.editor.active else {
+            return;
+        };
+        let Some(tab) = self.workspace.tabs.get(index) else {
+            return;
+        };
+        let path = tab.path.clone();
+        let Ok(uri) = ide_lsp::file_uri(&path) else {
+            return;
+        };
+        let revision = tab.revision;
+        let source = tab.buffer.to_string();
+        let cursor = tab.buffer.cursor();
+        let mut word_start = cursor;
+        while word_start > 0 {
+            let character = tab.buffer.text().char(word_start - 1);
+            if character.is_alphanumeric() || character == '_' {
+                word_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let insertion = if let Some(range) = entry.edit_range {
+            ide_lsp::TextEdit {
+                range,
+                new_text: entry.insert_text.clone(),
+            }
+        } else {
+            ide_lsp::TextEdit {
+                range: ide_lsp::Range::new(
+                    ide_lsp::utf16_position(&source, word_start),
+                    ide_lsp::utf16_position(&source, cursor),
+                ),
+                new_text: entry.insert_text.clone(),
+            }
+        };
+        let (_, insertion_start) = ide_lsp::apply_completion_edits(&source, &insertion, entry);
+        let edit = ide_lsp::completion_workspace_edit(&uri, entry, insertion);
+        let root = self.workspace.root.clone();
+        let open_documents = self
+            .workspace
+            .tabs
+            .iter()
+            .map(|tab| (tab.path.clone(), tab.buffer.to_string()))
+            .collect::<HashMap<_, _>>();
+        let tabstops = entry.tabstops.clone();
+        let task = cx.background_spawn(async move {
+            ide_lsp::apply_workspace_edit(&root, &edit, &open_documents)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |ide, cx| {
+                match result {
+                    Ok(outcome) => {
+                        let Some(new_text) = outcome
+                            .open_updates
+                            .into_iter()
+                            .find(|(updated, _)| updated == &path)
+                            .map(|(_, text)| text)
+                        else {
+                            ide.ui.status = ide.preferences.i18n.t("completion.failed").to_owned();
+                            cx.notify();
+                            return;
+                        };
+                        let Some(index) =
+                            ide.workspace.tabs.iter().position(|tab| tab.path == path)
+                        else {
+                            return;
+                        };
+                        if ide.workspace.tabs[index].revision != revision {
+                            ide.ui.status = ide.preferences.i18n.t("completion.stale").to_owned();
+                            cx.notify();
+                            return;
+                        }
+                        if ide.workspace.tabs[index].safe_mode() {
+                            return;
+                        }
+                        let old_rope = ide.workspace.tabs[index].buffer.text().clone();
+                        let chars = ide.workspace.tabs[index].buffer.text().len_chars();
+                        let change = ide.workspace.tabs[index]
+                            .buffer
+                            .replace(0..chars, &new_text);
+                        ide.finish_tab_edit(index, &old_rope, &change, cx);
+                        if let Some(sender) = &ide.language.lsp_sender {
+                            let _ = sender.send(LspCommand::Change {
+                                path: path.clone(),
+                                range: None,
+                                text: new_text,
+                            });
+                        }
+                        ide.language.snippet_tabstops = tabstops;
+                        ide.language.snippet_index = 0;
+                        ide.language.snippet_start = insertion_start;
+                        ide.select_snippet_tabstop(insertion_start);
+                        ide.ui.status = ide.preferences.i18n.t("completion.applied").to_owned();
+                    }
+                    Err(error) => {
+                        ide.ui.status =
+                            format!("{}: {error}", ide.preferences.i18n.t("completion.failed"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(crate) fn select_snippet_tabstop(&mut self, insertion_start: usize) {
         let Some(range) = self
             .language

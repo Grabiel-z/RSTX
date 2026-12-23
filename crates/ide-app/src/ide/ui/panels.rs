@@ -415,6 +415,34 @@ pub(crate) fn bottom_panel(
             if let Some(tip) = tip {
                 row = row.child(div().text_color(rgb(0x7f8793)).child(tip));
             }
+            if let Some(code) = problem
+                .code
+                .as_deref()
+                .filter(|code| valid_error_code(code))
+                .map(str::to_owned)
+            {
+                let label = ide.preferences.i18n.t("intel.explain").to_owned();
+                row = row.child(
+                    div()
+                        .id(format!("explain-{code}"))
+                        .ml_2()
+                        .px_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(0x3e4451))
+                        .text_color(rgb(0x61afef))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(0x2c313a)))
+                        .child(label)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |ide, _, _, cx| {
+                                cx.stop_propagation();
+                                ide.explain_error_code(&code, cx);
+                            }),
+                        ),
+                );
+            }
             panel = panel.child(row.on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |ide, _, _, cx| {

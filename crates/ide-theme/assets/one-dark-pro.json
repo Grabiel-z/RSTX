@@ -13,5 +13,12 @@
   "todo": 2336888,
   "fixme": 14707829,
   "question": 15057019,
-  "emphasis": 6402031
+  "emphasis": 6402031,
+  "variable": 14707829,
+  "parameter": 13736550,
+  "property": 14707829,
+  "macro_color": 13007069,
+  "module": 15057019,
+  "lifetime": 5682882,
+  "attribute": 15057019
 }

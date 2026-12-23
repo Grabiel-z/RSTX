@@ -65,6 +65,57 @@ impl RustIde {
             }
             return;
         }
+        if let Some(modal) = self.ui.modal {
+            match modal {
+                Modal::CodeView => {
+                    if key == "escape" || (command && key.eq_ignore_ascii_case("w")) {
+                        self.close_code_view(cx);
+                    } else if command && key.eq_ignore_ascii_case("c") {
+                        self.copy_code_view(cx);
+                    }
+                    return;
+                }
+                Modal::CallHierarchy => {
+                    if key == "escape" {
+                        self.language.call_hierarchy = None;
+                        self.ui.modal = None;
+                    } else if key == "down" {
+                        if let Some(state) = self.language.call_hierarchy.as_mut() {
+                            state.index =
+                                (state.index + 1).min(state.items.len().saturating_sub(1));
+                        }
+                    } else if key == "up" {
+                        if let Some(state) = self.language.call_hierarchy.as_mut() {
+                            state.index = state.index.saturating_sub(1);
+                        }
+                    } else if key == "enter" {
+                        self.select_call_hierarchy(cx);
+                    } else if !command && !alt && event.keystroke.key_char.as_deref() == Some("i") {
+                        self.expand_call_hierarchy(CallDirection::Incoming, cx);
+                    } else if !command && !alt && event.keystroke.key_char.as_deref() == Some("o") {
+                        self.expand_call_hierarchy(CallDirection::Outgoing, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                Modal::NavigationPicker => {
+                    if key == "escape" {
+                        self.ui.navigation_picker.clear();
+                        self.ui.modal = None;
+                    } else if key == "down" {
+                        self.ui.command_index = (self.ui.command_index + 1)
+                            .min(self.ui.navigation_picker.len().saturating_sub(1));
+                    } else if key == "up" {
+                        self.ui.command_index = self.ui.command_index.saturating_sub(1);
+                    } else if key == "enter" {
+                        self.open_navigation_selection(cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if key == "f11" {
             self.execute_command(IdeCommand::FullScreen, Some(window), cx);
             return;
@@ -201,35 +252,52 @@ impl RustIde {
             }
         } else if command && shift && key.eq_ignore_ascii_case("p") {
             self.execute_command(IdeCommand::OpenCommandPalette, None, cx);
-        } else if matches!(self.ui.modal, Some(Modal::Commands | Modal::GotoSymbol))
-            && key == "escape"
+        } else if matches!(
+            self.ui.modal,
+            Some(Modal::Commands | Modal::GotoSymbol | Modal::WorkspaceSymbols)
+        ) && key == "escape"
         {
             self.cancel_search();
+            self.language.workspace_symbols.clear();
             self.ui.modal = None;
-        } else if matches!(self.ui.modal, Some(Modal::Commands | Modal::GotoSymbol))
-            && key == "down"
+        } else if matches!(
+            self.ui.modal,
+            Some(Modal::Commands | Modal::GotoSymbol | Modal::WorkspaceSymbols)
+        ) && key == "down"
         {
             let query = self.ui.query.to_lowercase();
-            let count = if self.ui.modal == Some(Modal::Commands) {
-                COMMANDS
+            let count = match self.ui.modal {
+                Some(Modal::Commands) => COMMANDS
                     .iter()
                     .filter(|command| palette_matches(command, &query))
-                    .count()
-            } else {
-                self.language
+                    .count(),
+                Some(Modal::GotoSymbol) => self
+                    .language
                     .symbols
                     .iter()
                     .filter(|symbol| symbol_matches(symbol, &query))
-                    .count()
+                    .count(),
+                Some(Modal::WorkspaceSymbols) => self
+                    .language
+                    .workspace_symbols
+                    .iter()
+                    .filter(|symbol| workspace_symbol_matches(symbol, &query))
+                    .count(),
+                _ => 0,
             };
             self.ui.command_index = (self.ui.command_index + 1).min(count.saturating_sub(1));
-        } else if matches!(self.ui.modal, Some(Modal::Commands | Modal::GotoSymbol)) && key == "up"
+        } else if matches!(
+            self.ui.modal,
+            Some(Modal::Commands | Modal::GotoSymbol | Modal::WorkspaceSymbols)
+        ) && key == "up"
         {
             self.ui.command_index = self.ui.command_index.saturating_sub(1);
         } else if self.ui.modal == Some(Modal::Commands) && key == "enter" {
             self.execute_palette_command(window, cx);
         } else if self.ui.modal == Some(Modal::GotoSymbol) && key == "enter" {
             self.open_symbol_selection(cx);
+        } else if self.ui.modal == Some(Modal::WorkspaceSymbols) && key == "enter" {
+            self.open_workspace_symbol_selection(cx);
         } else if matches!(self.ui.modal, Some(Modal::Find | Modal::Replace)) && key == "enter" {
             self.cancel_search();
             self.ui.modal = None;
@@ -265,7 +333,7 @@ impl RustIde {
                 .cloned();
             self.language.completions.clear();
             if let Some(choice) = choice {
-                self.accept_completion(&choice.insert_text, &choice.tabstops, cx);
+                self.accept_completion_entry(&choice, cx);
             }
         } else if command && key.eq_ignore_ascii_case("p") {
             self.execute_command(IdeCommand::GotoAnything, None, cx);
@@ -274,11 +342,17 @@ impl RustIde {
         } else if self.ui.modal.is_some() && key == "escape" {
             self.cancel_search();
             self.ui.modal = None;
-        } else if self.ui.modal.is_some() && key == "backspace" {
+            self.ui.code_view = None;
+            self.ui.navigation_picker.clear();
+        } else if self.ui.modal.is_some_and(Modal::accepts_text) && key == "backspace" {
             self.ui.query.pop();
             self.ui.command_index = 0;
-            self.update_search(cx);
-        } else if self.ui.modal.is_some()
+            if self.ui.modal == Some(Modal::WorkspaceSymbols) {
+                self.update_workspace_symbols(cx);
+            } else {
+                self.update_search(cx);
+            }
+        } else if self.ui.modal.is_some_and(Modal::accepts_text)
             && !command
             && !event.keystroke.modifiers.alt
             && let Some(character) = event.keystroke.key_char.as_deref()
@@ -287,7 +361,11 @@ impl RustIde {
         {
             self.ui.query.push_str(character);
             self.ui.command_index = 0;
-            self.update_search(cx);
+            if self.ui.modal == Some(Modal::WorkspaceSymbols) {
+                self.update_workspace_symbols(cx);
+            } else {
+                self.update_search(cx);
+            }
         } else if command && key.eq_ignore_ascii_case("s") {
             self.execute_command(IdeCommand::Save, None, cx);
         } else if command && key.eq_ignore_ascii_case("z") {

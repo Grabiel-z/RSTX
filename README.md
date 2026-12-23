@@ -13,6 +13,7 @@
 - [Flujo de comandos](#flujo-de-comandos)
 - [Gestión de estado](#gestión-de-estado)
 - [Integración LSP y DAP](#integración-lsp-y-dap)
+- [Rust Intelligence (Fase 1)](#rust-intelligence-fase-1)
 - [Aplicación transaccional de WorkspaceEdit](#aplicación-transaccional-de-workspaceedit)
 - [Terminal PTY y emulador VT](#terminal-pty-y-emulador-vt)
 - [Configuración y persistencia](#configuración-y-persistencia)
@@ -59,7 +60,7 @@ El estado de la aplicación vive en `RustIde` (`ide-app`) y se agrupa por domini
 | --- | --- |
 | `ide-app` | Binario `rstx`, ventana GPUI, estado de la aplicación, comandos, UI, sesión, configuración y coordinación de integraciones. |
 | `ide-editor` | Búfer Ropey, edición multi-cursor, auto-pares, selección, deshacer/rehacer, archivos binarios y Modo Archivo Grande, sintaxis Tree-sitter para Rust y TOML, folding y detección de archivos. |
-| `ide-lsp` | Transporte JSON-RPC por stdio, cliente LSP, conversión de posiciones UTF-16, diagnósticos, completado, hover, definición, referencias, símbolos, correcciones rápidas, rename y aplicación transaccional de `WorkspaceEdit`. |
+| `ide-lsp` | Transporte JSON-RPC por stdio, cliente LSP, conversión de posiciones UTF-16, diagnósticos, completado con Auto Import, hover, definición/referencias, typeDefinition, implementation, workspace/symbol, call hierarchy, macro expansion, semantic tokens, correcciones rápidas, rename y aplicación transaccional de `WorkspaceEdit`. |
 | `ide-dap` | Protocolo DAP, framing de mensajes, peticiones de depuración y adaptador de prueba. |
 | `ide-cargo` | Ejecución de Cargo (ejecutar, probar, verificar, clippy, check), argumentos, parseo de diagnósticos y selección de binarios. |
 | `ide-git` | Parseo de estado, diffs y hunks para Git Gutter y atribución de líneas (blame). |
@@ -80,7 +81,7 @@ El estado de la aplicación vive en `RustIde` (`ide-app`) y se agrupa por domini
 │   │           ├── commands/{command,dispatcher,keyboard}.rs
 │   │           ├── config/{mod,persistence}.rs
 │   │           ├── editor/{mod,input,view,overlays,folding}.rs
-│   │           ├── integrations/{mod,lsp,debug,cargo,git}.rs
+│   │           ├── integrations/{mod,lsp,explain,debug,cargo,git}.rs
 │   │           ├── state/{mod,build,debugger,editor,git,language,preferences,terminal,ui,workspace}.rs
 │   │           ├── terminal/{mod,session,emulator}.rs
 │   │           ├── ui/{mod,layout,menu,palette,panels,status_bar}.rs
@@ -88,7 +89,7 @@ El estado de la aplicación vive en `RustIde` (`ide-app`) y se agrupa por domini
 │   │           ├── workspace_edit.rs (envoltorio de aplicación)
 │   │           └── tests.rs
 │   ├── ide-editor/src/ (lib, buffer/{mod,cursor,history}, files/{mod,persistence,inspection}, syntax/{mod,folding}, toml, tests)
-│   ├── ide-lsp/ (src/{lib,client,completion,conversion,diagnostics,protocol,transport,workspace_edit,tests}, tests/real_rust_analyzer.rs)
+│   ├── ide-lsp/ (src/{lib,client,completion,conversion,diagnostics,protocol,semantic,transport,workspace_edit,tests}, tests/real_rust_analyzer.rs)
 │   ├── ide-dap/, ide-cargo/, ide-git/, ide-theme/, ide-i18n/, ide-toolchain/
 ├── packaging/linux/{install.sh,uninstall.sh,rstx.desktop,rstx.svg}
 ├── .github/workflows/{ci.yml,cla.yml}
@@ -127,9 +128,52 @@ El estado de la aplicación vive en `RustIde` (`ide-app`) y se agrupa por domini
 ## Integración LSP y DAP
 
 - **LSP:** `ide-lsp` habla JSON-RPC por stdio y soporta inicialización, apertura/cambio/cierre de documentos, sincronización incremental cuando el servidor la admite, completado, hover, definición, referencias, símbolos, sugerencias en línea, diagnósticos, correcciones rápidas, `prepareRename`/rename y `workspace/applyEdit`. Las peticiones obsoletas se cancelan con `$/cancelRequest`.
+- **Fase 1:** el mismo actor LSP reenvía `textDocument/typeDefinition`, `textDocument/implementation`, `workspace/symbol`, `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls`, `rust-analyzer/expandMacro`, `textDocument/semanticTokens/full` y `completionItem/resolve`. No hay servidores adicionales ni índices paralelos.
 - **rust-analyzer:** se localiza o descarga en segundo plano en el directorio de datos de la aplicación y se inicia en modo stdio. La app lo arranca, lo reinicia si es necesario y lo apaga al cerrar.
 - **DAP:** `ide-dap` implementa el framing y las peticiones del protocolo; `ide/integrations/debug.rs` coordina el inicio de la compilación, los puntos de interrupción, continuar, avanzar, entrar, salir, detener, pila de llamadas y variables. CodeLLDB se descarga en segundo plano para la plataforma compatible.
 - **Errores y recursos:** los fallos de servidor o adaptador se notifican en la interfaz; al salir se cierran los procesos hijos.
+
+## Rust Intelligence (Fase 1)
+
+RSTX delega toda la inteligencia Rust en la instancia única de rust-analyzer del actor LSP. Las peticiones se ejecutan en segundo plano, son cancelables cuando cambia el documento o la consulta y nunca bloquean el hilo de UI.
+
+| Funcionalidad | Comportamiento | Dependencia del servidor |
+| --- | --- | --- |
+| Go to Type Definition | `textDocument/typeDefinition` sobre variable, expresión o tipo. Con un resultado abre el archivo; con varios muestra un selector navegable. | `typeDefinitionProvider` |
+| Go to Implementation | `textDocument/implementation` desde un trait o símbolo; lista todas las implementaciones y permite elegir. | `implementationProvider` |
+| Workspace Symbols | `workspace/symbol` con búsqueda fuzzy cancelable en todo el workspace; muestra tipo, contenedor, archivo y línea. El cliente limita la lista a 200 entradas y la vista a 50 filas. | `workspaceSymbolProvider` |
+| Call Hierarchy | `prepareCallHierarchy` + `incomingCalls`/`outgoingCalls` bajo demanda; vista compacta con dirección, tipo, archivo y línea. `i`/`o` exploran llamadas del elemento seleccionado (máx. 50 por consulta); no se construye un grafo completo. | `callHierarchyProvider` |
+| Macro Expansion | `rust-analyzer/expandMacro` en una vista de solo lectura con resaltado Rust, scroll, copiar y cerrar. No modifica el archivo. | Extensión `rust-analyzer/expandMacro` |
+| Semantic Highlighting | `textDocument/semanticTokens/full` con la leyenda real del servidor (`SemanticTokensLegend`), fusionado con Tree-sitter sin solapar. Roles semánticos del tema One Dark Pro; `async`/`mutable` en cursiva, `unsafe` en negrita y `public` en peso medio. | `semanticTokensProvider.full` y leyenda |
+| Auto Import | El cliente anuncia `completionItem.resolveSupport` para `additionalTextEdits` y resuelve candidatos con `data.imports`; al aceptar aplica el texto y las ediciones de importación mediante el motor transaccional `WorkspaceEdit`, conservando snippets y tabstops. | `completionProvider.resolveProvider` |
+| Rust Error Explainer | `rustc --explain E####` (sin shell, con validación `E` + 4 dígitos, timeout de 5 s, salida limitada a 64 KiB y caché de 16 códigos). Se abre en una vista de solo lectura. | `rustc` en la toolchain activa (`RUSTC` o `PATH`) |
+| Hover e Inlay Hints | Hover Markdown con bloques de código, encabezados, texto en negrita, enlaces y código en línea; inlay hints por ventana visible con caché y cancelación. | `hoverProvider` / `inlayHintProvider` |
+
+Comandos nuevos (Command Palette y menús; no se añadieron atajos nuevos para no chocar con los existentes):
+
+- `Goto: Type Definition` (`goto.type_definition`)
+- `Goto: Implementation` (`goto.implementation`)
+- `Rust: Workspace Symbols` (`rust.workspace_symbols`)
+- `Rust: Expand Macro` (`rust.expand_macro`)
+- `Rust: Call Hierarchy` (`rust.call_hierarchy`)
+- `Rust: Incoming Calls` (`rust.incoming_calls`)
+- `Rust: Outgoing Calls` (`rust.outgoing_calls`)
+- `Rust: Explain Error` (`rust.explain_error`)
+
+Interacción en overlays:
+
+- **Workspace Symbols:** escribe para filtrar, `↑/↓`, `Enter` para abrir, `Esc` para cerrar.
+- **Selector de navegación:** `↑/↓`, `Enter`, `Esc`.
+- **Call Hierarchy:** `↑/↓`, `Enter` abre la llamada seleccionada, `i`/`o` consulta llamadas entrantes/salientes, `Esc` cierra. También hay botones de ratón.
+- **Expand Macro y Explain Error:** scroll, botón Copiar (macro), `Ctrl/Cmd+C` para copiar, botón Cerrar, `Esc` o `Ctrl/Cmd+W` para volver al editor.
+- **Explain Error desde Problems:** botón `Explicar`/`Explain` junto a los diagnósticos con código `E####`; también desde el cursor con el comando de paleta.
+
+Límites y dependencias reales:
+
+- La expansión de macros y los tokens semánticos requieren el soporte correspondiente de la versión de rust-analyzer; si no hay leyenda semántica se conserva Tree-sitter sin errores.
+- Workspace Symbols devuelve los resultados que rust-analyzer indexa para la consulta enviada (una consulta vacía devuelve solo módulos/crates; al escribir aparecen funciones, structs, enums, traits, métodos y constantes).
+- El Error Explainer usa `rustc` de la toolchain activa; no necesita red ni IA y no aplica correcciones automáticas.
+- Las cachés nuevas están acotadas: 16 explicaciones, 50 llamadas por consulta, 200 símbolos de workspace y 50 000 tokens semánticos por documento.
 
 ## Aplicación transaccional de WorkspaceEdit
 
@@ -212,7 +256,7 @@ cargo run --release --bin rstx -- --version
 cargo run --release --bin rstx -- --help
 ```
 
-Prueba de integración con rust-analyzer real: crea un proyecto Cargo temporal, abre un documento, pide completado y hover, reinicia el servidor y lo apaga limpiamente. Se omite si no hay servidor:
+Prueba de integración con rust-analyzer real: crea un proyecto Cargo temporal, abre documentos, prueba completado, hover, typeDefinition, implementation, workspace/symbol, call hierarchy, expandMacro, semantic tokens, Auto Import y aplica la importación de `HashMap`. También prueba el reinicio y el apagado limpio. Se omite si no hay servidor:
 
 ```sh
 RUST_ANALYZER_PATH="$HOME/.local/share/rustlangide/bin/rust-analyzer" \
@@ -223,7 +267,7 @@ La cobertura de pruebas del workspace incluye:
 
 - `ide-app`: CLI, comandos/menús/atajos, round-trip de configuración, migración, sesión, búsqueda global cancelable, explorador, Command Palette, Goto Symbol, emulador de terminal, streaming y reaping del PTY, y edición de workspace.
 - `ide-editor`: Ropey y Unicode, multi-cursor y undo conjunto, auto-pares, acciones de línea, guardado atómico, archivos binarios/grandes, sintaxis incremental, folding, selección TOML.
-- `ide-lsp`: WorkspaceEdit ordenado y rollback, rename de búfer abierto, `prepareRename`, símbolos, inserción en la misma posición, protocolo falso de extremo a extremo, cierre inesperado del servidor y rust-analyzer real.
+- `ide-lsp`: WorkspaceEdit ordenado y rollback, rename de búfer abierto, `prepareRename`, símbolos, inserción en la misma posición, typeDefinition/implementation, workspace symbols, call hierarchy, macro expansion, semantic tokens, Auto Import con `additionalTextEdits` y `completionItem/resolve`, protocolo falso de extremo a extremo, cierre inesperado del servidor y rust-analyzer real (proyecto temporal con trait/impls, módulos, macro declarativa, `vec!`, `println!`, `HashMap` sin importar, hover e inlay hints).
 - `ide-dap`, `ide-cargo`, `ide-git`, `ide-i18n`: framing y adaptador falso, argumentos/parseo de Cargo, hunks de Git y paridad de claves de idioma.
 
 ## CI y validaciones
@@ -266,7 +310,9 @@ El workflow `.github/workflows/cla.yml` gestiona la firma del CLA en Pull Reques
 - **TOML:** incluye validación y formato con Taplo; no hay autocompletado semántico ni acciones de código LSP para TOML.
 - **DAP:** la depuración real requiere CodeLLDB descargado (red) y un binario compilado; la automatización gráfica de todos los flujos de depuración no se ejecutó en esta fase. El protocolo y el adaptador falso están cubiertos por pruebas.
 - **Git Gutter:** el parseo de hunks/marcadores y el blame están implementados y probados; no se verificó visualmente cada marcador de margen en esta fase.
-- **Rendimiento y memoria:** no se midió RAM en repositorios grandes ni estrés de larga duración.
+- **Rendimiento y memoria:** no se midió RAM en repositorios grandes ni estrés de larga duración. Las métricas de la Fase 1 se tomaron en un proyecto Cargo pequeño y están documentadas en el informe de entrega; no constituyen un presupuesto de rendimiento.
+- **Dependencias del servidor:** Auto Import necesita `completionItem.resolveProvider`; Semantic Highlighting necesita `semanticTokensProvider` con leyenda; Expand Macro necesita la extensión `rust-analyzer/expandMacro`. Si faltan, RSTX informa del error o mantiene el respaldo Tree-sitter.
+- **Error Explainer:** requiere `rustc` disponible (`RUSTC` o `PATH`); los códigos distintos de `E####` no se explican y `rustc --explain` solo cubre errores con explicación extendida.
 - **Lenguajes:** el análisis sintáctico integrado y el LSP están orientados a Rust (más Tree-sitter/Taplo para TOML); otros lenguajes se abren como texto plano.
 
 ## Contribuir y mantener

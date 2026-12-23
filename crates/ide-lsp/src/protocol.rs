@@ -159,14 +159,21 @@ pub(crate) fn collect_symbol(item: &Value, symbols: &mut Vec<SymbolEntry>) {
 
 pub(crate) fn symbol_kind_name(kind: u64) -> &'static str {
     match kind {
-        2 => "mod",
+        1 => "file",
+        2 | 3 => "mod",
+        4 => "crate",
         5 => "class",
         6 => "method",
+        7 => "property",
+        8 => "field",
+        9 => "constructor",
         10 => "enum",
         11 => "trait",
         12 => "fn",
         13 => "var",
         14 => "const",
+        19 => "object",
+        22 => "enum_member",
         23 => "struct",
         26 => "type",
         _ => "sym",
@@ -233,6 +240,204 @@ pub(crate) fn marked_string(marked: lsp_types::MarkedString) -> String {
             format!("```{}\n{}\n```", language.language, language.value)
         }
     }
+}
+
+fn uri_path_from_value(value: &Value) -> Option<std::path::PathBuf> {
+    let uri = Uri::from_str(value.as_str()?).ok()?;
+    uri_path(&uri)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NavigationTarget {
+    pub path: std::path::PathBuf,
+    /// One-based line for the editor.
+    pub line: usize,
+    /// Zero-based UTF-16 character offset on that line.
+    pub character: usize,
+}
+
+fn target_from_location_value(location: &Value) -> Option<NavigationTarget> {
+    let path = uri_path_from_value(location.get("uri").or_else(|| location.get("targetUri"))?)?;
+    let start = location
+        .get("range")
+        .and_then(|range| range.get("start"))
+        .or_else(|| {
+            location
+                .get("targetSelectionRange")
+                .and_then(|range| range.get("start"))
+        })
+        .or_else(|| {
+            location
+                .get("targetRange")
+                .and_then(|range| range.get("start"))
+        })?;
+    Some(NavigationTarget {
+        path,
+        line: start.get("line").and_then(Value::as_u64).unwrap_or(0) as usize + 1,
+        character: start.get("character").and_then(Value::as_u64).unwrap_or(0) as usize,
+    })
+}
+
+/// Parses `Location`, `LocationLink`, arrays and empty responses from
+/// type definition and implementation requests.
+pub fn navigation_targets_from_value(value: &Value) -> Vec<NavigationTarget> {
+    let Some(items) = value.as_array() else {
+        return value
+            .is_object()
+            .then(|| target_from_location_value(value))
+            .into_iter()
+            .flatten()
+            .collect();
+    };
+    items
+        .iter()
+        .filter_map(target_from_location_value)
+        .collect()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkspaceSymbolEntry {
+    pub name: String,
+    pub kind: String,
+    pub container: String,
+    pub path: std::path::PathBuf,
+    pub line: usize,
+    pub character: usize,
+}
+
+/// Parses `workspace/symbol` responses (`WorkspaceSymbol` and legacy
+/// `SymbolInformation`) into navigable entries.
+pub fn workspace_symbols_from_value(value: &Value) -> Vec<WorkspaceSymbolEntry> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .take(200)
+        .filter_map(|item| {
+            let name = item.get("name").and_then(Value::as_str)?.to_owned();
+            let kind =
+                symbol_kind_name(item.get("kind").and_then(Value::as_u64).unwrap_or(0)).to_owned();
+            let container = item
+                .get("containerName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let location = item.get("location")?;
+            let path = match uri_path_from_value(location.get("uri")?) {
+                Some(path) => path,
+                None => {
+                    let target = target_from_location_value(location)?;
+                    target.path
+                }
+            };
+            let start = location.get("range").and_then(|range| range.get("start"))?;
+            Some(WorkspaceSymbolEntry {
+                name,
+                kind,
+                container,
+                path,
+                line: start.get("line").and_then(Value::as_u64).unwrap_or(0) as usize + 1,
+                character: start.get("character").and_then(Value::as_u64).unwrap_or(0) as usize,
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallHierarchySymbol {
+    pub name: String,
+    pub kind: String,
+    pub detail: String,
+    pub path: std::path::PathBuf,
+    pub line: usize,
+    pub character: usize,
+    /// Raw LSP item, preserved to request incoming or outgoing calls.
+    pub item: Value,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallHierarchyCall {
+    pub symbol: CallHierarchySymbol,
+    /// One-based lines where the call appears inside `symbol`.
+    pub call_lines: Vec<usize>,
+}
+
+fn call_hierarchy_symbol_from_value(value: &Value) -> Option<CallHierarchySymbol> {
+    let name = value.get("name").and_then(Value::as_str)?.to_owned();
+    let path = uri_path_from_value(value.get("uri")?)?;
+    let start = value
+        .get("selectionRange")
+        .and_then(|range| range.get("start"))
+        .or_else(|| value.get("range").and_then(|range| range.get("start")))?;
+    Some(CallHierarchySymbol {
+        name,
+        kind: symbol_kind_name(value.get("kind").and_then(Value::as_u64).unwrap_or(0)).to_owned(),
+        detail: value
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        path,
+        line: start.get("line").and_then(Value::as_u64).unwrap_or(0) as usize + 1,
+        character: start.get("character").and_then(Value::as_u64).unwrap_or(0) as usize,
+        item: value.clone(),
+    })
+}
+
+pub fn call_hierarchy_symbols_from_value(value: &Value) -> Vec<CallHierarchySymbol> {
+    value.as_array().map_or_else(Vec::new, |items| {
+        items
+            .iter()
+            .take(50)
+            .filter_map(call_hierarchy_symbol_from_value)
+            .collect()
+    })
+}
+
+/// Parses incoming (`from`) or outgoing (`to`) call hierarchy responses.
+pub fn call_hierarchy_calls_from_value(value: &Value) -> Vec<CallHierarchyCall> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .take(50)
+        .filter_map(|call| {
+            let symbol = call
+                .get("from")
+                .or_else(|| call.get("to"))
+                .and_then(call_hierarchy_symbol_from_value)?;
+            let call_lines = call
+                .get("fromRanges")
+                .and_then(Value::as_array)
+                .map_or_else(Vec::new, |ranges| {
+                    ranges
+                        .iter()
+                        .filter_map(|range| {
+                            range
+                                .get("start")
+                                .and_then(|start| start.get("line"))
+                                .and_then(Value::as_u64)
+                                .map(|line| line as usize + 1)
+                        })
+                        .collect()
+                });
+            Some(CallHierarchyCall { symbol, call_lines })
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MacroExpansion {
+    pub name: String,
+    pub expansion: String,
+}
+
+pub fn macro_expansion_from_value(value: &Value) -> Option<MacroExpansion> {
+    let name = value.get("name").and_then(Value::as_str)?.to_owned();
+    let expansion = value.get("expansion").and_then(Value::as_str)?.to_owned();
+    (!expansion.is_empty()).then_some(MacroExpansion { name, expansion })
 }
 
 pub(crate) fn text_position(uri: &Uri, position: Position) -> Value {

@@ -807,3 +807,255 @@ fn apply_lsp_text_edits_preserves_order_for_insertions_at_same_position() {
         "// one\n// two\nfn main() {}\n"
     );
 }
+
+#[test]
+fn type_definition_and_implementation_parse_scalar_array_and_links() {
+    let scalar = json!({
+        "uri": "file:///tmp/lib.rs",
+        "range": {"start": {"line": 4, "character": 2}, "end": {"line": 4, "character": 8}}
+    });
+    assert_eq!(
+        super::navigation_targets_from_value(&scalar),
+        vec![super::NavigationTarget {
+            path: std::path::PathBuf::from("/tmp/lib.rs"),
+            line: 5,
+            character: 2
+        }]
+    );
+    let link = json!({
+        "targetUri": "file:///tmp/other.rs",
+        "targetRange": {"start": {"line": 0, "character": 0}, "end": {"line": 3, "character": 1}},
+        "targetSelectionRange": {"start": {"line": 1, "character": 7}, "end": {"line": 1, "character": 9}}
+    });
+    let array = json!([scalar, link]);
+    let targets = super::navigation_targets_from_value(&array);
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[1].path, std::path::PathBuf::from("/tmp/other.rs"));
+    assert_eq!(targets[1].line, 2);
+    assert_eq!(targets[1].character, 7);
+    assert!(super::navigation_targets_from_value(&json!(null)).is_empty());
+    assert!(super::navigation_targets_from_value(&json!([])).is_empty());
+}
+
+#[test]
+fn workspace_symbols_parse_flat_and_location_shapes() {
+    let response = json!([
+        {
+            "name": "HashMap",
+            "kind": 23,
+            "containerName": "std::collections",
+            "location": {
+                "uri": "file:///workspace/src/main.rs",
+                "range": {"start": {"line": 9, "character": 3}, "end": {"line": 9, "character": 10}}
+            }
+        },
+        {
+            "name": "run",
+            "kind": 12,
+            "location": {
+                "uri": "file:///workspace/src/lib.rs",
+                "range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 6}}
+            }
+        }
+    ]);
+    let symbols = super::workspace_symbols_from_value(&response);
+    assert_eq!(symbols.len(), 2);
+    assert_eq!(symbols[0].name, "HashMap");
+    assert_eq!(symbols[0].kind, "struct");
+    assert_eq!(symbols[0].container, "std::collections");
+    assert_eq!(
+        symbols[0].path,
+        std::path::PathBuf::from("/workspace/src/main.rs")
+    );
+    assert_eq!(symbols[0].line, 10);
+    assert_eq!(symbols[1].name, "run");
+    assert_eq!(symbols[1].kind, "fn");
+    assert!(super::workspace_symbols_from_value(&json!(null)).is_empty());
+}
+
+#[test]
+fn call_hierarchy_parses_prepare_incoming_and_outgoing_responses() {
+    let item = json!({
+        "name": "helper",
+        "kind": 12,
+        "detail": "fn helper()",
+        "uri": "file:///workspace/src/lib.rs",
+        "range": {"start": {"line": 4, "character": 0}, "end": {"line": 6, "character": 1}},
+        "selectionRange": {"start": {"line": 4, "character": 3}, "end": {"line": 4, "character": 9}},
+        "data": {"id": 7}
+    });
+    let prepared = super::call_hierarchy_symbols_from_value(&json!([item]));
+    assert_eq!(prepared.len(), 1);
+    assert_eq!(prepared[0].name, "helper");
+    assert_eq!(prepared[0].kind, "fn");
+    assert_eq!(prepared[0].detail, "fn helper()");
+    assert_eq!(prepared[0].line, 5);
+    assert_eq!(prepared[0].character, 3);
+    assert_eq!(prepared[0].item["data"]["id"], 7);
+
+    let caller = json!({
+        "name": "main",
+        "kind": 12,
+        "uri": "file:///workspace/src/main.rs",
+        "selectionRange": {"start": {"line": 1, "character": 3}, "end": {"line": 1, "character": 7}}
+    });
+    let incoming = json!([{
+        "from": caller,
+        "fromRanges": [
+            {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 10}},
+            {"start": {"line": 3, "character": 4}, "end": {"line": 3, "character": 10}}
+        ]
+    }]);
+    let calls = super::call_hierarchy_calls_from_value(&incoming);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].symbol.name, "main");
+    assert_eq!(calls[0].symbol.line, 2);
+    assert_eq!(calls[0].call_lines, vec![3, 4]);
+    assert!(super::call_hierarchy_calls_from_value(&json!(null)).is_empty());
+}
+
+#[test]
+fn macro_expansion_requires_name_and_non_empty_expansion() {
+    let value = json!({"name": "vec!", "expansion": "alloc::vec::from_elem(1, 2, 3)"});
+    let expansion = super::macro_expansion_from_value(&value).expect("expansion");
+    assert_eq!(expansion.name, "vec!");
+    assert_eq!(expansion.expansion, "alloc::vec::from_elem(1, 2, 3)");
+    assert!(super::macro_expansion_from_value(&json!({"name": "x", "expansion": ""})).is_none());
+    assert!(super::macro_expansion_from_value(&json!(null)).is_none());
+}
+
+#[test]
+fn semantic_token_legend_and_relative_data_decode_with_modifiers() {
+    let initialize = json!({
+        "capabilities": {
+            "semanticTokensProvider": {
+                "legend": {
+                    "tokenTypes": ["variable", "function", "struct", "macro"],
+                    "tokenModifiers": ["declaration", "async", "unsafe", "public"]
+                },
+                "full": true
+            },
+            "callHierarchyProvider": true,
+            "workspaceSymbolProvider": {},
+            "typeDefinitionProvider": true,
+            "implementationProvider": {"workDoneProgress": false}
+        }
+    });
+    let capabilities = super::server_capabilities_from_initialize(&initialize);
+    assert!(capabilities.supports_call_hierarchy);
+    assert!(capabilities.supports_workspace_symbols);
+    assert!(capabilities.supports_type_definition);
+    assert!(capabilities.supports_implementation);
+    let legend = capabilities.semantic_tokens_legend.expect("legend");
+    assert_eq!(legend.token_types[1], "function");
+    let data = [
+        1, 4, 5, 0, 0, // line 1, start 4, variable
+        0, 8, 4, 1, 0b0110, // same line, start 12, function async+unsafe
+        2, 0, 6, 2, 0, // line 3, start 0, struct
+        0, 10, 3, 3, 0b1000, // line 3, start 10, macro public
+    ];
+    let tokens = super::decode_semantic_tokens(&data, &legend);
+    assert_eq!(tokens.len(), 4);
+    assert_eq!(
+        (tokens[0].line, tokens[0].start, tokens[0].length),
+        (1, 4, 5)
+    );
+    assert_eq!(tokens[0].token_type, "variable");
+    assert_eq!(tokens[1].token_type, "function");
+    assert_eq!(tokens[1].modifiers, vec!["async", "unsafe"]);
+    assert_eq!((tokens[2].line, tokens[2].start), (3, 0));
+    assert_eq!(tokens[3].modifiers, vec!["public"]);
+    // Unknown token types and malformed trailing data are ignored.
+    let tokens = super::decode_semantic_tokens(&[0, 0, 1, 99, 0, 0, 0], &legend);
+    assert!(tokens.is_empty());
+}
+
+#[test]
+fn completion_entries_keep_additional_text_edits_for_auto_import() {
+    let import = TextEdit {
+        range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+        new_text: "use std::collections::HashMap;\n\n".to_owned(),
+    };
+    let response = lsp_types::CompletionResponse::Array(vec![lsp_types::CompletionItem {
+        label: "HashMap".to_owned(),
+        text_edit: Some(lsp_types::CompletionTextEdit::Edit(TextEdit {
+            range: Range::new(Position::new(2, 15), Position::new(2, 22)),
+            new_text: "HashMap".to_owned(),
+        })),
+        additional_text_edits: Some(vec![import.clone()]),
+        ..Default::default()
+    }]);
+    let entry = super::completion_entries(Some(response))
+        .pop()
+        .expect("entry");
+    assert_eq!(entry.insert_text, "HashMap");
+    assert_eq!(entry.additional_text_edits, vec![import.clone()]);
+    let edit_range = entry.edit_range.expect("text edit range");
+    assert_eq!(
+        edit_range,
+        Range::new(Position::new(2, 15), Position::new(2, 22))
+    );
+
+    let uri = Uri::from_str("file:///workspace/src/main.rs").expect("uri");
+    let insertion = TextEdit {
+        range: edit_range,
+        new_text: "HashMap".to_owned(),
+    };
+    let workspace_edit = super::completion_workspace_edit(&uri, &entry, insertion.clone());
+    let edits = &workspace_edit.changes.as_ref().expect("changes")[&uri];
+    assert_eq!(edits.len(), 2);
+    assert_eq!(edits[0], import);
+
+    let source = "fn main() {\n    let values = HashMap::<String, i32>::new();\n}\n";
+    let insertion = TextEdit {
+        range: Range::new(Position::new(1, 17), Position::new(1, 24)),
+        new_text: "HashMap".to_owned(),
+    };
+    let (updated, start) = super::apply_completion_edits(source, &insertion, &entry);
+    assert_eq!(
+        updated,
+        "use std::collections::HashMap;\n\nfn main() {\n    let values = HashMap::<String, i32>::new();\n}\n"
+    );
+    // The import line shifts the insertion start by 32 characters.
+    assert_eq!(start, 32 + "fn main() {\n    let values = ".chars().count());
+}
+
+#[test]
+fn completion_entries_apply_insert_replace_snippets_and_tabstops() {
+    let response = lsp_types::CompletionResponse::List(lsp_types::CompletionList {
+        is_incomplete: false,
+        items: vec![lsp_types::CompletionItem {
+            label: "function".to_owned(),
+            text_edit: Some(lsp_types::CompletionTextEdit::InsertAndReplace(
+                lsp_types::InsertReplaceEdit {
+                    new_text: "fn ${1:name}() { $0 }".to_owned(),
+                    insert: Range::new(Position::new(0, 0), Position::new(0, 3)),
+                    replace: Range::new(Position::new(0, 0), Position::new(0, 6)),
+                },
+            )),
+            insert_text_format: Some(lsp_types::InsertTextFormat::SNIPPET),
+            ..Default::default()
+        }],
+    });
+    let entry = super::completion_entries(Some(response))
+        .pop()
+        .expect("entry");
+    assert_eq!(entry.insert_text, "fn name() {  }");
+    assert_eq!(entry.tabstops, [3..7, 12..12]);
+    assert_eq!(
+        entry.edit_range,
+        Some(Range::new(Position::new(0, 0), Position::new(0, 6)))
+    );
+}
+
+#[test]
+fn utf16_position_to_char_handles_astral_characters() {
+    assert_eq!(
+        super::utf16_position_to_char("a🦀b\nxyz", Position::new(0, 3)),
+        2
+    );
+    assert_eq!(
+        super::utf16_position_to_char("a🦀b\nxyz", Position::new(1, 2)),
+        6
+    );
+}

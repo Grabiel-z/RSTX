@@ -30,6 +30,94 @@ fn hover_markdown_parses_code_rules_and_paragraphs() {
 }
 
 #[test]
+fn hover_markdown_renders_headings_and_strong_text() {
+    let blocks = parse_hover_markdown("# Section\n\nUse **bold** and `code`.");
+    assert_eq!(
+        blocks,
+        vec![
+            HoverBlock::Heading("Section".to_owned()),
+            HoverBlock::Paragraph("Use **bold** and `code`.".to_owned()),
+        ]
+    );
+    assert_eq!(
+        parse_hover_inline("Use **bold** text"),
+        vec![
+            HoverInline::Text("Use ".to_owned()),
+            HoverInline::Strong("bold".to_owned()),
+            HoverInline::Text(" text".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn semantic_tokens_map_to_editor_spans_and_modifiers() {
+    let rope = ropey::Rope::from_str("async fn run<T>(value: i32) {\n    let mut x = foo!();\n}\n");
+    let tokens = vec![
+        ide_lsp::SemanticToken {
+            line: 0,
+            start: 9,
+            length: 3,
+            token_type: "function".to_owned(),
+            modifiers: vec!["async".to_owned(), "public".to_owned()],
+        },
+        ide_lsp::SemanticToken {
+            line: 1,
+            start: 8,
+            length: 3,
+            token_type: "variable".to_owned(),
+            modifiers: vec!["mutable".to_owned()],
+        },
+        ide_lsp::SemanticToken {
+            line: 1,
+            start: 16,
+            length: 4,
+            token_type: "macro".to_owned(),
+            modifiers: Vec::new(),
+        },
+    ];
+    let spans = semantic_spans_from_tokens(&rope, &tokens);
+    assert_eq!(spans.len(), 3);
+    let source = rope.to_string();
+    assert_eq!(&source[spans[0].range.clone()], "run");
+    assert_eq!(spans[0].kind, TokenKind::Function);
+    assert!(spans[0].modifiers.contains(SemanticModifiers::ASYNC));
+    assert!(spans[0].modifiers.contains(SemanticModifiers::PUBLIC));
+    assert_eq!(&source[spans[1].range.clone()], "mut");
+    assert_eq!(spans[1].kind, TokenKind::Variable);
+    assert!(spans[1].modifiers.contains(SemanticModifiers::MUTABLE));
+    assert_eq!(&source[spans[2].range.clone()], "foo!");
+    assert_eq!(spans[2].kind, TokenKind::Macro);
+    assert_eq!(semantic_token_kind("parameter"), TokenKind::Parameter);
+    assert_eq!(semantic_token_kind("lifetime"), TokenKind::Lifetime);
+    assert_eq!(semantic_token_kind("unknown-role"), TokenKind::Plain);
+}
+
+#[test]
+fn semantic_spans_merge_over_tree_sitter_and_keep_utf16_columns() {
+    let rope = ropey::Rope::from_str("let crab = '🦀'; let value = 1;\n");
+    let tokens = vec![ide_lsp::SemanticToken {
+        line: 0,
+        start: 21,
+        length: 5,
+        token_type: "variable".to_owned(),
+        modifiers: Vec::new(),
+    }];
+    let spans = semantic_spans_from_tokens(&rope, &tokens);
+    assert_eq!(spans.len(), 1);
+    assert_eq!(&rope.to_string()[spans[0].range.clone()], "value");
+    let base = vec![SyntaxSpan {
+        range: 0..5,
+        kind: TokenKind::Keyword,
+        modifiers: SemanticModifiers::empty(),
+    }];
+    let merged = ide_editor::merge_syntax_spans(&base, &spans);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].kind, TokenKind::Keyword);
+    assert_eq!(merged[1].kind, TokenKind::Variable);
+    assert_eq!(merged[1].range, spans[0].range);
+}
+
+#[test]
 fn hover_inline_parses_code_links_and_escapes() {
     assert_eq!(
         parse_hover_inline("Use `Result<T>` and [the docs](https://doc.rust-lang.org)."),

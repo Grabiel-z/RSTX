@@ -35,13 +35,26 @@ impl RustIde {
             }
             if let Some((pending, line)) = self.workspace.pending_line.take()
                 && pending == path
-                && let Some(tab) = self.workspace.tabs.get_mut(index)
             {
-                let position = tab
-                    .buffer
-                    .text()
-                    .line_to_char(line.min(tab.buffer.line_count() - 1));
-                tab.buffer.move_cursor(position, false);
+                let character = self.workspace.pending_character.take();
+                if let Some(tab) = self.workspace.tabs.get_mut(index) {
+                    let line = line.min(tab.buffer.line_count().saturating_sub(1));
+                    let mut position = tab.buffer.text().line_to_char(line);
+                    if let Some(character) = character {
+                        let line_text = tab.buffer.line(line).unwrap_or_default();
+                        let mut utf16 = 0usize;
+                        let mut chars = 0usize;
+                        for value in line_text.chars() {
+                            if utf16 >= character {
+                                break;
+                            }
+                            utf16 += value.len_utf16();
+                            chars += 1;
+                        }
+                        position += chars;
+                    }
+                    tab.buffer.move_cursor(position, false);
+                }
             }
             if !self.git.gutter.contains_key(&path)
                 && let Some(tab) = self.workspace.tabs.get(index)
@@ -50,6 +63,7 @@ impl RustIde {
                 let text = tab.buffer.to_string();
                 self.request_git_gutter(path.clone(), text, cx);
             }
+            self.schedule_semantic_tokens(cx);
             cx.notify();
             return;
         }
@@ -76,6 +90,7 @@ impl RustIde {
                     ));
                     ide.editor.active = Some(ide.workspace.tabs.len() - 1);
                     ide.workspace.pending_line = None;
+                    ide.workspace.pending_character = None;
                     ide.preferences.word_wrap = false;
                     ide.git.line_blame = None;
                     ide.set_hover_text(None);
@@ -139,17 +154,31 @@ impl RustIde {
                             }
                             if let Some((pending, line)) = ide.workspace.pending_line.take()
                                 && pending == path
-                                && let Some(tab) = ide.workspace.tabs.last_mut()
                             {
-                                let position = tab
-                                    .buffer
-                                    .text()
-                                    .line_to_char(line.min(tab.buffer.line_count() - 1));
-                                tab.buffer.move_cursor(position, false);
+                                let character = ide.workspace.pending_character.take();
+                                if let Some(tab) = ide.workspace.tabs.last_mut() {
+                                    let line = line.min(tab.buffer.line_count().saturating_sub(1));
+                                    let mut position = tab.buffer.text().line_to_char(line);
+                                    if let Some(character) = character {
+                                        let line_text = tab.buffer.line(line).unwrap_or_default();
+                                        let mut utf16 = 0usize;
+                                        let mut chars = 0usize;
+                                        for value in line_text.chars() {
+                                            if utf16 >= character {
+                                                break;
+                                            }
+                                            utf16 += value.len_utf16();
+                                            chars += 1;
+                                        }
+                                        position += chars;
+                                    }
+                                    tab.buffer.move_cursor(position, false);
+                                }
                             }
                             if !large_file_mode {
                                 ide.request_git_gutter(path.clone(), text, cx);
                             }
+                            ide.schedule_semantic_tokens(cx);
                             ide.ui.status = format!(
                                 "Opened {}",
                                 path.file_name().unwrap_or_default().to_string_lossy()
@@ -328,9 +357,23 @@ impl RustIde {
 
     pub(crate) fn open_file_at(&mut self, path: PathBuf, line: usize, cx: &mut Context<Self>) {
         self.workspace.pending_line = Some((path.clone(), line.saturating_sub(1)));
+        self.workspace.pending_character = None;
         self.cancel_search();
         self.ui.modal = None;
         self.open_file(path, cx);
+    }
+
+    pub(crate) fn open_location(
+        &mut self,
+        target: &ide_lsp::NavigationTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace.pending_line = Some((target.path.clone(), target.line.saturating_sub(1)));
+        self.workspace.pending_character = Some(target.character);
+        self.cancel_search();
+        self.ui.modal = None;
+        self.ui.code_view = None;
+        self.open_file(target.path.clone(), cx);
     }
 
     pub(crate) fn record_recent(&mut self, path: &Path) {
@@ -540,6 +583,7 @@ impl RustIde {
             .is_some_and(|(pending_path, _)| pending_path == path)
         {
             self.workspace.pending_line = None;
+            self.workspace.pending_character = None;
         }
         if self
             .git

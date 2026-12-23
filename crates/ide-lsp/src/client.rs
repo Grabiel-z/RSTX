@@ -11,6 +11,7 @@ pub struct LspClient {
     workspace_updates: Vec<(Uri, String)>,
     workspace_resource_updates: Vec<WorkspaceResourceUpdate>,
     incremental_sync: bool,
+    capabilities: ServerCapabilities,
 }
 
 #[derive(Clone)]
@@ -99,6 +100,7 @@ impl LspClient {
             workspace_updates: Vec::new(),
             workspace_resource_updates: Vec::new(),
             incremental_sync: false,
+            capabilities: ServerCapabilities::default(),
         };
         let root_uri = workspace_uri;
         let initialize: Value = client
@@ -108,27 +110,47 @@ impl LspClient {
                     "processId": std::process::id(),
                     "rootUri": root_uri,
                     "initializationOptions": {
-                        "lru": { "capacity": 64 }
+                        "lru": { "capacity": 64 },
+                        "completion": { "autoimport": { "enable": true } }
                     },
                     "capabilities": {
                         "textDocument": {
-                            "completion": { "completionItem": { "snippetSupport": true } },
+                            "completion": {
+                                "completionItem": {
+                                    "snippetSupport": true,
+                                    "additionalTextEditsSupport": true,
+                                    "insertReplaceSupport": true,
+                                    "resolveSupport": { "properties": ["additionalTextEdits"] }
+                                }
+                            },
                             "hover": { "contentFormat": ["markdown", "plaintext"] },
                             "definition": {},
+                            "typeDefinition": { "dynamicRegistration": false, "linkSupport": true },
+                            "implementation": { "dynamicRegistration": false, "linkSupport": true },
                             "publishDiagnostics": { "relatedInformation": true },
                             "inlayHint": { "dynamicRegistration": false },
                             "rename": { "prepareSupport": true },
                             "formatting": { "dynamicRegistration": false },
                             "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+                            "semanticTokens": {
+                                "requests": { "full": true },
+                                "tokenTypes": [],
+                                "tokenModifiers": [],
+                                "formats": ["relative"],
+                                "overlappingTokenSupport": false,
+                                "multilineTokenSupport": false
+                            },
+                            "callHierarchy": { "dynamicRegistration": false },
                             "codeAction": { "codeActionLiteralSupport": { "codeActionKind": { "valueSet": ["quickfix", "refactor", "source.fixAll"] } } }
                         },
-                        "workspace": { "applyEdit": true, "workspaceFolders": true }
+                        "workspace": { "applyEdit": true, "workspaceFolders": true, "symbol": { "dynamicRegistration": false } }
                     },
                     "workspaceFolders": [{ "uri": root_uri, "name": "workspace" }]
                 }),
             )
             .await?;
         client.incremental_sync = server_supports_incremental_sync(&initialize);
+        client.capabilities = server_capabilities_from_initialize(&initialize);
         client.notify("initialized", json!({})).await?;
         Ok(client)
     }
@@ -139,6 +161,10 @@ impl LspClient {
 
     pub fn supports_incremental_sync(&self) -> bool {
         self.incremental_sync
+    }
+
+    pub fn capabilities(&self) -> &ServerCapabilities {
+        &self.capabilities
     }
 
     pub async fn cancel_request(&mut self, id: u64) -> Result<()> {
@@ -159,12 +185,64 @@ impl LspClient {
         uri: &Uri,
         position: Position,
     ) -> Result<Option<CompletionResponse>> {
-        self.request_with_id(
-            request_id,
-            "textDocument/completion",
-            text_position(uri, position),
-        )
-        .await
+        let response: Option<CompletionResponse> = self
+            .request_with_id(
+                request_id,
+                "textDocument/completion",
+                text_position(uri, position),
+            )
+            .await?;
+        self.resolve_import_completions(response).await
+    }
+
+    /// Resolves `completionItem/resolve` for import candidates.
+    ///
+    /// rust-analyzer defers Auto Import edits to the resolve request. Only
+    /// items with `data.imports` are resolved, and the count is bounded so a
+    /// completion request stays cheap.
+    async fn resolve_import_completions(
+        &mut self,
+        response: Option<CompletionResponse>,
+    ) -> Result<Option<CompletionResponse>> {
+        const MAX_RESOLVED_IMPORTS: usize = 16;
+        let Some(response) = response else {
+            return Ok(None);
+        };
+        let mut response = response;
+        let items = match &mut response {
+            CompletionResponse::Array(items) => items,
+            CompletionResponse::List(list) => &mut list.items,
+        };
+        let mut resolved = 0;
+        for item in items.iter_mut() {
+            if resolved >= MAX_RESOLVED_IMPORTS {
+                break;
+            }
+            let has_additional_edits = item
+                .additional_text_edits
+                .as_ref()
+                .is_some_and(|edits| !edits.is_empty());
+            let import_candidate = item
+                .data
+                .as_ref()
+                .and_then(|data| data.get("imports"))
+                .and_then(Value::as_array)
+                .is_some_and(|imports| !imports.is_empty());
+            if has_additional_edits || !import_candidate {
+                continue;
+            }
+            resolved += 1;
+            if let Ok(value) = self
+                .request::<Value>("completionItem/resolve", json!(item))
+                .await
+                && let Ok(mut full) = serde_json::from_value::<lsp_types::CompletionItem>(value)
+                && full.additional_text_edits.is_some()
+            {
+                let edits = full.additional_text_edits.take();
+                item.additional_text_edits = edits;
+            }
+        }
+        Ok(Some(response))
     }
 
     pub async fn did_open(
@@ -292,6 +370,128 @@ impl LspClient {
             }),
         )
         .await
+    }
+
+    pub async fn type_definition(
+        &mut self,
+        uri: &Uri,
+        position: Position,
+    ) -> Result<Vec<NavigationTarget>> {
+        let value: Value = self
+            .request("textDocument/typeDefinition", text_position(uri, position))
+            .await?;
+        Ok(navigation_targets_from_value(&value))
+    }
+
+    pub async fn implementation(
+        &mut self,
+        uri: &Uri,
+        position: Position,
+    ) -> Result<Vec<NavigationTarget>> {
+        let value: Value = self
+            .request("textDocument/implementation", text_position(uri, position))
+            .await?;
+        Ok(navigation_targets_from_value(&value))
+    }
+
+    pub async fn workspace_symbols_with_id(
+        &mut self,
+        request_id: Option<u64>,
+        query: &str,
+    ) -> Result<Vec<WorkspaceSymbolEntry>> {
+        let value: Value = self
+            .request_with_id(request_id, "workspace/symbol", json!({ "query": query }))
+            .await?;
+        Ok(workspace_symbols_from_value(&value))
+    }
+
+    pub async fn workspace_symbols(&mut self, query: &str) -> Result<Vec<WorkspaceSymbolEntry>> {
+        self.workspace_symbols_with_id(None, query).await
+    }
+
+    pub async fn prepare_call_hierarchy(
+        &mut self,
+        uri: &Uri,
+        position: Position,
+    ) -> Result<Vec<CallHierarchySymbol>> {
+        let value: Value = self
+            .request(
+                "textDocument/prepareCallHierarchy",
+                text_position(uri, position),
+            )
+            .await?;
+        Ok(call_hierarchy_symbols_from_value(&value))
+    }
+
+    pub async fn incoming_calls(
+        &mut self,
+        symbol: &CallHierarchySymbol,
+    ) -> Result<Vec<CallHierarchyCall>> {
+        let value: Value = self
+            .request(
+                "callHierarchy/incomingCalls",
+                json!({ "item": symbol.item }),
+            )
+            .await?;
+        Ok(call_hierarchy_calls_from_value(&value))
+    }
+
+    pub async fn outgoing_calls(
+        &mut self,
+        symbol: &CallHierarchySymbol,
+    ) -> Result<Vec<CallHierarchyCall>> {
+        let value: Value = self
+            .request(
+                "callHierarchy/outgoingCalls",
+                json!({ "item": symbol.item }),
+            )
+            .await?;
+        Ok(call_hierarchy_calls_from_value(&value))
+    }
+
+    pub async fn expand_macro_with_id(
+        &mut self,
+        request_id: Option<u64>,
+        uri: &Uri,
+        position: Position,
+    ) -> Result<Option<MacroExpansion>> {
+        let value: Value = self
+            .request_with_id(
+                request_id,
+                "rust-analyzer/expandMacro",
+                text_position(uri, position),
+            )
+            .await?;
+        Ok(macro_expansion_from_value(&value))
+    }
+
+    pub async fn expand_macro(
+        &mut self,
+        uri: &Uri,
+        position: Position,
+    ) -> Result<Option<MacroExpansion>> {
+        self.expand_macro_with_id(None, uri, position).await
+    }
+
+    pub async fn semantic_tokens_full(&mut self, uri: &Uri) -> Result<Option<Vec<SemanticToken>>> {
+        let Some(legend) = self.capabilities.semantic_tokens_legend.clone() else {
+            return Ok(None);
+        };
+        let value: Value = self
+            .request(
+                "textDocument/semanticTokens/full",
+                json!({ "textDocument": { "uri": uri } }),
+            )
+            .await?;
+        let Some(data) = value.get("data").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        let data = data
+            .iter()
+            .filter_map(Value::as_u64)
+            .map(|value| value.min(u32::MAX as u64) as u32)
+            .collect::<Vec<_>>();
+        Ok(Some(decode_semantic_tokens(&data, &legend)))
     }
 
     pub async fn inlay_hints(

@@ -20,6 +20,13 @@ pub struct Theme {
     pub fixme: u32,
     pub question: u32,
     pub emphasis: u32,
+    pub variable: u32,
+    pub parameter: u32,
+    pub property: u32,
+    pub macro_color: u32,
+    pub module: u32,
+    pub lifetime: u32,
+    pub attribute: u32,
 }
 
 pub fn one_dark_pro() -> Theme {
@@ -39,6 +46,13 @@ pub fn one_dark_pro() -> Theme {
         fixme: 0xe06c75,
         question: 0xe5c07b,
         emphasis: 0x61afef,
+        variable: 0xe06c75,
+        parameter: 0xd19a66,
+        property: 0xe06c75,
+        macro_color: 0xc678dd,
+        module: 0xe5c07b,
+        lifetime: 0x56b6c2,
+        attribute: 0xe5c07b,
     })
 }
 

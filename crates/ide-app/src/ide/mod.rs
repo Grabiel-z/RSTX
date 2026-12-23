@@ -17,12 +17,12 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, ScrollStrategy, UniformListScrollHandle,
     Window, WindowControlArea, div, prelude::*, px, rgb, rgba, svg, uniform_list,
 };
-use gpui::{Font, SharedString, StyledText, TextRun};
+use gpui::{Font, FontStyle, FontWeight, SharedString, StyledText, TextRun};
 use ide_cargo::{CargoAction, CargoDiagnostic, CargoEvent};
 use ide_editor::{
-    BufferChange, EditorBuffer, FoldRange, SourceLanguage, SyntaxDocument, SyntaxSpan, TokenKind,
-    actual_to_visible_line, fold_range_for_line, hidden_line_ranges, visible_line_count,
-    visible_to_actual_line,
+    BufferChange, EditorBuffer, FoldRange, SemanticModifiers, SourceLanguage, SyntaxDocument,
+    SyntaxSpan, TokenKind, actual_to_visible_line, fold_range_for_line, hidden_line_ranges,
+    visible_line_count, visible_to_actual_line,
 };
 use ide_i18n::{I18n, Language};
 use ide_lsp::LspClient;

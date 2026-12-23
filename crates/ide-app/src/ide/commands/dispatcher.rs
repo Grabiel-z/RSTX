@@ -130,6 +130,8 @@ impl RustIde {
             }
             IdeCommand::GotoAnything => self.choose_modal(Modal::QuickOpen),
             IdeCommand::GotoDefinition => self.go_to_definition(cx),
+            IdeCommand::GotoTypeDefinition => self.go_to_type_definition(cx),
+            IdeCommand::GotoImplementation => self.go_to_implementation(cx),
             IdeCommand::GotoReference => self.go_to_reference(cx),
             IdeCommand::GotoLine => {
                 self.ui.modal = Some(Modal::GotoLine);
@@ -137,6 +139,12 @@ impl RustIde {
             }
             IdeCommand::GotoMatchingBracket => self.jump_to_matching_bracket(cx),
             IdeCommand::GotoSymbol => self.open_goto_symbol(cx),
+            IdeCommand::WorkspaceSymbols => self.open_workspace_symbols(cx),
+            IdeCommand::ExpandMacro => self.expand_macro_at_cursor(cx),
+            IdeCommand::CallHierarchy => self.open_call_hierarchy(CallDirection::Incoming, cx),
+            IdeCommand::IncomingCalls => self.open_call_hierarchy(CallDirection::Incoming, cx),
+            IdeCommand::OutgoingCalls => self.open_call_hierarchy(CallDirection::Outgoing, cx),
+            IdeCommand::ExplainError => self.explain_error_at_cursor(cx),
             IdeCommand::OpenCommandPalette => self.choose_modal(Modal::Commands),
             IdeCommand::RetryDownloads => self.retry_toolchain(cx),
             IdeCommand::RestartLsp => self.restart_lsp(cx),
