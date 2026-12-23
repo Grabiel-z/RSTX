@@ -1,4 +1,5 @@
 use super::*;
+use gpui::{InteractiveElement, Role, StatefulInteractiveElement, Toggled};
 
 pub(crate) enum MenuEntry {
     Separator,
@@ -24,7 +25,10 @@ pub(crate) fn menu_entry(
 ) -> MenuEntry {
     MenuEntry::Item {
         label: label.to_owned(),
-        shortcut: shortcut.to_owned(),
+        shortcut: IdeCommand::from_action_id(action)
+            .map(IdeCommand::shortcut)
+            .filter(|keys| !keys.is_empty())
+            .unwrap_or_else(|| shortcut.to_owned()),
         action: MenuAction::Named(action),
         enabled,
         checked,
@@ -395,6 +399,10 @@ pub(crate) fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
                 None,
             ),
             menu_entry(t("project.refresh"), "", "project.refresh", true, None),
+            MenuEntry::Submenu {
+                label: t("project.open_recent").to_owned(),
+                key: "recent-projects",
+            },
             MenuEntry::Separator,
             menu_entry(t("project.inspector"), "", "project.inspector", true, None),
             menu_entry(
@@ -408,6 +416,7 @@ pub(crate) fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
         MenuId::Preferences => vec![
             menu_entry(t("prefs.settings"), "", "prefs.settings", true, None),
             menu_entry(t("prefs.config"), "", "prefs.config", true, None),
+            menu_entry(t("prefs.theme"), "", "prefs.theme", true, None),
             MenuEntry::Separator,
             MenuEntry::Submenu {
                 label: t("prefs.font").to_owned(),
@@ -444,18 +453,29 @@ pub(crate) fn menu_entries(menu: MenuId, ide: &RustIde) -> Vec<MenuEntry> {
 
 pub(crate) fn submenu_entries(key: &str, ide: &RustIde) -> Vec<MenuEntry> {
     match key {
-        "recent" => {
-            let mut entries = Vec::new();
-            for (index, path) in ide.workspace.recent.iter().enumerate() {
-                entries.push(MenuEntry::Item {
+        "recent" | "recent-projects" => {
+            let projects = key == "recent-projects";
+            let mut entries = ide
+                .workspace
+                .recent
+                .iter()
+                .enumerate()
+                .filter(|(_, path)| {
+                    if projects {
+                        path.is_dir()
+                    } else {
+                        path.is_file()
+                    }
+                })
+                .map(|(index, path)| MenuEntry::Item {
                     label: path.display().to_string(),
                     shortcut: String::new(),
                     action: MenuAction::OpenRecent(index),
                     enabled: true,
                     checked: None,
-                });
-            }
-            if !ide.workspace.recent.is_empty() {
+                })
+                .collect::<Vec<_>>();
+            if !entries.is_empty() {
                 entries.push(MenuEntry::Separator);
             }
             entries.push(menu_entry(
@@ -522,15 +542,28 @@ pub(crate) fn menu_left(menu: MenuId, i18n: &I18n) -> f32 {
 }
 
 pub(crate) fn menu_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
+    let theme = ide_theme::from_name(&ide.preferences.theme);
     let mut bar = div()
+        .id("main-menu-bar")
         .h(px(27.))
         .min_h(px(27.))
         .flex()
         .items_center()
-        .bg(rgb(0x1e2228))
+        .bg(rgb(theme.panel))
         .border_b_1()
-        .border_color(rgb(0x181a1f))
-        .text_size(px(12.));
+        .border_color(rgb(theme.background))
+        .text_size(px(12.))
+        .role(Role::MenuBar)
+        .aria_label(ide.preferences.i18n.t("a11y.menu_bar"))
+        .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "tab" {
+                if event.keystroke.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+            }
+        }));
     for menu in MENU_IDS {
         let active = ide.ui.open_menu == Some(*menu);
         let label = menu.label(&ide.preferences.i18n).to_owned();
@@ -538,14 +571,36 @@ pub(crate) fn menu_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl Int
             div()
                 .id(format!("menu-{label}"))
                 .h(px(27.))
+                .focusable()
+                .tab_stop(true)
+                .role(Role::Button)
+                .aria_label(label.clone())
+                .aria_expanded(active)
+                .focus_visible(|style| style.border_1().border_color(rgb(theme.accent)))
                 .px_2()
                 .flex()
                 .items_center()
                 .cursor_pointer()
-                .text_color(if active { rgb(0xffffff) } else { rgb(0xc8ccd4) })
-                .bg(if active { rgb(0x2c313a) } else { rgb(0x1e2228) })
-                .hover(|style| style.bg(rgb(0x2c313a)))
+                .text_color(rgb(theme.foreground))
+                .bg(if active {
+                    rgb(theme.background)
+                } else {
+                    rgb(theme.panel)
+                })
+                .hover(|style| style.bg(rgb(theme.background)))
                 .child(label)
+                .on_key_down(cx.listener(move |ide, event: &KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                        if ide.ui.open_menu == Some(*menu) {
+                            ide.ui.open_menu = None;
+                            ide.ui.open_submenu = None;
+                        } else {
+                            ide.ui.open_menu = Some(*menu);
+                            ide.ui.open_submenu = None;
+                        }
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |ide, _, _, cx| {
@@ -571,14 +626,24 @@ pub(crate) fn menu_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl Int
     bar = bar.child(
         div()
             .id("window-minimize")
+            .focusable()
+            .tab_stop(true)
+            .role(Role::Button)
+            .aria_label(ide.preferences.i18n.t("a11y.minimize"))
+            .focus_visible(|style| style.border_1().border_color(rgb(theme.accent)))
             .px_2()
             .h_full()
             .flex()
             .items_center()
             .cursor_pointer()
-            .text_color(rgb(0xb8bec9))
-            .hover(|style| style.bg(rgb(0x2c313a)))
+            .text_color(rgb(theme.foreground))
+            .hover(|style| style.bg(rgb(theme.background)))
             .child(toolbar_icon("minimize"))
+            .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, _| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    window.minimize_window();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _, window, cx| {
@@ -590,14 +655,24 @@ pub(crate) fn menu_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl Int
     bar = bar.child(
         div()
             .id("window-maximize")
+            .focusable()
+            .tab_stop(true)
+            .role(Role::Button)
+            .aria_label(ide.preferences.i18n.t("a11y.maximize"))
+            .focus_visible(|style| style.border_1().border_color(rgb(theme.accent)))
             .px_2()
             .h_full()
             .flex()
             .items_center()
             .cursor_pointer()
-            .text_color(rgb(0xb8bec9))
-            .hover(|style| style.bg(rgb(0x2c313a)))
+            .text_color(rgb(theme.foreground))
+            .hover(|style| style.bg(rgb(theme.background)))
             .child(toolbar_icon("maximize"))
+            .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, _| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    window.zoom_window();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _, window, cx| {
@@ -609,14 +684,25 @@ pub(crate) fn menu_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl Int
     bar = bar.child(
         div()
             .id("window-close")
+            .focusable()
+            .tab_stop(true)
+            .role(Role::Button)
+            .aria_label(ide.preferences.i18n.t("a11y.close_window"))
+            .focus_visible(|style| style.border_1().border_color(rgb(theme.accent)))
             .px_2()
             .h_full()
             .flex()
             .items_center()
             .cursor_pointer()
-            .text_color(rgb(0xb8bec9))
-            .hover(|style| style.bg(rgb(0xe06c75)).text_color(rgb(0xffffff)))
+            .text_color(rgb(theme.foreground))
+            .hover(|style| style.bg(rgb(theme.fixme)).text_color(rgb(theme.background)))
             .child(toolbar_icon("close"))
+            .on_key_down(cx.listener(|ide, event: &KeyDownEvent, window, _| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    ide.save_session_now();
+                    window.remove_window();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|ide, _, window, cx| {
@@ -629,17 +715,54 @@ pub(crate) fn menu_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl Int
     bar
 }
 
-pub(crate) fn menu_item_row(
+#[derive(Clone, Copy)]
+struct MenuRowStyle {
+    theme: ide_theme::Theme,
+    indent: f32,
+}
+
+fn menu_item_row(
     cx: &mut Context<RustIde>,
+    style: MenuRowStyle,
     label: String,
     shortcut: String,
     action: MenuAction,
     enabled: bool,
     checked: Option<bool>,
-    indent: f32,
 ) -> gpui::AnyElement {
-    let text_color = if enabled { 0xd7dae0 } else { 0x5c6370 };
+    let MenuRowStyle { theme, indent } = style;
+    let text_color = if enabled {
+        theme.foreground
+    } else {
+        theme.comment
+    };
+    let item_label = label.clone();
+    let keyshortcuts = shortcut.clone();
+    let keyboard_action = action.clone();
     let row = div()
+        .id(format!("menu-item-{}", label))
+        .focusable()
+        .tab_stop(enabled)
+        .role(Role::MenuItem)
+        .aria_label(item_label)
+        .when(!keyshortcuts.is_empty(), |row| {
+            row.aria_keyshortcuts(keyshortcuts)
+        })
+        .when_some(checked, |row, checked| {
+            row.aria_toggled(if checked {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+        })
+        .focus_visible(|style| style.border_1().border_color(rgb(theme.accent)))
+        .on_key_down(cx.listener(move |ide, event: &KeyDownEvent, window, cx| {
+            if enabled && matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                cx.stop_propagation();
+                ide.run_menu_action(keyboard_action.clone(), window, cx);
+                cx.notify();
+            }
+        }))
         .h(px(24.))
         .pl(px(indent))
         .pr_3()
@@ -648,12 +771,14 @@ pub(crate) fn menu_item_row(
         .gap_2()
         .text_size(px(12.))
         .text_color(rgb(text_color))
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x2c313a)))
+        .when(enabled, |row| {
+            row.cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.background)))
+        })
         .child(
             div()
                 .w(px(14.))
-                .text_color(rgb(0x98c379))
+                .text_color(rgb(theme.string))
                 .child(match checked {
                     Some(true) => "✓".to_owned(),
                     Some(false) => " ".to_owned(),
@@ -661,7 +786,7 @@ pub(crate) fn menu_item_row(
                 }),
         )
         .child(div().flex_1().child(label))
-        .child(div().text_color(rgb(0x7f8793)).child(shortcut));
+        .child(div().text_color(rgb(theme.comment)).child(shortcut));
     if enabled {
         row.on_mouse_down(
             MouseButton::Left,
@@ -684,6 +809,7 @@ pub(crate) fn menu_item_row(
 }
 
 pub(crate) fn menu_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> gpui::AnyElement {
+    let theme = ide_theme::from_name(&ide.preferences.theme);
     let Some(open) = ide.ui.open_menu else {
         return div().into_any_element();
     };
@@ -696,12 +822,21 @@ pub(crate) fn menu_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> gpui
         .flex()
         .flex_col()
         .py_1()
-        .bg(rgb(0x21252b))
+        .bg(rgb(theme.panel))
         .border_1()
-        .border_color(rgb(0x3e4451))
+        .border_color(rgb(theme.comment))
         .shadow_lg()
+        .role(Role::Menu)
+        .aria_label(open.label(&ide.preferences.i18n))
+        .on_key_down(cx.listener(|ide, event: &KeyDownEvent, _, cx| {
+            if event.keystroke.key == "escape" {
+                ide.ui.open_menu = None;
+                ide.ui.open_submenu = None;
+                cx.notify();
+            }
+        }))
         .text_size(px(12.))
-        .text_color(rgb(0xd7dae0))
+        .text_color(rgb(theme.foreground))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|_, _, _, cx| cx.stop_propagation()),
@@ -709,7 +844,7 @@ pub(crate) fn menu_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> gpui
     for entry in menu_entries(open, ide) {
         match entry {
             MenuEntry::Separator => {
-                panel = panel.child(div().h(px(1.)).mx_2().my_1().bg(rgb(0x3e4451)));
+                panel = panel.child(div().h(px(1.)).mx_2().my_1().bg(rgb(theme.comment)));
             }
             MenuEntry::Item {
                 label,
@@ -719,13 +854,36 @@ pub(crate) fn menu_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> gpui
                 checked,
             } => {
                 panel = panel.child(menu_item_row(
-                    cx, label, shortcut, action, enabled, checked, 10.,
+                    cx,
+                    MenuRowStyle { theme, indent: 10. },
+                    label,
+                    shortcut,
+                    action,
+                    enabled,
+                    checked,
                 ));
             }
             MenuEntry::Submenu { label, key } => {
                 let is_open = ide.ui.open_submenu == Some(key);
                 panel = panel.child(
                     div()
+                        .id(format!("submenu-{key}"))
+                        .focusable()
+                        .tab_stop(true)
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .aria_expanded(is_open)
+                        .focus_visible(|style| style.border_1().border_color(rgb(theme.accent)))
+                        .on_key_down(cx.listener(move |ide, event: &KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                                ide.ui.open_submenu = if ide.ui.open_submenu == Some(key) {
+                                    None
+                                } else {
+                                    Some(key)
+                                };
+                                cx.notify();
+                            }
+                        }))
                         .h(px(24.))
                         .pl(px(10.))
                         .pr_3()
@@ -733,9 +891,9 @@ pub(crate) fn menu_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> gpui
                         .items_center()
                         .gap_2()
                         .text_size(px(12.))
-                        .text_color(rgb(0xd7dae0))
+                        .text_color(rgb(theme.foreground))
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgb(0x2c313a)))
+                        .hover(|style| style.bg(rgb(theme.background)))
                         .child(div().w(px(14.)).child(if is_open { "▾" } else { "›" }))
                         .child(div().flex_1().child(label))
                         .on_mouse_down(
@@ -755,8 +913,8 @@ pub(crate) fn menu_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> gpui
                     for sub in submenu_entries(key, ide) {
                         match sub {
                             MenuEntry::Separator => {
-                                panel =
-                                    panel.child(div().h(px(1.)).mx_2().my_1().bg(rgb(0x3e4451)));
+                                panel = panel
+                                    .child(div().h(px(1.)).mx_2().my_1().bg(rgb(theme.comment)));
                             }
                             MenuEntry::Item {
                                 label,
@@ -766,7 +924,13 @@ pub(crate) fn menu_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> gpui
                                 checked,
                             } => {
                                 panel = panel.child(menu_item_row(
-                                    cx, label, shortcut, action, enabled, checked, 28.,
+                                    cx,
+                                    MenuRowStyle { theme, indent: 28. },
+                                    label,
+                                    shortcut,
+                                    action,
+                                    enabled,
+                                    checked,
                                 ));
                             }
                             MenuEntry::Submenu { .. } => {}

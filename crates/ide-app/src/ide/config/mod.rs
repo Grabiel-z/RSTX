@@ -171,6 +171,8 @@ pub(crate) struct SessionTab {
     pub(crate) cursors: Vec<usize>,
     #[serde(default)]
     pub(crate) primary_cursor: usize,
+    #[serde(default)]
+    pub(crate) scroll_line: usize,
 }
 
 impl RustIde {

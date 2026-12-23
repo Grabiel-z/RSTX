@@ -1,4 +1,5 @@
 use super::*;
+use gpui::Role;
 
 pub(crate) const MENU_BAR_HEIGHT: f32 = 27.0;
 pub(crate) const TOP_BAR_HEIGHT: f32 = 33.0;
@@ -9,7 +10,7 @@ pub(crate) const DEBUGGER_PANEL_HEIGHT: f32 = 330.0;
 pub(crate) const SOURCE_CONTROL_PANEL_HEIGHT: f32 = 320.0;
 pub(crate) const STATUS_BAR_HEIGHT: f32 = 22.0;
 pub(crate) const EXPLORER_WIDTH: f32 = 220.0;
-pub(crate) const EDITOR_TAB_STRIP_HEIGHT: f32 = 1.0;
+pub(crate) const EDITOR_TAB_STRIP_HEIGHT: f32 = 32.0;
 pub(crate) const HOVER_GAP: f32 = 6.0;
 pub(crate) const HOVER_EDGE_MARGIN: f32 = 8.0;
 pub(crate) const HOVER_POPUP_WIDTH: f32 = 520.0;
@@ -40,8 +41,11 @@ pub(crate) fn editor_left_inset(sidebar_open: bool) -> f32 {
 
 impl Render for RustIde {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = ide_theme::one_dark_pro();
+        let theme = ide_theme::from_name(&self.preferences.theme);
         div()
+            .id("rstx-application")
+            .role(Role::Application)
+            .aria_label(self.preferences.i18n.t("a11y.application"))
             .size_full()
             .flex()
             .flex_col()
@@ -57,6 +61,7 @@ impl Render for RustIde {
                     }
                 }),
             )
+            .on_mouse_move(cx.listener(|ide, _, _, cx| ide.clear_hover(cx)))
             .child(main_area(self, window, cx))
             .child(completion_popup(self, cx))
             .child(path_completion_popup(self, cx))
@@ -71,17 +76,30 @@ pub(crate) fn main_area(
     window: &mut Window,
     cx: &mut Context<RustIde>,
 ) -> impl IntoElement {
-    let mut layout = div().flex_1().flex().flex_col().overflow_hidden();
-    layout = layout.child(menu_bar(ide, cx));
-    layout = layout.child(top_bar(ide, cx));
+    let layout = div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(menu_bar(ide, cx));
     let mut body = div().flex_1().flex().overflow_hidden();
     if ide.ui.sidebar_open {
         body = body.child(explorer(ide, cx));
     }
-    layout = layout.child(body.child(editor_area(ide, window, cx)));
-    layout = layout.child(bottom_panel(ide, window, cx));
+    let mut workspace = div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(top_bar(ide, cx))
+        .child(editor_tab_strip(ide, cx))
+        .child(editor_area(ide, window, cx));
+    workspace = workspace.child(bottom_panel(ide, window, cx));
     if ide.ui.status_bar_open {
-        layout = layout.child(status_bar(ide, cx));
+        workspace = workspace.child(status_bar(ide, cx));
     }
-    layout.child(modal_overlay(ide, cx))
+    layout
+        .child(body.child(workspace))
+        .child(modal_overlay(ide, cx))
 }

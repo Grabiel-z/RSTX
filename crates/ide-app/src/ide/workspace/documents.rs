@@ -11,7 +11,7 @@ impl RustIde {
                 self.language.hover_generation = self.language.hover_generation.wrapping_add(1);
                 self.language.inlay_generation = self.language.inlay_generation.wrapping_add(1);
             }
-            self.editor.active = Some(index);
+            self.activate_document_tab(index);
             if self
                 .workspace
                 .tabs
@@ -88,7 +88,8 @@ impl RustIde {
                         true,
                         false,
                     ));
-                    ide.editor.active = Some(ide.workspace.tabs.len() - 1);
+                    let index = ide.workspace.tabs.len() - 1;
+                    ide.activate_document_tab(index);
                     ide.workspace.pending_line = None;
                     ide.workspace.pending_character = None;
                     ide.preferences.word_wrap = false;
@@ -135,7 +136,8 @@ impl RustIde {
                                     text: text.clone(),
                                 });
                             }
-                            ide.editor.active = Some(ide.workspace.tabs.len() - 1);
+                            let index = ide.workspace.tabs.len() - 1;
+                            ide.activate_document_tab(index);
                             ide.git.line_blame = None;
                             ide.set_hover_text(None);
                             ide.language.hover_anchor = None;
@@ -411,7 +413,8 @@ impl RustIde {
                     false,
                     false,
                 ));
-                self.editor.active = Some(self.workspace.tabs.len() - 1);
+                let index = self.workspace.tabs.len() - 1;
+                self.activate_document_tab(index);
                 self.ui.status = format!("New file {name}");
                 self.cancel_search();
                 self.ui.modal = None;
@@ -435,6 +438,12 @@ impl RustIde {
     }
 
     pub(crate) fn open_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        if folder == self.workspace.root {
+            self.refresh_workspace_entries(cx);
+            return;
+        }
+        self.save_session_now();
+        self.close_all_tabs(cx);
         self.stop_debug(cx);
         self.workspace.root = folder.clone();
         self.workspace.collapsed.clear();
@@ -455,6 +464,7 @@ impl RustIde {
         self.reload_cargo_center(cx);
         self.start_lsp_actor(self.build.toolchain.rust_analyzer_path(), cx);
         self.request_git_refresh(true, cx);
+        self.restore_session(cx);
         self.ui.status = format!("Workspace: {}", folder.display());
         cx.notify();
     }
@@ -625,6 +635,7 @@ impl RustIde {
         if index >= self.workspace.tabs.len() {
             return;
         }
+        self.capture_document_scrolls();
         let path = self.workspace.tabs.remove(index).path;
         self.release_document_state(&path);
         self.git.gutter.remove(&path);
@@ -657,6 +668,7 @@ impl RustIde {
         } else if self.editor.split_view && self.editor.split_tab.is_none() {
             self.editor.split_tab = self.editor.active;
         }
+        self.restore_document_scrolls();
         cx.notify();
     }
 
@@ -669,6 +681,7 @@ impl RustIde {
     }
 
     pub(crate) fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
+        self.capture_document_scrolls();
         let paths = self
             .workspace
             .tabs

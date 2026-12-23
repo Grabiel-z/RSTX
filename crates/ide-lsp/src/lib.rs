@@ -46,11 +46,11 @@ pub use conversion::{
     file_uri, text_change_range, uri_path, utf16_position, utf16_position_to_char,
 };
 pub use protocol::{
-    CallHierarchyCall, CallHierarchySymbol, MacroExpansion, NavigationTarget, QuickFix,
-    SymbolEntry, WorkspaceSymbolEntry, call_hierarchy_calls_from_value,
+    CallHierarchyCall, CallHierarchySymbol, HoverFormat, HoverInfo, MacroExpansion,
+    NavigationTarget, QuickFix, SymbolEntry, WorkspaceSymbolEntry, call_hierarchy_calls_from_value,
     call_hierarchy_symbols_from_value, definition_path_line, document_symbols_from_value,
-    hover_text, inlay_hint_text, macro_expansion_from_value, navigation_targets_from_value,
-    quick_fixes, references_paths, workspace_symbols_from_value,
+    hover_info, hover_text, inlay_hint_text, macro_expansion_from_value,
+    navigation_targets_from_value, quick_fixes, references_paths, workspace_symbols_from_value,
 };
 pub(crate) use semantic::server_capabilities_from_initialize;
 pub use semantic::{

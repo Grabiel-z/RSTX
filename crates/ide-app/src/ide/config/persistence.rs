@@ -13,6 +13,23 @@ pub(crate) fn session_file_path() -> PathBuf {
     rstx_data_dir().join("session.json")
 }
 
+pub(crate) fn session_file_path_for(root: &Path) -> PathBuf {
+    // FNV-1a keeps the filename deterministic across runs and toolchain versions.
+    let normalized_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in normalized_root.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    rstx_data_dir()
+        .join("sessions")
+        .join(format!("{hash:016x}.json"))
+}
+
+pub(crate) fn session_migration_marker_path() -> PathBuf {
+    rstx_data_dir().join("session-migration-v1")
+}
+
 pub(crate) fn save_session_to(path: &Path, session: &SessionData) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

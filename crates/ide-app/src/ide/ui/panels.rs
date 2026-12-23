@@ -1,45 +1,477 @@
 use super::*;
+use gpui::{InteractiveElement, Role, Styled, Toggled};
+
+struct TabPathTooltip {
+    path: String,
+    theme: ide_theme::Theme,
+}
+
+struct ActionTooltip {
+    text: String,
+    theme: ide_theme::Theme,
+}
+
+impl Render for ActionTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(self.theme.panel))
+            .border_1()
+            .border_color(rgb(self.theme.comment))
+            .text_size(px(11.))
+            .text_color(rgb(self.theme.foreground))
+            .child(self.text.clone())
+    }
+}
+
+impl Render for TabPathTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(self.theme.panel))
+            .border_1()
+            .border_color(rgb(self.theme.comment))
+            .text_size(px(11.))
+            .text_color(rgb(self.theme.foreground))
+            .child(self.path.clone())
+    }
+}
 
 pub(crate) fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
-    let mut bar = div()
-        .h(px(33.))
-        .min_h(px(33.))
+    let theme = ide_theme::from_name(&ide.preferences.theme);
+    let inspector_label = ide.preferences.i18n.t("toolbar.inspector").to_owned();
+    let cargo_label = ide.preferences.i18n.t("toolbar.cargo").to_owned();
+    let tests_label = ide.preferences.i18n.t("toolbar.tests").to_owned();
+    let panel_label = ide.preferences.i18n.t("toolbar.panel").to_owned();
+    let toolbar = div()
+        .id("action-toolbar")
+        .h(px(TOP_BAR_HEIGHT))
+        .min_h(px(TOP_BAR_HEIGHT))
         .flex()
         .items_center()
-        .overflow_hidden()
-        .bg(rgb(0x21252b))
+        .overflow_x_scroll()
+        .role(Role::Toolbar)
+        .aria_label(ide.preferences.i18n.t("a11y.toolbar"))
+        .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "tab" {
+                if event.keystroke.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+            }
+        }))
+        .bg(rgb(theme.panel))
         .border_b_1()
-        .border_color(rgb(0x181a1f));
+        .border_color(rgb(theme.background));
+    if ide.ui.toolbar_collapsed {
+        return toolbar
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(toolbar_toggle_button(ide, cx, theme))
+            .into_any_element();
+    }
+    toolbar
+        .child(
+            div()
+                .flex_1()
+                .h_full()
+                .window_control_area(WindowControlArea::Drag),
+        )
+        .child(cargo_button(
+            ide,
+            cx,
+            "toolbar.run",
+            "run",
+            CargoAction::Run,
+        ))
+        .child(debug_button(ide, cx, "toolbar.debug", DebugButton::Start))
+        .child(debug_button(
+            ide,
+            cx,
+            "toolbar.continue",
+            DebugButton::Continue,
+        ))
+        .child(debug_button(ide, cx, "toolbar.pause", DebugButton::Pause))
+        .child(cargo_button(
+            ide,
+            cx,
+            "toolbar.check",
+            "check",
+            CargoAction::Check,
+        ))
+        .child(cargo_button(
+            ide,
+            cx,
+            "toolbar.test",
+            "test",
+            CargoAction::Test,
+        ))
+        .child(debug_button(ide, cx, "toolbar.over", DebugButton::Next))
+        .child(debug_button(ide, cx, "toolbar.into", DebugButton::StepIn))
+        .child(debug_button(ide, cx, "toolbar.out", DebugButton::StepOut))
+        .child(debug_button(
+            ide,
+            cx,
+            "toolbar.restart",
+            DebugButton::Restart,
+        ))
+        .child(debug_button(ide, cx, "toolbar.stop", DebugButton::Stop))
+        .child(
+            div()
+                .id("toolbar-inspector")
+                .mx_0()
+                .px_1()
+                .py_1()
+                .rounded_sm()
+                .text_size(px(12.))
+                .text_color(rgb(theme.comment))
+                .bg(
+                    if ide.ui.panel_open && ide.ui.panel_tab == PanelTab::Inspector {
+                        rgb(theme.background)
+                    } else {
+                        rgb(theme.panel)
+                    },
+                )
+                .hover(|style| style.bg(rgb(theme.background)))
+                .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .role(Role::Button)
+                .aria_label(inspector_label.clone())
+                .tooltip(move |_, cx| {
+                    cx.new(|_| ActionTooltip {
+                        text: inspector_label.clone(),
+                        theme,
+                    })
+                    .into()
+                })
+                .aria_toggled(
+                    if ide.ui.panel_open && ide.ui.panel_tab == PanelTab::Inspector {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    },
+                )
+                .focus_visible(|style| style.border_1().border_color(rgb(theme.accent)))
+                .on_key_down(cx.listener(|ide, event: &KeyDownEvent, _, cx| {
+                    run_toolbar_key(ide, event, cx, IdeCommand::WorkspaceInspector);
+                }))
+                .on_click(cx.listener(|ide, _, _, cx| {
+                    ide.execute_command(IdeCommand::WorkspaceInspector, None, cx);
+                }))
+                .child(toolbar_icon("inspector")),
+        )
+        .child(
+            div()
+                .id("toolbar-cargo-center")
+                .mx_0()
+                .px_1()
+                .py_1()
+                .rounded_sm()
+                .text_size(px(12.))
+                .text_color(rgb(theme.comment))
+                .bg(
+                    if ide.ui.panel_open && ide.ui.panel_tab == PanelTab::CargoCenter {
+                        rgb(theme.background)
+                    } else {
+                        rgb(theme.panel)
+                    },
+                )
+                .hover(|style| style.bg(rgb(theme.background)))
+                .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .role(Role::Button)
+                .aria_label(cargo_label.clone())
+                .tooltip(move |_, cx| {
+                    cx.new(|_| ActionTooltip {
+                        text: cargo_label.clone(),
+                        theme,
+                    })
+                    .into()
+                })
+                .aria_toggled(
+                    if ide.ui.panel_open && ide.ui.panel_tab == PanelTab::CargoCenter {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    },
+                )
+                .focus_visible(|style| style.border_1().border_color(rgb(theme.accent)))
+                .on_key_down(cx.listener(|ide, event: &KeyDownEvent, _, cx| {
+                    run_toolbar_key(ide, event, cx, IdeCommand::CargoCenter);
+                }))
+                .on_click(cx.listener(|ide, _, _, cx| {
+                    ide.execute_command(IdeCommand::CargoCenter, None, cx);
+                }))
+                .child(toolbar_icon("run")),
+        )
+        .child(
+            div()
+                .id("toolbar-test-explorer")
+                .mx_0()
+                .px_1()
+                .py_1()
+                .rounded_sm()
+                .text_size(px(12.))
+                .text_color(rgb(theme.comment))
+                .bg(
+                    if ide.ui.panel_open && ide.ui.panel_tab == PanelTab::TestExplorer {
+                        rgb(theme.background)
+                    } else {
+                        rgb(theme.panel)
+                    },
+                )
+                .hover(|style| style.bg(rgb(theme.background)))
+                .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .role(Role::Button)
+                .aria_label(tests_label.clone())
+                .tooltip(move |_, cx| {
+                    cx.new(|_| ActionTooltip {
+                        text: tests_label.clone(),
+                        theme,
+                    })
+                    .into()
+                })
+                .aria_toggled(
+                    if ide.ui.panel_open && ide.ui.panel_tab == PanelTab::TestExplorer {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    },
+                )
+                .focus_visible(|style| style.border_1().border_color(rgb(theme.accent)))
+                .on_key_down(cx.listener(|ide, event: &KeyDownEvent, _, cx| {
+                    run_toolbar_key(ide, event, cx, IdeCommand::TestExplorer);
+                }))
+                .on_click(cx.listener(|ide, _, _, cx| {
+                    ide.execute_command(IdeCommand::TestExplorer, None, cx);
+                }))
+                .child(toolbar_icon("test")),
+        )
+        .child(
+            div()
+                .id("panel-toggle")
+                .mx_0()
+                .px_1()
+                .py_1()
+                .rounded_sm()
+                .text_size(px(12.))
+                .text_color(rgb(theme.comment))
+                .bg(if ide.ui.panel_open {
+                    rgb(theme.background)
+                } else {
+                    rgb(theme.panel)
+                })
+                .hover(|style| style.bg(rgb(theme.background)))
+                .cursor_pointer()
+                .child(toolbar_icon("panel"))
+                .focusable()
+                .tab_stop(true)
+                .role(Role::Button)
+                .aria_label(panel_label.clone())
+                .tooltip(move |_, cx| {
+                    cx.new(|_| ActionTooltip {
+                        text: panel_label.clone(),
+                        theme,
+                    })
+                    .into()
+                })
+                .aria_toggled(if ide.ui.panel_open {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+                .focus_visible(|style| style.border_1().border_color(rgb(theme.accent)))
+                .on_key_down(cx.listener(|ide, event: &KeyDownEvent, _, cx| {
+                    run_toolbar_key(ide, event, cx, IdeCommand::ToggleOutputPanel);
+                }))
+                .on_click(cx.listener(|ide, _, _, cx| {
+                    ide.execute_command(IdeCommand::ToggleOutputPanel, None, cx);
+                })),
+        )
+        .child(toolbar_toggle_button(ide, cx, theme))
+        .into_any_element()
+}
+
+fn toolbar_toggle_button(
+    ide: &mut RustIde,
+    cx: &mut Context<RustIde>,
+    theme: ide_theme::Theme,
+) -> gpui::AnyElement {
+    let collapsed = ide.ui.toolbar_collapsed;
+    let label = ide
+        .preferences
+        .i18n
+        .t(if collapsed {
+            "toolbar.show"
+        } else {
+            "toolbar.hide"
+        })
+        .to_owned();
+    div()
+        .id("toolbar-collapse-toggle")
+        .mx_0()
+        .px_1()
+        .py_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .text_color(rgb(theme.comment))
+        .hover(|style| {
+            style
+                .bg(rgb(theme.background))
+                .text_color(rgb(theme.foreground))
+        })
+        .focusable()
+        .tab_stop(true)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .tooltip(move |_, cx| {
+            cx.new(|_| ActionTooltip {
+                text: label.clone(),
+                theme,
+            })
+            .into()
+        })
+        .focus_visible(|style| style.border_1().border_color(rgb(theme.accent)))
+        .on_click(cx.listener(|ide, _, _, cx| {
+            ide.ui.toolbar_collapsed = !ide.ui.toolbar_collapsed;
+            cx.notify();
+        }))
+        .on_key_down(cx.listener(|ide, event: &KeyDownEvent, _, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                ide.ui.toolbar_collapsed = !ide.ui.toolbar_collapsed;
+                cx.notify();
+            }
+        }))
+        .child(toolbar_icon(if collapsed {
+            "chevron-down"
+        } else {
+            "chevron-up"
+        }))
+        .into_any_element()
+}
+
+pub(crate) fn editor_tab_strip(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
+    let theme = ide_theme::from_name(&ide.preferences.theme);
+    let mut strip = div()
+        .id("editor-tab-strip")
+        .h(px(EDITOR_TAB_STRIP_HEIGHT))
+        .min_h(px(EDITOR_TAB_STRIP_HEIGHT))
+        .flex()
+        .items_center()
+        .overflow_x_scroll()
+        .role(Role::TabList)
+        .aria_label(ide.preferences.i18n.t("a11y.open_documents"))
+        .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "tab" {
+                if event.keystroke.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+            }
+        }))
+        .bg(rgb(theme.panel))
+        .border_b_1()
+        .border_color(rgb(theme.background));
     for (index, tab) in ide.workspace.tabs.iter().enumerate() {
-        let name = tab
+        let file_name = tab
             .path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
+        let duplicate_name = ide
+            .workspace
+            .tabs
+            .iter()
+            .filter(|other| {
+                other
+                    .path
+                    .file_name()
+                    .is_some_and(|name| name == file_name.as_str())
+            })
+            .count()
+            > 1;
+        let name = if duplicate_name {
+            tab.path
+                .strip_prefix(&ide.workspace.root)
+                .unwrap_or(&tab.path)
+                .display()
+                .to_string()
+        } else {
+            file_name
+        };
         let dirty = tab.buffer.is_modified();
         let active = ide.editor.active == Some(index);
         let secondary = ide.editor.split_view && ide.editor.split_tab == Some(index);
         let tab_path = tab.path.clone();
+        let keyboard_path = tab.path.clone();
+        let tooltip_path = tab.path.display().to_string();
         let mut item = div()
-            .id(format!("top-tab-{index}"))
-            .h(px(33.))
+            .id(format!("editor-tab-{index}"))
+            .h(px(EDITOR_TAB_STRIP_HEIGHT))
             .px_3()
+            .flex_none()
+            .cursor_pointer()
+            .focusable()
+            .tab_stop(true)
+            .role(Role::Tab)
+            .aria_label(if dirty {
+                format!("{name}, modified")
+            } else {
+                name.clone()
+            })
+            .aria_selected(active)
+            .aria_position_in_set(index + 1)
+            .aria_size_of_set(ide.workspace.tabs.len())
+            .focus_visible(|style| style.border_1().border_color(rgb(theme.accent)))
             .flex()
             .items_center()
             .gap_2()
-            .bg(if active { rgb(0x282c34) } else { rgb(0x21252b) })
+            .bg(if active {
+                rgb(theme.background)
+            } else {
+                rgb(theme.panel)
+            })
             .border_t_1()
-            .border_color(if active { rgb(0x4b5263) } else { rgb(0x21252b) })
+            .border_color(if active {
+                rgb(theme.accent)
+            } else {
+                rgb(theme.panel)
+            })
             .text_size(px(12.))
             .text_color(if active {
-                rgb(0xd7dae0)
+                rgb(theme.foreground)
             } else if secondary {
                 rgb(0x61afef)
             } else {
-                rgb(0x9da5b4)
+                rgb(theme.comment)
             })
-            .child(if dirty { format!("{name} •") } else { name })
+            .tooltip(move |_, cx| {
+                cx.new(|_| TabPathTooltip {
+                    path: tooltip_path.clone(),
+                    theme,
+                })
+                .into()
+            })
+            .child(if dirty {
+                format!("{name} •")
+            } else {
+                name.clone()
+            })
             .on_click(cx.listener(move |ide, _, _, cx| {
                 if let Some(index) = ide
                     .workspace
@@ -53,181 +485,111 @@ pub(crate) fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl Into
                     ide.cancel_lsp_request(LspRequestKind::InlayHints);
                     ide.language.hover_generation = ide.language.hover_generation.wrapping_add(1);
                     ide.language.inlay_generation = ide.language.inlay_generation.wrapping_add(1);
-                    if ide.editor.split_view && ide.editor.split_active {
-                        ide.editor.split_tab = ide.editor.active;
-                    }
-                    ide.editor.active = Some(index);
+                    ide.activate_document_tab(index);
                 }
                 cx.notify();
-            }));
-        let close_path = tab.path.clone();
-        item = item.child(
-            div()
-                .px_1()
-                .text_color(rgb(0x7f8793))
-                .hover(|style| style.text_color(rgb(0xd7dae0)))
-                .child(toolbar_icon("close"))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |ide, _, _, cx| {
+            }))
+            .on_key_down(cx.listener(move |ide, event: &KeyDownEvent, _, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" | "space" => {
                         if let Some(index) = ide
                             .workspace
                             .tabs
                             .iter()
-                            .position(|tab| tab.path == close_path)
+                            .position(|tab| tab.path == keyboard_path)
+                        {
+                            ide.activate_document_tab(index);
+                            cx.notify();
+                        }
+                    }
+                    "delete" | "backspace" => {
+                        if let Some(index) = ide
+                            .workspace
+                            .tabs
+                            .iter()
+                            .position(|tab| tab.path == keyboard_path)
                         {
                             ide.close_tab(index, cx);
                         }
-                    }),
-                ),
+                    }
+                    _ => {}
+                }
+            }));
+        let close_path = tab.path.clone();
+        let close_keyboard_path = tab.path.clone();
+        item = item.child(
+            div()
+                .id(format!("close-tab-{index}"))
+                .px_1()
+                .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .role(Role::Button)
+                .aria_label(format!(
+                    "{}: {name}",
+                    ide.preferences.i18n.t("a11y.close_tab")
+                ))
+                .focus_visible(|style| style.border_1().border_color(rgb(theme.accent)))
+                .text_color(rgb(0x7f8793))
+                .hover(|style| style.text_color(rgb(theme.foreground)))
+                .child(toolbar_icon("close"))
+                .on_click(cx.listener(move |ide, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(index) = ide
+                        .workspace
+                        .tabs
+                        .iter()
+                        .position(|tab| tab.path == close_path)
+                    {
+                        ide.close_tab(index, cx);
+                    }
+                }))
+                .on_key_down(cx.listener(move |ide, event: &KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                        cx.stop_propagation();
+                        if let Some(index) = ide
+                            .workspace
+                            .tabs
+                            .iter()
+                            .position(|tab| tab.path == close_keyboard_path)
+                        {
+                            ide.close_tab(index, cx);
+                        }
+                    }
+                })),
         );
-        bar = bar.child(item);
+        strip = strip.child(item);
     }
-    bar = bar.child(
+    strip.child(
         div()
             .id("new-tab-button")
-            .h(px(33.))
+            .h(px(EDITOR_TAB_STRIP_HEIGHT))
             .px_2()
+            .flex_none()
             .flex()
+            .focusable()
+            .tab_stop(true)
+            .role(Role::Button)
+            .aria_label(ide.preferences.i18n.t("a11y.new_tab"))
+            .focus_visible(|style| style.border_1().border_color(rgb(theme.accent)))
             .items_center()
             .cursor_pointer()
+            .focusable()
             .text_size(px(16.))
-            .text_color(rgb(0x9da5b4))
-            .hover(|style| style.bg(rgb(0x2c313a)).text_color(rgb(0xd7dae0)))
+            .text_color(rgb(theme.comment))
+            .hover(|style| {
+                style
+                    .bg(rgb(theme.background))
+                    .text_color(rgb(theme.foreground))
+            })
             .child("+")
-            .on_click(cx.listener(|ide, _, _, cx| {
-                ide.execute_command(IdeCommand::NewFile, None, cx);
-            })),
-    );
-    bar.child(
-        div()
-            .flex_1()
-            .h_full()
-            .window_control_area(WindowControlArea::Drag),
-    )
-    .child(cargo_button(
-        ide,
-        cx,
-        "toolbar.run",
-        "run",
-        CargoAction::Run,
-    ))
-    .child(debug_button(ide, cx, "toolbar.debug", DebugButton::Start))
-    .child(debug_button(
-        ide,
-        cx,
-        "toolbar.continue",
-        DebugButton::Continue,
-    ))
-    .child(debug_button(ide, cx, "toolbar.pause", DebugButton::Pause))
-    .child(cargo_button(
-        ide,
-        cx,
-        "toolbar.check",
-        "check",
-        CargoAction::Check,
-    ))
-    .child(cargo_button(
-        ide,
-        cx,
-        "toolbar.test",
-        "test",
-        CargoAction::Test,
-    ))
-    .child(debug_button(ide, cx, "toolbar.over", DebugButton::Next))
-    .child(debug_button(ide, cx, "toolbar.into", DebugButton::StepIn))
-    .child(debug_button(ide, cx, "toolbar.out", DebugButton::StepOut))
-    .child(debug_button(
-        ide,
-        cx,
-        "toolbar.restart",
-        DebugButton::Restart,
-    ))
-    .child(debug_button(ide, cx, "toolbar.stop", DebugButton::Stop))
-    .child(
-        div()
-            .id("toolbar-inspector")
-            .mx_1()
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .text_size(px(12.))
-            .text_color(rgb(0xaeb6c2))
-            .hover(|style| style.bg(rgb(0x2c313a)))
-            .cursor_pointer()
-            .on_click(cx.listener(|ide, _, _, cx| {
-                ide.execute_command(IdeCommand::WorkspaceInspector, None, cx);
+            .focusable()
+            .on_key_down(cx.listener(|ide, event: &KeyDownEvent, _, cx| {
+                run_toolbar_key(ide, event, cx, IdeCommand::NewFile);
             }))
-            .child(ide.preferences.i18n.t("toolbar.inspector").to_owned()),
-    )
-    .child(
-        div()
-            .id("toolbar-cargo-center")
-            .mx_1()
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .text_size(px(12.))
-            .text_color(rgb(0xaeb6c2))
-            .hover(|style| style.bg(rgb(0x2c313a)))
-            .cursor_pointer()
-            .on_click(cx.listener(|ide, _, _, cx| {
-                ide.execute_command(IdeCommand::CargoCenter, None, cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(toolbar_icon("run"))
-                    .child(ide.preferences.i18n.t("toolbar.cargo").to_owned()),
+            .on_click(
+                cx.listener(|ide, _, _, cx| ide.execute_command(IdeCommand::NewFile, None, cx)),
             ),
-    )
-    .child(
-        div()
-            .id("toolbar-test-explorer")
-            .mx_1()
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .text_size(px(12.))
-            .text_color(rgb(0xaeb6c2))
-            .hover(|style| style.bg(rgb(0x2c313a)))
-            .cursor_pointer()
-            .on_click(cx.listener(|ide, _, _, cx| {
-                ide.execute_command(IdeCommand::TestExplorer, None, cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(toolbar_icon("test"))
-                    .child(ide.preferences.i18n.t("toolbar.tests").to_owned()),
-            ),
-    )
-    .child(
-        div()
-            .id("panel-toggle")
-            .mx_1()
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .text_size(px(12.))
-            .text_color(rgb(0xaeb6c2))
-            .hover(|style| style.bg(rgb(0x2c313a)))
-            .cursor_pointer()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(toolbar_icon("panel"))
-                    .child(ide.preferences.i18n.t("toolbar.panel").to_owned()),
-            )
-            .on_click(cx.listener(|ide, _, _, cx| {
-                ide.execute_command(IdeCommand::ToggleOutputPanel, None, cx);
-            })),
     )
 }
 
@@ -249,6 +611,7 @@ pub(crate) fn debug_button(
     key: &'static str,
     action: DebugButton,
 ) -> gpui::AnyElement {
+    let theme = ide_theme::from_name(&ide.preferences.theme);
     let lifecycle = ide.debugger.lifecycle;
     let available = match action {
         DebugButton::Start => lifecycle.can_start(),
@@ -262,38 +625,49 @@ pub(crate) fn debug_button(
         return div().into_any_element();
     }
     let label = ide.preferences.i18n.t(key).to_owned();
+    let command = debug_button_command(action);
+    let shortcut = command.shortcut();
+    let tooltip = if shortcut.is_empty() {
+        label.clone()
+    } else {
+        format!("{label} · {shortcut}")
+    };
     div()
         .id(format!("debug-{key}"))
-        .mx_1()
-        .px_2()
+        .focusable()
+        .tab_stop(true)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .when(!shortcut.is_empty(), |button| {
+            button.aria_keyshortcuts(shortcut.clone())
+        })
+        .focus_visible(|style| style.border_1().border_color(rgb(theme.accent)))
+        .tooltip(move |_, cx| {
+            cx.new(|_| ActionTooltip {
+                text: tooltip.clone(),
+                theme,
+            })
+            .into()
+        })
+        .mx_0()
+        .px_1()
         .py_1()
         .rounded_md()
         .text_size(px(12.))
         .cursor_pointer()
-        .text_color(rgb(0xb8bec9))
+        .text_color(rgb(theme.foreground))
         .rounded_sm()
-        .hover(|style| style.bg(rgb(0x2c313a)))
+        .hover(|style| style.bg(rgb(theme.background)))
+        .focusable()
         .on_click(cx.listener(move |ide, _, _, cx| {
-            let command = match action {
-                DebugButton::Start => IdeCommand::DebugStart,
-                DebugButton::Continue => IdeCommand::DebugContinue,
-                DebugButton::Pause => IdeCommand::DebugPause,
-                DebugButton::Restart => IdeCommand::DebugRestart,
-                DebugButton::Next => IdeCommand::DebugStepOver,
-                DebugButton::StepIn => IdeCommand::DebugStepInto,
-                DebugButton::StepOut => IdeCommand::DebugStepOut,
-                DebugButton::Stop => IdeCommand::DebugStop,
-            };
-            ide.execute_command(command, None, cx);
+            ide.execute_command(debug_button_command(action), None, cx);
         }))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(toolbar_icon("debug"))
-                .child(label),
-        )
+        .on_key_down(cx.listener(move |ide, event: &KeyDownEvent, _, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                ide.execute_command(debug_button_command(action), None, cx);
+            }
+        }))
+        .child(toolbar_icon(debug_button_icon(action)))
         .into_any_element()
 }
 
@@ -304,35 +678,93 @@ pub(crate) fn cargo_button(
     icon: &'static str,
     action: CargoAction,
 ) -> impl IntoElement {
+    let theme = ide_theme::from_name(&ide.preferences.theme);
     let label = ide.preferences.i18n.t(key).to_owned();
+    let command = IdeCommand::from_cargo_action(action);
+    let shortcut = command.shortcut();
+    let tooltip = if shortcut.is_empty() {
+        label.clone()
+    } else {
+        format!("{label} · {shortcut}")
+    };
     div()
         .id(format!("cargo-{icon}"))
-        .mx_1()
-        .px_2()
+        .focusable()
+        .tab_stop(true)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .when(!shortcut.is_empty(), |button| {
+            button.aria_keyshortcuts(shortcut.clone())
+        })
+        .focus_visible(|style| style.border_1().border_color(rgb(theme.accent)))
+        .tooltip(move |_, cx| {
+            cx.new(|_| ActionTooltip {
+                text: tooltip.clone(),
+                theme,
+            })
+            .into()
+        })
+        .mx_0()
+        .px_1()
         .py_1()
         .rounded_sm()
         .text_size(px(12.))
         .cursor_pointer()
-        .text_color(rgb(0xb8bec9))
-        .hover(|style| style.bg(rgb(0x2c313a)))
+        .text_color(rgb(theme.foreground))
+        .hover(|style| style.bg(rgb(theme.background)))
         .on_click(cx.listener(move |ide, _, _, cx| {
             ide.execute_command(IdeCommand::from_cargo_action(action), None, cx);
         }))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(toolbar_icon(icon))
-                .child(label),
-        )
+        .on_key_down(cx.listener(move |ide, event: &KeyDownEvent, _, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                ide.execute_command(IdeCommand::from_cargo_action(action), None, cx);
+            }
+        }))
+        .child(toolbar_icon(icon))
+}
+
+fn debug_button_icon(action: DebugButton) -> &'static str {
+    match action {
+        DebugButton::Start => "debug",
+        DebugButton::Continue => "run",
+        DebugButton::Pause => "pause",
+        DebugButton::Restart => "restart",
+        DebugButton::Next => "step-over",
+        DebugButton::StepIn => "step-into",
+        DebugButton::StepOut => "step-out",
+        DebugButton::Stop => "stop",
+    }
+}
+
+fn debug_button_command(action: DebugButton) -> IdeCommand {
+    match action {
+        DebugButton::Start => IdeCommand::DebugStart,
+        DebugButton::Continue => IdeCommand::DebugContinue,
+        DebugButton::Pause => IdeCommand::DebugPause,
+        DebugButton::Restart => IdeCommand::DebugRestart,
+        DebugButton::Next => IdeCommand::DebugStepOver,
+        DebugButton::StepIn => IdeCommand::DebugStepInto,
+        DebugButton::StepOut => IdeCommand::DebugStepOut,
+        DebugButton::Stop => IdeCommand::DebugStop,
+    }
+}
+
+fn run_toolbar_key(
+    ide: &mut RustIde,
+    event: &KeyDownEvent,
+    cx: &mut Context<RustIde>,
+    command: IdeCommand,
+) {
+    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+        ide.execute_command(command, None, cx);
+    }
 }
 
 pub(crate) fn toolbar_icon(name: &str) -> impl IntoElement {
     svg()
         .data(ide_theme::icon(name).unwrap_or_default())
-        .size(px(14.))
-        .text_color(rgb(0xaeb6c2))
+        .size(px(15.))
+        .text_color(rgb(0x7f8793))
         .flex_shrink_0()
 }
 
@@ -341,6 +773,7 @@ pub(crate) fn bottom_panel(
     window: &mut Window,
     cx: &mut Context<RustIde>,
 ) -> impl IntoElement {
+    let theme = ide_theme::from_name(&ide.preferences.theme);
     if !ide.ui.panel_open {
         return div().h(px(0.)).into_any_element();
     }
@@ -350,9 +783,9 @@ pub(crate) fn bottom_panel(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(rgb(0x21252b))
+        .bg(rgb(theme.panel))
         .border_t_1()
-        .border_color(rgb(0x181a1f))
+        .border_color(rgb(theme.background))
         .child(
             div()
                 .h(px(28.))
@@ -361,7 +794,7 @@ pub(crate) fn bottom_panel(
                 .items_center()
                 .gap_4()
                 .text_xs()
-                .text_color(rgb(0x9da5b4))
+                .text_color(rgb(theme.comment))
                 .child(
                     div()
                         .id("panel-tab-inspector")
@@ -444,7 +877,7 @@ pub(crate) fn bottom_panel(
                             ) {
                                 rgb(0xe5c07b)
                             } else {
-                                rgb(0x9da5b4)
+                                rgb(theme.comment)
                             },
                         )
                         .child(format!(
@@ -494,7 +927,7 @@ pub(crate) fn bottom_panel(
                     div()
                         .px_2()
                         .cursor_pointer()
-                        .hover(|style| style.text_color(rgb(0xd7dae0)))
+                        .hover(|style| style.text_color(rgb(theme.foreground)))
                         .child("×")
                         .on_mouse_down(
                             MouseButton::Left,
@@ -543,10 +976,10 @@ pub(crate) fn bottom_panel(
             .py_1()
             .flex()
             .flex_col()
-            .bg(rgb(0x1b1f24))
+            .bg(rgb(theme.background))
             .font_family("DejaVu Sans Mono")
             .text_xs()
-            .text_color(rgb(0xd7dae0))
+            .text_color(rgb(theme.foreground))
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
@@ -585,7 +1018,7 @@ pub(crate) fn bottom_panel(
             let mut row = div()
                 .px_3()
                 .text_xs()
-                .hover(|style| style.bg(rgb(0x2c313a)))
+                .hover(|style| style.bg(rgb(theme.background)))
                 .child(label);
             if let Some(tip) = tip {
                 row = row.child(div().text_color(rgb(0x7f8793)).child(tip));
@@ -607,7 +1040,7 @@ pub(crate) fn bottom_panel(
                         .border_color(rgb(0x3e4451))
                         .text_color(rgb(0x61afef))
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgb(0x2c313a)))
+                        .hover(|style| style.bg(rgb(theme.background)))
                         .child(label)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -660,7 +1093,13 @@ pub(crate) fn bottom_panel(
             .collect()
     };
     for line in lines {
-        panel = panel.child(div().px_3().text_xs().text_color(rgb(0xb8bec9)).child(line));
+        panel = panel.child(
+            div()
+                .px_3()
+                .text_xs()
+                .text_color(rgb(theme.foreground))
+                .child(line),
+        );
     }
     panel.into_any_element()
 }

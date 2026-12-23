@@ -73,7 +73,10 @@ impl RustIde {
     pub(crate) fn show_keyboard_shortcuts(&mut self, cx: &mut Context<Self>) {
         self.ui.modal_lines = KEYBOARD_SHORTCUTS
             .iter()
-            .map(|(keys, action)| format!("{keys:<20} {}", self.preferences.i18n.t(action)))
+            .map(|shortcut| {
+                let keys = display_shortcut(shortcut.keys);
+                format!("{keys:<20} {}", self.preferences.i18n.t(shortcut.label))
+            })
             .collect();
         self.ui.modal = Some(Modal::Shortcuts);
         self.ui.query.clear();

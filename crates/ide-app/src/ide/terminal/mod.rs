@@ -67,7 +67,7 @@ impl RustIde {
     }
 
     pub(crate) fn terminal_rows(&self) -> Vec<TerminalRow> {
-        let theme = ide_theme::one_dark_pro();
+        let theme = ide_theme::from_name(&self.preferences.theme);
         self.terminal.output.rows(&theme)
     }
 

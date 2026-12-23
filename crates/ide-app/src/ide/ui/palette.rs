@@ -149,7 +149,7 @@ pub(crate) fn modal_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> imp
                 SourceLanguage::Toml => "toml",
                 SourceLanguage::PlainText => "",
             };
-            let theme = ide_theme::one_dark_pro();
+            let theme = ide_theme::from_name(&ide.preferences.theme);
             panel = panel.child(
                 div()
                     .id("code-view-scroll")

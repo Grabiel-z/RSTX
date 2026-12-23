@@ -1,6 +1,7 @@
 use super::*;
 
 pub(crate) fn completion_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
+    let theme = ide_theme::from_name(&ide.preferences.theme);
     if ide.language.completions.is_empty() {
         return div().into_any_element();
     }
@@ -13,9 +14,9 @@ pub(crate) fn completion_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) -> 
         .overflow_hidden()
         .flex()
         .flex_col()
-        .bg(rgb(0x21252b))
+        .bg(rgb(theme.panel))
         .border_1()
-        .border_color(rgb(0x3e4451))
+        .border_color(rgb(theme.comment))
         .shadow_lg();
     for (index, item) in ide.language.completions.iter().take(12).enumerate() {
         let completion = item.clone();
@@ -28,15 +29,15 @@ pub(crate) fn completion_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) -> 
                 .gap_2()
                 .text_size(px(12.))
                 .bg(if index == ide.language.completion_index {
-                    rgb(0x2c313c)
+                    rgb(theme.background)
                 } else {
                     rgb(0x21252b)
                 })
-                .text_color(rgb(0xd7dae0))
+                .text_color(rgb(theme.foreground))
                 .child(
                     div()
                         .w(px(42.))
-                        .text_color(rgb(0x61afef))
+                        .text_color(rgb(theme.accent))
                         .child(item.kind.clone()),
                 )
                 .child(
@@ -53,7 +54,7 @@ pub(crate) fn completion_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) -> 
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_color(rgb(0x7f8793))
+                        .text_color(rgb(theme.comment))
                         .child(item.detail.clone()),
                 )
                 .on_mouse_down(
@@ -73,6 +74,7 @@ pub(crate) fn path_completion_popup(
     ide: &mut RustIde,
     cx: &mut Context<RustIde>,
 ) -> impl IntoElement {
+    let theme = ide_theme::from_name(&ide.preferences.theme);
     if ide.language.path_completions.is_empty() {
         return div().into_any_element();
     }
@@ -85,9 +87,9 @@ pub(crate) fn path_completion_popup(
         .overflow_hidden()
         .flex()
         .flex_col()
-        .bg(rgb(0x1e2228))
+        .bg(rgb(theme.panel))
         .border_1()
-        .border_color(rgb(0x56b6c2));
+        .border_color(rgb(theme.accent));
     for path in ide.language.path_completions.iter().take(12) {
         let choice = path.clone();
         popup = popup.child(
@@ -109,6 +111,7 @@ pub(crate) fn path_completion_popup(
 }
 
 pub(crate) fn quick_fixes_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
+    let theme = ide_theme::from_name(&ide.preferences.theme);
     if ide.language.quick_fixes.is_empty() {
         return div().into_any_element();
     }
@@ -121,16 +124,16 @@ pub(crate) fn quick_fixes_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) ->
         .overflow_hidden()
         .flex()
         .flex_col()
-        .bg(rgb(0x1e2228))
+        .bg(rgb(theme.panel))
         .border_1()
-        .border_color(rgb(0xe5c07b))
+        .border_color(rgb(theme.question))
         .shadow_lg()
         .child(
             div()
                 .px_2()
                 .py_1()
                 .text_xs()
-                .text_color(rgb(0xe5c07b))
+                .text_color(rgb(theme.question))
                 .child(ide.preferences.i18n.t("quick_fixes.title").to_owned()),
         );
     for (index, fix) in ide.language.quick_fixes.iter().enumerate() {
@@ -140,7 +143,7 @@ pub(crate) fn quick_fixes_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) ->
                 .px_3()
                 .py_1()
                 .text_sm()
-                .hover(|style| style.bg(rgb(0x2c313a)))
+                .hover(|style| style.bg(rgb(theme.background)))
                 .child(title)
                 .on_mouse_down(
                     MouseButton::Left,
@@ -152,6 +155,7 @@ pub(crate) fn quick_fixes_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) ->
 }
 
 pub(crate) fn rename_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
+    let theme = ide_theme::from_name(&ide.preferences.theme);
     let Some(prompt) = ide.language.rename_prompt.clone() else {
         return div().into_any_element();
     };
@@ -165,25 +169,25 @@ pub(crate) fn rename_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl
         .flex_col()
         .gap_1()
         .p_2()
-        .bg(rgb(0x21252b))
+        .bg(rgb(theme.panel))
         .border_1()
-        .border_color(rgb(0x61afef))
+        .border_color(rgb(theme.accent))
         .shadow_lg()
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(0x7f8793))
+                .text_color(rgb(theme.comment))
                 .child(ide.preferences.i18n.t("rename.title").to_owned()),
         )
         .child(
             div()
                 .px_1()
                 .py_1()
-                .bg(rgb(0x1e2228))
+                .bg(rgb(theme.background))
                 .border_1()
                 .border_color(rgb(0x3e4451))
                 .text_sm()
-                .text_color(rgb(0xd7dae0))
+                .text_color(rgb(theme.foreground))
                 .child(format!("{}▏", prompt.text)),
         )
         .child(
@@ -197,18 +201,27 @@ pub(crate) fn rename_popup(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HoverBlock {
-    Code { language: String, code: String },
+    Code {
+        language: String,
+        code: String,
+    },
     Rule,
     Heading(String),
     Paragraph(String),
+    ListItem {
+        indent: usize,
+        marker: String,
+        text: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HoverInline {
     Text(String),
     Strong(String),
+    Emphasis(String),
     Code(String),
-    Link(String),
+    Link { label: String, destination: String },
 }
 
 pub(crate) fn parse_hover_markdown(source: &str) -> Vec<HoverBlock> {
@@ -257,6 +270,15 @@ pub(crate) fn parse_hover_markdown(source: &str) -> Vec<HoverBlock> {
             blocks.push(HoverBlock::Rule);
             continue;
         }
+        if let Some((indent, marker, text)) = parse_hover_list_item(line) {
+            flush_hover_paragraph(&mut paragraph, &mut blocks);
+            blocks.push(HoverBlock::ListItem {
+                indent,
+                marker,
+                text,
+            });
+            continue;
+        }
         if trimmed.is_empty() {
             flush_hover_paragraph(&mut paragraph, &mut blocks);
             continue;
@@ -271,6 +293,26 @@ pub(crate) fn parse_hover_markdown(source: &str) -> Vec<HoverBlock> {
     }
     flush_hover_paragraph(&mut paragraph, &mut blocks);
     blocks
+}
+
+pub(crate) fn parse_hover_list_item(line: &str) -> Option<(usize, String, String)> {
+    let indent = line.len() - line.trim_start().len();
+    let content = line.trim_start();
+    let marker_end =
+        if content.starts_with("- ") || content.starts_with("* ") || content.starts_with("+ ") {
+            2
+        } else {
+            let digits = content.bytes().take_while(u8::is_ascii_digit).count();
+            (digits > 0
+                && content.as_bytes().get(digits) == Some(&b'.')
+                && content.as_bytes().get(digits + 1) == Some(&b' '))
+            .then_some(digits + 2)?
+        };
+    Some((
+        indent,
+        content[..marker_end].trim().to_owned(),
+        content[marker_end..].trim().to_owned(),
+    ))
 }
 
 pub(crate) fn flush_hover_paragraph(paragraph: &mut Vec<String>, blocks: &mut Vec<HoverBlock>) {
@@ -311,6 +353,16 @@ pub(crate) fn parse_hover_inline(text: &str) -> Vec<HoverInline> {
                 continue;
             }
         }
+        if rest.starts_with('*')
+            && let Some(marker) = rest.chars().next()
+            && let Some(end) = rest[1..].find(marker)
+            && end > 0
+        {
+            push_hover_plain(&mut spans, &mut plain);
+            spans.push(HoverInline::Emphasis(rest[1..1 + end].to_owned()));
+            index += 2 + end;
+            continue;
+        }
         if rest.starts_with('`') {
             let ticks = rest.bytes().take_while(|byte| *byte == b'`').count();
             let closing = "`".repeat(ticks);
@@ -326,11 +378,14 @@ pub(crate) fn parse_hover_inline(text: &str) -> Vec<HoverInline> {
             }
         }
         if rest.starts_with('[')
-            && let Some((label, consumed)) = parse_hover_link(rest)
+            && let Some((label, destination, consumed)) = parse_hover_link(rest)
         {
             push_hover_plain(&mut spans, &mut plain);
             if !label.is_empty() {
-                spans.push(HoverInline::Link(label.to_owned()));
+                spans.push(HoverInline::Link {
+                    label: label.to_owned(),
+                    destination: destination.to_owned(),
+                });
             }
             index += consumed;
             continue;
@@ -351,7 +406,7 @@ pub(crate) fn push_hover_plain(spans: &mut Vec<HoverInline>, plain: &mut String)
     }
 }
 
-pub(crate) fn parse_hover_link(source: &str) -> Option<(&str, usize)> {
+pub(crate) fn parse_hover_link(source: &str) -> Option<(&str, &str, usize)> {
     let label_end = source.find("](")?;
     let label = &source[1..label_end];
     if label.is_empty() || label.contains('\n') {
@@ -362,7 +417,7 @@ pub(crate) fn parse_hover_link(source: &str) -> Option<(&str, usize)> {
     if source[url_start..url_end].trim().is_empty() {
         return None;
     }
-    Some((label, url_end + 1))
+    Some((label, source[url_start..url_end].trim(), url_end + 1))
 }
 
 pub(crate) fn split_hover_tokens(text: &str) -> Vec<String> {
@@ -395,7 +450,7 @@ pub(crate) fn split_hover_tokens(text: &str) -> Vec<String> {
     tokens
 }
 
-pub(crate) fn hover_paragraph(paragraph: &str) -> gpui::AnyElement {
+pub(crate) fn hover_paragraph(paragraph: &str, theme: ide_theme::Theme) -> gpui::AnyElement {
     let mut row = div()
         .flex()
         .flex_row()
@@ -417,16 +472,23 @@ pub(crate) fn hover_paragraph(paragraph: &str) -> gpui::AnyElement {
                     );
                 }
             }
-            HoverInline::Link(label) => {
+            HoverInline::Link { label, destination } => {
                 for token in split_hover_tokens(&label) {
                     row = row.child(
                         div()
                             .flex_none()
                             .whitespace_nowrap()
-                            .text_color(rgb(0x61afef))
+                            .text_color(rgb(theme.accent))
                             .child(token),
                     );
                 }
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(rgb(theme.comment))
+                        .child(format!("({destination})")),
+                );
             }
             HoverInline::Strong(text) => {
                 for token in split_hover_tokens(&text) {
@@ -435,10 +497,20 @@ pub(crate) fn hover_paragraph(paragraph: &str) -> gpui::AnyElement {
                             .flex_none()
                             .whitespace_nowrap()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xd7dae0))
+                            .text_color(rgb(theme.foreground))
                             .child(token),
                     );
                 }
+            }
+            HoverInline::Emphasis(text) => {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .italic()
+                        .text_color(rgb(theme.foreground))
+                        .child(text),
+                );
             }
             HoverInline::Code(code) => {
                 row = row.child(
@@ -447,10 +519,10 @@ pub(crate) fn hover_paragraph(paragraph: &str) -> gpui::AnyElement {
                         .whitespace_nowrap()
                         .px(px(4.))
                         .rounded(px(3.))
-                        .bg(rgb(0x2c313a))
+                        .bg(rgb(theme.background))
                         .font_family("DejaVu Sans Mono")
                         .text_size(px(11.5))
-                        .text_color(rgb(0xd7dae0))
+                        .text_color(rgb(theme.foreground))
                         .child(code),
                 );
             }
@@ -536,7 +608,7 @@ pub(crate) fn hover_code_block(
         .px(px(8.))
         .py(px(6.))
         .rounded(px(4.))
-        .bg(rgb(0x282c34))
+        .bg(rgb(theme.background))
         .overflow_x_scroll()
         .font_family("DejaVu Sans Mono")
         .text_size(px(12.))
@@ -625,6 +697,14 @@ pub(crate) fn hover_popup_estimated_height(blocks: &[HoverBlock]) -> f32 {
                     .max(1);
                 lines as f32 * LINE_HEIGHT
             }
+            HoverBlock::ListItem { text, .. } => {
+                let lines = text
+                    .chars()
+                    .count()
+                    .div_ceil(PARAGRAPH_CHARS_PER_LINE)
+                    .max(1);
+                lines as f32 * LINE_HEIGHT
+            }
             HoverBlock::Code { code, .. } => {
                 let lines = code.lines().count().max(1);
                 lines as f32 * LINE_HEIGHT + CODE_PADDING
@@ -634,11 +714,15 @@ pub(crate) fn hover_popup_estimated_height(blocks: &[HoverBlock]) -> f32 {
     height.min(HOVER_POPUP_MAX_HEIGHT)
 }
 
-pub(crate) fn hover_popup(ide: &RustIde, window: &Window) -> impl IntoElement {
+pub(crate) fn hover_popup(
+    ide: &RustIde,
+    window: &Window,
+    cx: &mut Context<RustIde>,
+) -> impl IntoElement {
     if ide.language.hover_text.is_none() {
         return div().into_any_element();
     }
-    let theme = ide_theme::one_dark_pro();
+    let theme = ide_theme::from_name(&ide.preferences.theme);
     let blocks = &ide.language.hover_blocks;
     let popup_height = hover_popup_estimated_height(blocks);
     let anchor = ide.language.hover_anchor.unwrap_or_else(|| {
@@ -662,6 +746,7 @@ pub(crate) fn hover_popup(ide: &RustIde, window: &Window) -> impl IntoElement {
         } else {
             0.0
         };
+    let popup_width = HOVER_POPUP_WIDTH.min((editor_width - HOVER_EDGE_MARGIN * 2.0).max(180.0));
     let line_height = (ide.preferences.font_size * 1.7).round();
     let scroll_y = f32::from(ide.editor.editor_scroll.0.borrow().base_handle.offset().y);
     let placement = hover_popup_placement(HoverPopupGeometry {
@@ -671,7 +756,7 @@ pub(crate) fn hover_popup(ide: &RustIde, window: &Window) -> impl IntoElement {
         editor_width,
         editor_height,
         local_mouse_x: anchor.local_x,
-        popup_width: HOVER_POPUP_WIDTH,
+        popup_width,
         popup_height,
     });
     let mut popup = div()
@@ -684,7 +769,7 @@ pub(crate) fn hover_popup(ide: &RustIde, window: &Window) -> impl IntoElement {
     };
     popup = popup
         .min_w(px(180.))
-        .max_w(px(HOVER_POPUP_WIDTH))
+        .max_w(px(popup_width))
         .max_h(px(HOVER_POPUP_MAX_HEIGHT))
         .overflow_y_scroll()
         .overflow_x_hidden()
@@ -692,17 +777,24 @@ pub(crate) fn hover_popup(ide: &RustIde, window: &Window) -> impl IntoElement {
         .flex()
         .flex_col()
         .gap(px(4.))
-        .bg(rgb(0x21252b))
+        .bg(rgb(theme.panel))
         .border_1()
-        .border_color(rgb(0x3e4451))
+        .border_color(rgb(theme.comment))
         .rounded(px(6.))
         .shadow_lg()
+        .on_mouse_move(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .text_size(px(12.5))
-        .text_color(rgb(0xabb2bf));
+        .text_color(rgb(theme.foreground));
     for (index, block) in blocks.iter().enumerate() {
         match block {
             HoverBlock::Rule => {
-                popup = popup.child(div().flex_none().h(px(1.)).my(px(6.)).bg(rgb(0x3e4451)));
+                popup = popup.child(
+                    div()
+                        .flex_none()
+                        .h(px(1.))
+                        .my(px(6.))
+                        .bg(rgb(theme.comment)),
+                );
             }
             HoverBlock::Heading(heading) => {
                 popup = popup.child(
@@ -710,12 +802,31 @@ pub(crate) fn hover_popup(ide: &RustIde, window: &Window) -> impl IntoElement {
                         .flex_none()
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xd7dae0))
+                        .text_color(rgb(theme.foreground))
                         .child(heading.clone()),
                 );
             }
             HoverBlock::Paragraph(paragraph) => {
-                popup = popup.child(hover_paragraph(paragraph));
+                popup = popup.child(hover_paragraph(paragraph, theme));
+            }
+            HoverBlock::ListItem {
+                indent,
+                marker,
+                text,
+            } => {
+                popup = popup.child(
+                    div()
+                        .ml(px((*indent as f32).min(48.0)))
+                        .flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(theme.accent))
+                                .child(marker.clone()),
+                        )
+                        .child(hover_paragraph(text, theme)),
+                );
             }
             HoverBlock::Code { language, code } => {
                 popup = popup.child(hover_code_block(index, language, code, theme));

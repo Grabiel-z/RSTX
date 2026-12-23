@@ -14,7 +14,7 @@ No es un editor de código multipropósito ni busca convertirse en un clon de VS
 - **Fase 1 — Rust Intelligence:** completada.
 - **Fase 2 — Cargo Center & Test Explorer:** implementada y publicada en `main`.
 - **Fase 3 — Rust Workspace Inspector:** implementada y publicada en `main`.
-- **Fase actual:** Fases 0–4 implementadas; Fase 5 planificada.
+- **Fase actual:** Fases 0–4 implementadas; entregables principales de Fase 5 implementados, con validación integral pendiente.
 - **CI:** GitHub Actions ejecuta formato, pruebas, Clippy y build release en cada push a `main`. No hay todavía tags ni releases publicadas.
 
 ## Características actuales
@@ -27,11 +27,18 @@ No es un editor de código multipropósito ni busca convertirse en un clon de VS
 - Code Folding.
 - Auto-pairs.
 - Split View.
-- Hover e Inlay Hints.
+- Pestañas con posición de scroll por documento y restauración de sesión.
+- Hover contextual e Inlay Hints.
+- Temas integrados One Dark Pro y One Light, seleccionables mediante `theme` en `config.toml`.
+- Atajos unificados entre teclado, menús, paleta de comandos y ayuda.
+- Navegación por teclado, roles y nombres accesibles en menús, pestañas y toolbar; los controles muestran atajos en tooltip y estados activos de panel.
+- Sesión de pestañas guardada por proyecto y proyectos recientes en el menú Project.
+- Minimap con muestreo acotado, cacheado por revisión y tema, y colores adaptados al tema.
 - Navegación entre definiciones, referencias e implementaciones.
 - Rename Symbol y Quick Fix.
 - Auto Import.
 - Búsqueda en el proyecto.
+- Explorador de proyecto con árbol desplazable, estado expandido y selección visible.
 - Hot Exit.
 
 ### Rust Intelligence
@@ -99,14 +106,14 @@ Limitaciones conocidas del inspector:
 | 2 | Cargo Center & Test Explorer | Implementada |
 | 3 | Rust Workspace Inspector | Implementada |
 | 4 | Professional Debugging & Git | Implementada |
-| 5 | Developer Experience | Planificada |
+| 5 | Developer Experience | Implementación principal lista; validación integral pendiente |
 | 6 | Performance, Distribution & Accessibility | Planificada |
 
 - **Fase 4 — Professional Debugging & Git:** implementada. Depuración profesional mediante CodeLLDB y panel Source Control local.
 - **Fase 5 — Developer Experience:** mejorar temas, minimap, atajos, gestión de proyectos y experiencia de uso.
 - **Fase 6 — Performance, Distribution & Accessibility:** optimización, distribución, accesibilidad, pruebas prolongadas y preparación de versiones.
 
-Estas fases son una hoja de ruta prevista, no funcionalidades disponibles ni compromisos de entrega.
+Esta rama implementa las funciones principales de la Fase 5. Los temas disponibles se alternan desde **Preferences → Alternar tema de color** o se eligen en `~/.config/rstx/config.toml` con `theme = "one-dark-pro"` o `theme = "one-light"`; nombres desconocidos usan One Dark Pro. Las sesiones se guardan por carpeta de proyecto y el menú **Project → Open Recent Projects** permite volver a proyectos abiertos anteriormente. El cierre de fase aún requiere validación integral de hover con rust-analyzer, accesibilidad y rendimiento del minimapa.
 
 ## Principios y normas del proyecto
 

@@ -213,6 +213,19 @@ impl RustIde {
             IdeCommand::GitCreateBranch => self.git_create_branch(cx),
             IdeCommand::OpenSettings => self.open_settings(cx),
             IdeCommand::OpenConfigToml => self.open_config(cx),
+            IdeCommand::ToggleTheme => {
+                let current_theme = self.preferences.theme.trim().to_ascii_lowercase();
+                let is_light = matches!(
+                    current_theme.as_str(),
+                    "one-light" | "one-light-pro" | "one light"
+                );
+                self.preferences.theme = if is_light {
+                    "one-dark-pro".to_owned()
+                } else {
+                    "one-light".to_owned()
+                };
+                self.persist_preferences();
+            }
             IdeCommand::ToggleFormatOnSave => {
                 self.preferences.format_on_save = !self.preferences.format_on_save;
                 self.persist_preferences();

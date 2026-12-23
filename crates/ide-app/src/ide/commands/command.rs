@@ -95,6 +95,7 @@ pub(crate) enum IdeCommand {
     GitCreateBranch,
     OpenSettings,
     OpenConfigToml,
+    ToggleTheme,
     ToggleFormatOnSave,
     ToggleInlayHints,
     ShowToolchainStatus,
@@ -205,6 +206,7 @@ impl IdeCommand {
         Self::GitCreateBranch,
         Self::OpenSettings,
         Self::OpenConfigToml,
+        Self::ToggleTheme,
         Self::ToggleFormatOnSave,
         Self::ToggleInlayHints,
         Self::ShowToolchainStatus,
@@ -303,6 +305,7 @@ impl IdeCommand {
             Self::GitCreateBranch => Some("Git: Create Branch"),
             Self::OpenSettings => Some("Preferences: Open Settings"),
             Self::OpenConfigToml => Some("Preferences: Open config.toml"),
+            Self::ToggleTheme => Some("Preferences: Toggle Color Theme"),
             Self::ToggleFormatOnSave => Some("Preferences: Format on Save"),
             Self::ToggleInlayHints => Some("Preferences: Inlay Hints"),
             Self::ShowToolchainStatus => Some("Help: Toolchain Status"),
@@ -404,6 +407,7 @@ impl IdeCommand {
             Self::GitCreateBranch => "git.create_branch",
             Self::OpenSettings => "prefs.settings",
             Self::OpenConfigToml => "prefs.config",
+            Self::ToggleTheme => "prefs.theme",
             Self::ToggleFormatOnSave => "prefs.format_on_save",
             Self::ToggleInlayHints => "prefs.inlay_hints",
             Self::ShowToolchainStatus => "help.status",
@@ -446,8 +450,8 @@ impl IdeCommand {
         }
     }
 
-    pub(crate) fn shortcut(self) -> &'static str {
-        shortcut_table(self.palette_label().unwrap_or_default())
+    pub(crate) fn shortcut(self) -> String {
+        shortcut_for_command(self)
     }
 
     pub(crate) const ALL: &'static [IdeCommand] = &[
@@ -540,6 +544,7 @@ impl IdeCommand {
         Self::GitCreateBranch,
         Self::OpenSettings,
         Self::OpenConfigToml,
+        Self::ToggleTheme,
         Self::ToggleFormatOnSave,
         Self::ToggleInlayHints,
         Self::ShowToolchainStatus,
@@ -655,57 +660,12 @@ pub(crate) const COMMANDS: &[&str] = &[
     "Help: About",
 ];
 
-pub(crate) fn command_shortcut(command: &str) -> &'static str {
+pub(crate) fn command_shortcut(command: &str) -> String {
     IdeCommand::from_palette_label(command)
         .map(IdeCommand::shortcut)
         .unwrap_or_default()
 }
 
-fn shortcut_table(command: &str) -> &'static str {
-    match command {
-        "File: New File" => "Ctrl+N",
-        "File: Open File" => "Ctrl+O",
-        "File: Save" => "Ctrl+S",
-        "File: Save As" => "Ctrl+Shift+S",
-        "File: Close Tab" => "Ctrl+W",
-        "File: Quit" => "Ctrl+Q",
-        "Edit: Undo" => "Ctrl+Z",
-        "Edit: Redo" => "Ctrl+Y",
-        "Edit: Cut" => "Ctrl+X",
-        "Edit: Copy" => "Ctrl+C",
-        "Edit: Paste" => "Ctrl+V",
-        "Edit: Toggle Line Comment" => "Ctrl+/",
-        "Edit: Duplicate Line" => "Ctrl+Shift+D",
-        "Edit: Move Line Up" => "Alt+Up",
-        "Edit: Move Line Down" => "Alt+Down",
-        "Edit: Quick Fix" => "Ctrl+.",
-        "Edit: Rename Symbol" => "F2",
-        "Edit: Format Document" => "Ctrl+Shift+I",
-        "Selection: Select All" => "Ctrl+A",
-        "Selection: Expand to Line" => "Ctrl+L",
-        "Selection: Expand to Word" => "Ctrl+D",
-        "Selection: Single Cursor" => "Esc",
-        "Find: Find" => "Ctrl+F",
-        "Find: Find Next" => "F3",
-        "Find: Find Previous" => "Shift+F3",
-        "Find: Replace" => "Ctrl+H",
-        "Find: Find in Files" => "Ctrl+Shift+F",
-        "View: Toggle Sidebar" => "Ctrl+B",
-        "View: Toggle Output Panel" => "Ctrl+J",
-        "View: Toggle Terminal" => "Ctrl+`",
-        "View: Toggle Split Editor" => "Ctrl+\\",
-        "View: Full Screen" => "F11",
-        "Goto: Anything" => "Ctrl+P",
-        "Goto: Definition" => "F12",
-        "Goto: Reference" => "Shift+F12",
-        "Goto: Line" => "Ctrl+G",
-        "Goto: Matching Bracket" => "Ctrl+M",
-        "Goto: Symbol" => "Ctrl+R",
-        "Tools: Command Palette" => "Ctrl+Shift+P",
-        _ => "",
-    }
-}
-
 pub(crate) fn palette_matches(command: &str, query: &str) -> bool {
-    fuzzy_match(command, query) || fuzzy_match(command_shortcut(command), query)
+    fuzzy_match(command, query) || fuzzy_match(&command_shortcut(command), query)
 }

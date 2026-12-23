@@ -516,6 +516,7 @@ fn collect_module_rows(
 }
 
 pub(crate) fn inspector_body(ide: &mut RustIde, cx: &mut Context<RustIde>) -> gpui::AnyElement {
+    let theme = ide_theme::from_name(&ide.preferences.theme);
     let i18n = ide.preferences.i18n.clone();
     let t = |key: &'static str| i18n.t(key).to_owned();
     let mut body = div()
@@ -524,9 +525,9 @@ pub(crate) fn inspector_body(ide: &mut RustIde, cx: &mut Context<RustIde>) -> gp
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(rgb(0x21252b))
+        .bg(rgb(theme.panel))
         .text_xs()
-        .text_color(rgb(0xc8ccd4));
+        .text_color(rgb(theme.foreground));
     let mut header = div()
         .px_3()
         .py_1()

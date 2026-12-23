@@ -5,6 +5,7 @@ mod input;
 mod overlays;
 mod view;
 
+pub(crate) use input::EditorLinePointer;
 pub(crate) use overlays::*;
 pub(crate) use view::*;
 
@@ -422,6 +423,7 @@ impl RustIde {
     }
 
     pub(crate) fn toggle_split(&mut self, cx: &mut Context<Self>) {
+        self.capture_document_scrolls();
         if self.editor.split_view {
             self.editor.split_view = false;
             self.editor.split_active = false;
@@ -445,6 +447,7 @@ impl RustIde {
             self.language.completions.clear();
             self.language.quick_fixes.clear();
         }
+        self.restore_document_scrolls();
         self.ui.status = if self.editor.split_view {
             "Split editor enabled".to_owned()
         } else {

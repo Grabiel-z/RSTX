@@ -1,6 +1,8 @@
 use super::*;
+use gpui::{InteractiveElement, Role, StatefulInteractiveElement, Styled};
 
 pub(crate) fn explorer(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
+    let theme = ide_theme::from_name(&ide.preferences.theme);
     let root_name = ide
         .workspace
         .root
@@ -8,39 +10,82 @@ pub(crate) fn explorer(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl Int
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
-    let mut panel = div()
-        .w(px(220.))
+    let root_path = ide.workspace.root.display().to_string();
+    let panel = div()
+        .w(px(EXPLORER_WIDTH))
+        .min_w(px(EXPLORER_WIDTH))
+        .h_full()
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(rgb(0x21252b))
+        .bg(rgb(theme.panel))
         .border_r_1()
-        .border_color(rgb(0x181a1f))
+        .border_color(rgb(theme.background))
         .child(
             div()
-                .h(px(30.))
+                .id("project-explorer-heading")
+                .h(px(34.))
+                .min_h(px(34.))
                 .px_4()
                 .flex()
                 .items_center()
-                .text_xs()
-                .text_color(rgb(0x9da5b4))
-                .child(ide.preferences.i18n.t("explorer.folders").to_owned()),
+                .role(Role::Heading)
+                .aria_label(ide.preferences.i18n.t("explorer.project"))
+                .aria_level(2)
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.comment))
+                .child(ide.preferences.i18n.t("explorer.project").to_owned()),
         )
         .child(
             div()
-                .px_3()
-                .py_1()
-                .text_sm()
-                .text_color(rgb(0xe5c07b))
-                .child(format!("⌄  {root_name}")),
+                .id("project-explorer-root")
+                .mx_2()
+                .mb_1()
+                .px_2()
+                .h(px(30.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded_sm()
+                .role(Role::TreeItem)
+                .aria_label(root_path)
+                .aria_expanded(true)
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme.foreground))
+                .bg(rgb(theme.background).opacity(0.45))
+                .child(
+                    svg()
+                        .data(ide_theme::icon("folder").unwrap_or_default())
+                        .size(px(15.))
+                        .text_color(rgb(theme.accent))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(root_name),
+                ),
         );
+    let mut tree = div()
+        .id("project-explorer-tree")
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .role(Role::Tree)
+        .aria_label(ide.preferences.i18n.t("explorer.project"));
     if ide.workspace.loading {
-        panel = panel.child(
+        tree = tree.child(
             div()
                 .px_4()
                 .py_2()
                 .text_sm()
-                .text_color(rgb(0x7f8793))
+                .text_color(rgb(theme.comment))
                 .child(ide.preferences.i18n.t("explorer.reading").to_owned()),
         );
     }
@@ -69,35 +114,53 @@ pub(crate) fn explorer(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl Int
             icon_key(&entry.path)
         };
         let path = entry.path.clone();
+        let keyboard_path = path.clone();
         let is_dir = entry.is_dir;
         let selected = ide
             .active_document()
             .is_some_and(|document| document.path == entry.path);
+        let row_name = entry
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
         let row = div()
-            .h(px(24.))
-            .pl(px(10. + depth as f32 * 12.))
+            .id(format!("project-entry-{}", entry.relative.display()))
+            .h(px(26.))
+            .min_h(px(26.))
+            .pl(px(12. + depth as f32 * 13.))
             .pr_2()
             .flex()
             .items_center()
             .gap_2()
+            .role(Role::TreeItem)
+            .aria_label(entry.path.display().to_string())
+            .aria_selected(selected)
+            .when(is_dir, |row| row.aria_expanded(!collapsed))
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|style| style.bg(rgb(theme.accent).opacity(0.2)))
             .text_size(px(12.))
             .bg(if selected {
-                rgb(0x343b48)
+                rgb(theme.accent).opacity(0.2)
             } else {
-                rgb(0x21252b)
+                rgb(theme.panel)
             })
-            .border_l_1()
-            .border_color(if depth > 0 {
-                rgb(0x343b48)
+            .border_l_2()
+            .border_color(if selected {
+                rgb(theme.accent)
+            } else if depth > 0 {
+                rgb(theme.comment).opacity(0.14)
             } else {
-                rgb(0x21252b)
+                rgb(theme.panel)
             })
             .text_color(if entry.is_dir {
-                rgb(0xe5c07b)
+                rgb(theme.type_color)
             } else {
-                rgb(0xb8bec9)
+                rgb(theme.foreground)
             })
-            .hover(|style| style.bg(rgb(0x353b45)))
+            .hover(|style| style.bg(rgb(theme.background)))
             .child(if entry.is_dir {
                 if collapsed { "›" } else { "⌄" }
             } else {
@@ -110,15 +173,15 @@ pub(crate) fn explorer(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl Int
                             .unwrap_or(ide_theme::icon("file").unwrap_or_default()),
                     )
                     .size(px(15.))
-                    .text_color(rgb(if entry.is_dir {
-                        0x61afef
+                    .text_color(if entry.is_dir {
+                        rgb(theme.accent)
                     } else {
-                        match icon_name {
-                            "rust" => 0xdea584,
-                            "toml" | "lock" => 0xe5c07b,
-                            _ => 0xabb2bf,
-                        }
-                    }))
+                        rgb(match icon_name {
+                            "rust" => theme.function,
+                            "toml" | "lock" => theme.number,
+                            _ => theme.comment,
+                        })
+                    })
                     .flex_shrink_0(),
             )
             .child(
@@ -128,34 +191,33 @@ pub(crate) fn explorer(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl Int
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(
-                        entry
-                            .path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string(),
-                    ),
+                    .child(row_name),
             );
-        let row = if is_dir {
-            row.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |ide, _, _, cx| {
-                    if !ide.workspace.collapsed.insert(path.clone()) {
-                        ide.workspace.collapsed.remove(&path);
+        let row = row.on_key_down(cx.listener(move |ide, event: &KeyDownEvent, _, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                if is_dir {
+                    if !ide.workspace.collapsed.insert(keyboard_path.clone()) {
+                        ide.workspace.collapsed.remove(&keyboard_path);
                     }
                     cx.notify();
-                }),
-            )
+                } else {
+                    ide.open_file(keyboard_path.clone(), cx);
+                }
+            }
+        }));
+        let row = if is_dir {
+            row.on_click(cx.listener(move |ide, _, _, cx| {
+                if !ide.workspace.collapsed.insert(path.clone()) {
+                    ide.workspace.collapsed.remove(&path);
+                }
+                cx.notify();
+            }))
         } else {
-            row.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |ide, _, _, cx| ide.open_file(path.clone(), cx)),
-            )
+            row.on_click(cx.listener(move |ide, _, _, cx| ide.open_file(path.clone(), cx)))
         };
-        panel = panel.child(row);
+        tree = tree.child(row);
     }
-    panel
+    panel.child(tree)
 }
 
 pub(crate) fn is_hidden_by_collapsed(ide: &RustIde, path: &Path) -> bool {

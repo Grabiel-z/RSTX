@@ -125,7 +125,10 @@ fn hover_inline_parses_code_links_and_escapes() {
             HoverInline::Text("Use ".to_owned()),
             HoverInline::Code("Result<T>".to_owned()),
             HoverInline::Text(" and ".to_owned()),
-            HoverInline::Link("the docs".to_owned()),
+            HoverInline::Link {
+                label: "the docs".to_owned(),
+                destination: "https://doc.rust-lang.org".to_owned(),
+            },
             HoverInline::Text(".".to_owned()),
         ]
     );
@@ -411,7 +414,7 @@ fn goto_symbol_filters_by_name_and_kind() {
 }
 
 #[test]
-fn session_round_trip_preserves_tabs_drafts_cursors_and_split() {
+fn session_round_trip_preserves_tabs_drafts_cursors_scrolls_and_split() {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock is after Unix epoch")
@@ -426,12 +429,14 @@ fn session_round_trip_preserves_tabs_drafts_cursors_and_split() {
                 draft: Some("fn draft() {}\n".to_owned()),
                 cursors: vec![0, 5, 12],
                 primary_cursor: 5,
+                scroll_line: 7,
             },
             SessionTab {
                 path: PathBuf::from("/workspace/src/lib.rs"),
                 draft: None,
                 cursors: vec![3],
                 primary_cursor: 3,
+                scroll_line: 42,
             },
         ],
         active: Some(1),
@@ -720,18 +725,26 @@ fn command_shortcuts_and_keyboard_help_stay_associated() {
     let mut labels = std::collections::HashSet::new();
     let help = KEYBOARD_SHORTCUTS
         .iter()
-        .map(|(shortcut, label)| {
-            assert!(shortcuts.insert(*shortcut), "duplicate shortcut {shortcut}");
-            assert!(labels.insert(*label), "duplicate help label {label}");
-            assert!(!shortcut.is_empty() && !label.is_empty());
-            *shortcut
+        .map(|shortcut| {
+            assert!(
+                shortcuts.insert(shortcut.keys),
+                "duplicate shortcut {}",
+                shortcut.keys
+            );
+            assert!(
+                labels.insert(shortcut.label),
+                "duplicate help label {}",
+                shortcut.label
+            );
+            assert!(!shortcut.keys.is_empty() && !shortcut.label.is_empty());
+            shortcut.keys
         })
         .collect::<std::collections::HashSet<_>>();
     for command in IdeCommand::PALETTE {
         let shortcut = command.shortcut();
         if !shortcut.is_empty() {
             assert!(
-                help.contains(shortcut),
+                help.contains(shortcut.as_str()),
                 "shortcut {shortcut} for {:?} is missing from keyboard help",
                 command
             );

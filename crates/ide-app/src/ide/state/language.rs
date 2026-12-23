@@ -183,7 +183,7 @@ pub(crate) enum LspCommand {
         path: PathBuf,
         position: ide_lsp::Position,
         request_id: Option<u64>,
-        reply: tokio::sync::oneshot::Sender<Option<String>>,
+        reply: tokio::sync::oneshot::Sender<Option<ide_lsp::HoverInfo>>,
     },
     TypeDefinition {
         path: PathBuf,
@@ -253,6 +253,8 @@ pub(crate) struct LanguageState {
     pub(crate) symbols: Vec<SymbolItem>,
     pub(crate) inlay_hints: Vec<(PathBuf, Vec<ide_lsp::InlayHint>)>,
     pub(crate) hover_text: Option<String>,
+    pub(crate) hover_format: ide_lsp::HoverFormat,
+    pub(crate) hover_range: Option<ide_lsp::Range>,
     pub(crate) hover_blocks: Vec<HoverBlock>,
     pub(crate) hover_generation: u64,
     pub(crate) last_hover_position: Option<(PathBuf, u32, u32)>,

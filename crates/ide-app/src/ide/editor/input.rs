@@ -1,5 +1,13 @@
 use super::*;
 
+#[derive(Clone)]
+pub(crate) struct EditorLinePointer {
+    pub(crate) code_text_origin_x: f32,
+    pub(crate) char_advance: f32,
+    pub(crate) line_char_count: usize,
+    pub(crate) line_text: SharedString,
+}
+
 impl RustIde {
     pub(crate) fn handle_key(
         &mut self,
@@ -247,122 +255,14 @@ impl RustIde {
                 _ => {}
             }
         }
-        if key == "f11" {
-            self.execute_command(IdeCommand::FullScreen, Some(window), cx);
-            return;
-        }
-        if key == "f2" {
-            self.execute_command(IdeCommand::RenameSymbol, None, cx);
-            return;
-        }
-        if command && alt && key.eq_ignore_ascii_case("p") {
-            self.execute_command(IdeCommand::SwitchProject, None, cx);
-            return;
-        }
-        if command && shift && key.eq_ignore_ascii_case("s") {
-            self.execute_command(IdeCommand::SaveAs, None, cx);
-            return;
-        }
-        if command && shift && key.eq_ignore_ascii_case("i") {
-            self.execute_command(IdeCommand::FormatDocument, None, cx);
-            return;
-        }
-        if command && (key == "/" || key == "?") {
-            self.execute_command(IdeCommand::ToggleLineComment, None, cx);
-            return;
-        }
-        if command && key.eq_ignore_ascii_case("m") {
-            self.execute_command(IdeCommand::GotoMatchingBracket, None, cx);
-            return;
-        }
-        if command && key.eq_ignore_ascii_case("b") {
-            self.execute_command(IdeCommand::ToggleSidebar, None, cx);
-            return;
-        }
-        if command && key.eq_ignore_ascii_case("j") {
-            self.execute_command(IdeCommand::ToggleOutputPanel, None, cx);
-            return;
-        }
-        if command && key.eq_ignore_ascii_case("w") {
-            self.execute_command(IdeCommand::CloseTab, None, cx);
-            return;
-        }
-        if command && key.eq_ignore_ascii_case("n") {
-            self.execute_command(IdeCommand::NewFile, None, cx);
-            return;
-        }
-        if command && key.eq_ignore_ascii_case("o") {
-            self.execute_command(IdeCommand::OpenFile, None, cx);
-            return;
-        }
-        if command && key.eq_ignore_ascii_case("q") {
-            self.execute_command(IdeCommand::Quit, None, cx);
-            return;
-        }
-        if command && key.eq_ignore_ascii_case("r") {
-            self.execute_command(IdeCommand::GotoSymbol, None, cx);
-            return;
-        }
-        if command && key == "\\" {
-            self.execute_command(IdeCommand::ToggleSplit, None, cx);
-            return;
-        }
-        if command && key == "`" {
-            self.execute_command(IdeCommand::ToggleTerminal, None, cx);
-            return;
-        }
-        if command && !shift && key.eq_ignore_ascii_case("f") {
-            self.execute_command(IdeCommand::Find, None, cx);
-            return;
-        }
-        if command && key.eq_ignore_ascii_case("h") {
-            self.execute_command(IdeCommand::Replace, None, cx);
-            return;
-        }
-        if command && key.eq_ignore_ascii_case("g") {
-            self.execute_command(IdeCommand::GotoLine, None, cx);
-            return;
-        }
-        if command && key.eq_ignore_ascii_case("l") {
-            self.execute_command(IdeCommand::ExpandLine, None, cx);
-            return;
-        }
-        if command && shift && key.eq_ignore_ascii_case("d") {
-            self.execute_command(IdeCommand::DuplicateLine, None, cx);
-            return;
-        }
-        if command && key.eq_ignore_ascii_case("d") {
-            self.execute_command(IdeCommand::ExpandWord, None, cx);
-            return;
-        }
-        if alt && !command && matches!(key, "up" | "down") {
-            let command = if key == "up" {
-                IdeCommand::MoveLineUp
+        if !(key == "escape" && self.ui.modal.is_some())
+            && let Some(command) = command_for_key_event(event)
+        {
+            if command == IdeCommand::FullScreen {
+                self.execute_command(command, Some(window), cx);
             } else {
-                IdeCommand::MoveLineDown
-            };
-            self.execute_command(command, None, cx);
-            return;
-        }
-        if command && (key == "=" || key == "+") {
-            self.execute_command(IdeCommand::FontLarger, None, cx);
-            return;
-        }
-        if command && key == "-" {
-            self.execute_command(IdeCommand::FontSmaller, None, cx);
-            return;
-        }
-        if command && key == "0" {
-            self.execute_command(IdeCommand::FontReset, None, cx);
-            return;
-        }
-        if key == "f3" {
-            let command = if shift {
-                IdeCommand::FindPrev
-            } else {
-                IdeCommand::FindNext
-            };
-            self.execute_command(command, None, cx);
+                self.execute_command(command, None, cx);
+            }
             return;
         }
         let revision_before = self.active_document().map_or(0, |tab| tab.revision);
@@ -381,8 +281,6 @@ impl RustIde {
             if let Some(choice) = self.language.path_completions.first().cloned() {
                 self.accept_path_completion(&choice, cx);
             }
-        } else if command && shift && key.eq_ignore_ascii_case("p") {
-            self.execute_command(IdeCommand::OpenCommandPalette, None, cx);
         } else if matches!(
             self.ui.modal,
             Some(Modal::Commands | Modal::GotoSymbol | Modal::WorkspaceSymbols)
@@ -435,15 +333,6 @@ impl RustIde {
             self.execute_command(IdeCommand::FindNext, None, cx);
         } else if self.ui.modal == Some(Modal::GotoLine) && key == "enter" {
             self.goto_line_selection(cx);
-        } else if command && key == "." {
-            self.execute_command(IdeCommand::QuickFix, None, cx);
-        } else if key == "f12" {
-            let command = if shift {
-                IdeCommand::GotoReference
-            } else {
-                IdeCommand::GotoDefinition
-            };
-            self.execute_command(command, None, cx);
         } else if self.language.completions.is_empty()
             && key == "tab"
             && !self.language.snippet_tabstops.is_empty()
@@ -466,10 +355,6 @@ impl RustIde {
             if let Some(choice) = choice {
                 self.accept_completion_entry(&choice, cx);
             }
-        } else if command && key.eq_ignore_ascii_case("p") {
-            self.execute_command(IdeCommand::GotoAnything, None, cx);
-        } else if command && shift && key.eq_ignore_ascii_case("f") {
-            self.execute_command(IdeCommand::FindInFiles, None, cx);
         } else if self.ui.modal.is_some() && key == "escape" {
             self.cancel_search();
             self.ui.modal = None;
@@ -497,24 +382,6 @@ impl RustIde {
             } else {
                 self.update_search(cx);
             }
-        } else if command && key.eq_ignore_ascii_case("s") {
-            self.execute_command(IdeCommand::Save, None, cx);
-        } else if command && key.eq_ignore_ascii_case("z") {
-            if shift {
-                self.execute_command(IdeCommand::Redo, None, cx);
-            } else {
-                self.execute_command(IdeCommand::Undo, None, cx);
-            }
-        } else if command && key.eq_ignore_ascii_case("y") {
-            self.execute_command(IdeCommand::Redo, None, cx);
-        } else if command && key.eq_ignore_ascii_case("a") {
-            self.execute_command(IdeCommand::SelectAll, None, cx);
-        } else if command && key.eq_ignore_ascii_case("c") {
-            self.execute_command(IdeCommand::Copy, None, cx);
-        } else if command && key.eq_ignore_ascii_case("x") {
-            self.execute_command(IdeCommand::Cut, None, cx);
-        } else if command && key.eq_ignore_ascii_case("v") {
-            self.execute_command(IdeCommand::Paste, None, cx);
         } else if key == "backspace" {
             self.remove_backward(cx);
         } else if key == "delete" {
@@ -583,36 +450,37 @@ impl RustIde {
         tab_index: usize,
         line: usize,
         event: &MouseDownEvent,
+        pointer: &EditorLinePointer,
         cx: &mut Context<Self>,
     ) {
+        // Hover is pointer-driven; clicking a line must never open documentation.
+        self.clear_hover(cx);
         self.ui.panel_input = None;
-        let sidebar_open = self.ui.sidebar_open;
-        if let Some(tab) = self.workspace.tabs.get_mut(tab_index) {
-            let prefix_chars = tab
-                .buffer
-                .text()
-                .line_to_char(line.min(tab.buffer.line_count().saturating_sub(1)));
-            let line_text = tab.buffer.line(line).unwrap_or_default();
-            let relative_x = ((event.position.x - px(320.)) / px(8.)).max(0.) as usize;
-            let target = prefix_chars + relative_x.min(line_text.chars().count());
+        let pointer_x = f32::from(event.position.x) - pointer.code_text_origin_x;
+        let relative_x = pointer_x.max(0.0);
+        let character = (relative_x / pointer.char_advance.max(1.0)).floor() as usize;
+        {
+            let Some(tab) = self.workspace.tabs.get_mut(tab_index) else {
+                return;
+            };
+            let line_index = line.min(tab.buffer.line_count().saturating_sub(1));
+            let prefix_chars = tab.buffer.text().line_to_char(line_index);
+            let character = character.min(pointer.line_char_count);
             if event.modifiers.alt {
-                tab.buffer.toggle_cursor_at(target);
+                tab.buffer.toggle_cursor_at(prefix_chars + character);
                 self.editor.selecting = false;
             } else {
-                tab.buffer.move_cursor(target, event.modifiers.shift);
+                tab.buffer
+                    .move_cursor(prefix_chars + character, event.modifiers.shift);
                 self.editor.selecting = true;
             }
-        }
-        self.language.hover_anchor = Some(HoverAnchor {
-            line,
-            local_x: f32::from(event.position.x) - editor_left_inset(sidebar_open),
-        });
+        };
         if event.modifiers.control || event.modifiers.platform {
+            self.clear_hover(cx);
             self.go_to_definition(cx);
             return;
         }
         self.cancel_lsp_request(LspRequestKind::Completion);
-        self.request_hover(cx);
         self.request_blame(line, cx);
     }
 
@@ -621,33 +489,46 @@ impl RustIde {
         tab_index: usize,
         line: usize,
         event: &MouseMoveEvent,
+        pointer: &EditorLinePointer,
         cx: &mut Context<Self>,
-    ) {
-        let mut hover = None;
+    ) -> bool {
+        let relative_x = f32::from(event.position.x) - pointer.code_text_origin_x;
+        let visible_chars = pointer.line_char_count;
+        let character = if relative_x <= 0.0 {
+            0
+        } else {
+            (relative_x / pointer.char_advance.max(1.0)).floor() as usize
+        };
         let selecting = self.editor.selecting;
-        if let Some(tab) = self.workspace.tabs.get_mut(tab_index) {
-            let line_index = line.min(tab.buffer.line_count().saturating_sub(1));
-            let line_text = tab.buffer.line(line_index).unwrap_or_default();
-            let relative_x = ((event.position.x - px(320.)) / px(8.)).max(0.) as usize;
-            let character = relative_x.min(line_text.chars().count());
-            if selecting {
+        if selecting {
+            if let Some(tab) = self.workspace.tabs.get_mut(tab_index) {
+                let line_index = line.min(tab.buffer.line_count().saturating_sub(1));
                 let prefix_chars = tab.buffer.text().line_to_char(line_index);
-                tab.buffer.move_cursor(prefix_chars + character, true);
-            } else {
-                let hover_column = line_text
-                    .chars()
-                    .take(character)
-                    .map(char::len_utf16)
-                    .sum::<usize>() as u32;
-                hover = Some((tab.path.clone(), line_index as u32, hover_column));
+                tab.buffer
+                    .move_cursor(prefix_chars + character.min(visible_chars), true);
             }
+            self.clear_hover(cx);
+            return false;
         }
-        if let Some((path, line, character)) = hover {
+
+        if relative_x >= 0.0
+            && character < visible_chars
+            && let Some(hover_character) = hover_character_at(pointer.line_text.as_ref(), character)
+            && let Some(path) = self
+                .workspace
+                .tabs
+                .get(tab_index)
+                .map(|tab| tab.path.clone())
+        {
             self.language.hover_anchor = Some(HoverAnchor {
-                line: line as usize,
+                line,
                 local_x: f32::from(event.position.x) - editor_left_inset(self.ui.sidebar_open),
             });
-            self.schedule_hover_at(path, line, character, cx);
+            self.schedule_hover_at(path, line as u32, hover_character, cx);
+            true
+        } else {
+            self.clear_hover(cx);
+            false
         }
     }
 
@@ -659,4 +540,15 @@ impl RustIde {
     ) {
         self.editor.selecting = false;
     }
+}
+
+fn hover_character_at(line_text: &str, character: usize) -> Option<u32> {
+    let mut utf16 = 0usize;
+    for (index, value) in line_text.chars().enumerate() {
+        if index == character {
+            return (value == '_' || value.is_alphanumeric()).then_some(utf16 as u32);
+        }
+        utf16 += value.len_utf16();
+    }
+    None
 }

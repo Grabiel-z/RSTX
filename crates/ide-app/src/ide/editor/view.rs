@@ -5,6 +5,7 @@ pub(crate) fn editor_area(
     window: &mut Window,
     cx: &mut Context<RustIde>,
 ) -> impl IntoElement {
+    let theme = ide_theme::from_name(&ide.preferences.theme);
     let mut area = div()
         .relative()
         .flex_1()
@@ -12,7 +13,7 @@ pub(crate) fn editor_area(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(rgb(0x282c34))
+        .bg(rgb(theme.background))
         .track_focus(&ide.focus_handle)
         .on_mouse_down(
             MouseButton::Left,
@@ -65,7 +66,7 @@ pub(crate) fn editor_area(
         let scroll = ide.editor.editor_scroll.clone();
         area = area.child(editor_pane(ide, window, tab, scroll, false, true, cx));
     }
-    area.child(hover_popup(ide, window))
+    area.child(hover_popup(ide, window, cx))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -78,6 +79,16 @@ pub(crate) fn editor_pane(
     focused: bool,
     cx: &mut Context<RustIde>,
 ) -> gpui::AnyElement {
+    let theme = ide_theme::from_name(&ide.preferences.theme);
+    let viewport_width = f32::from(window.viewport_size().width);
+    let editor_inset = editor_left_inset(ide.ui.sidebar_open);
+    let split_pane_offset = if ide.editor.split_view && pane_right {
+        ((viewport_width - editor_inset - 1.0).max(0.0) / 2.0) + 1.0
+    } else {
+        0.0
+    };
+    // One pane border plus fold, breakpoint, git and line-number gutters.
+    let code_text_origin_x = editor_inset + split_pane_offset + 71.0;
     let mut area = div()
         .relative()
         .flex_1()
@@ -85,12 +96,12 @@ pub(crate) fn editor_pane(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(rgb(0x282c34))
+        .bg(rgb(theme.background))
         .border_1()
         .border_color(if focused && ide.editor.split_view {
-            rgb(0x4b5263)
+            rgb(theme.accent)
         } else {
-            rgb(0x282c34)
+            rgb(theme.background)
         })
         .track_focus(&ide.focus_handle)
         .on_mouse_down(
@@ -108,7 +119,7 @@ pub(crate) fn editor_pane(
         .h(px(1.))
         .flex()
         .overflow_hidden()
-        .bg(rgb(0x21252b))
+        .bg(rgb(theme.panel))
         .border_b_1()
         .border_color(rgb(0x181a1f));
     area = area.child(tab_bar);
@@ -317,7 +328,7 @@ pub(crate) fn editor_pane(
                         color,
                     ));
                 }
-                let theme = ide_theme::one_dark_pro();
+                let theme = ide_theme::from_name(&ide.preferences.theme);
                 let mut annotation_hasher = DefaultHasher::new();
                 diagnostics.len().hash(&mut annotation_hasher);
                 for (line, message, color) in &diagnostics {
@@ -481,6 +492,13 @@ pub(crate) fn editor_pane(
                     } else {
                         " "
                     };
+                    let line_pointer = EditorLinePointer {
+                        code_text_origin_x,
+                        char_advance: f32::from(char_advance).max(1.0),
+                        line_char_count: prepared.source_text.chars().count(),
+                        line_text: prepared.source_text.clone(),
+                    };
+                    let mouse_pointer = line_pointer.clone();
                     let row = div()
                         .id(line_index)
                         .h(px(line_height))
@@ -501,11 +519,13 @@ pub(crate) fn editor_pane(
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |ide, event, _, cx| {
-                                ide.click_line(tab_index, line_index, event, cx)
+                                ide.click_line(tab_index, line_index, event, &line_pointer, cx)
                             }),
                         )
                         .on_mouse_move(cx.listener(move |ide, event, _, cx| {
-                            ide.drag_line(tab_index, line_index, event, cx)
+                            if ide.drag_line(tab_index, line_index, event, &mouse_pointer, cx) {
+                                cx.stop_propagation();
+                            }
                         }))
                         .on_mouse_up(MouseButton::Left, cx.listener(RustIde::end_selection))
                         .on_mouse_up_out(MouseButton::Left, cx.listener(RustIde::end_selection))
@@ -604,7 +624,7 @@ pub(crate) fn editor_pane(
                 .child(ide.preferences.i18n.t("editor.open_hint").to_owned()),
         );
     }
-    area = area.child(hover_popup(ide, window));
+    area = area.child(hover_popup(ide, window, cx));
     area.into_any_element()
 }
 
@@ -656,40 +676,69 @@ pub(crate) fn minimap(
         * editor_height)
         .clamp(10.0, editor_height - viewport_top.max(0.0))
         .max(10.0);
-    let mut samples = Vec::with_capacity(row_count);
-    let mut max_chars = 1usize;
-    for row in 0..row_count {
-        let line_index = if row_count >= total_lines {
-            row
-        } else {
-            row * total_lines / row_count
-        };
-        let line = tab.buffer.line(line_index).unwrap_or_default();
-        let content = line.trim_end_matches(['\r', '\n']);
-        let trimmed = content.trim_start();
-        let indent = content
-            .chars()
-            .count()
-            .saturating_sub(trimmed.chars().count());
-        let visible_chars = trimmed.chars().count();
-        max_chars = max_chars.max(visible_chars);
-        let color = if trimmed.starts_with("//") {
-            0x5c6370
-        } else if trimmed.starts_with("fn ")
-            || trimmed.starts_with("pub fn ")
-            || trimmed.starts_with("impl ")
-            || trimmed.starts_with("struct ")
-            || trimmed.starts_with("enum ")
-            || trimmed.starts_with("trait ")
-        {
-            0x61afef
-        } else if trimmed.starts_with("use ") || trimmed.starts_with("mod ") {
-            0xc678dd
-        } else {
-            0x7f8793
-        };
-        samples.push((line_index, indent, visible_chars, color));
-    }
+    let theme = ide_theme::from_name(&ide.preferences.theme);
+    let theme_key = theme_fingerprint(&theme);
+    let cached = tab
+        .minimap_cache
+        .borrow()
+        .as_ref()
+        .filter(|cache| {
+            cache.revision == tab.revision
+                && cache.row_count == row_count
+                && cache.theme == theme_key
+        })
+        .cloned();
+    let (samples, max_chars) = if let Some(cache) = cached {
+        (cache.samples, cache.max_chars)
+    } else {
+        let mut samples = Vec::with_capacity(row_count);
+        let mut max_chars = 1usize;
+        for row in 0..row_count {
+            let line_index = if row_count >= total_lines {
+                row
+            } else {
+                row * total_lines / row_count
+            };
+            let line = tab.buffer.line(line_index).unwrap_or_default();
+            let content = line.trim_end_matches(['\r', '\n']);
+            let trimmed = content.trim_start();
+            let indent = content
+                .chars()
+                .count()
+                .saturating_sub(trimmed.chars().count());
+            let visible_chars = trimmed.chars().count();
+            max_chars = max_chars.max(visible_chars);
+            let color = if trimmed.starts_with("//") {
+                theme.comment
+            } else if trimmed.starts_with("fn ")
+                || trimmed.starts_with("pub fn ")
+                || trimmed.starts_with("impl ")
+                || trimmed.starts_with("struct ")
+                || trimmed.starts_with("enum ")
+                || trimmed.starts_with("trait ")
+            {
+                theme.function
+            } else if trimmed.starts_with("use ") || trimmed.starts_with("mod ") {
+                theme.keyword
+            } else {
+                theme.foreground
+            };
+            samples.push(MinimapSample {
+                line: line_index,
+                indent,
+                visible_chars,
+                color,
+            });
+        }
+        *tab.minimap_cache.borrow_mut() = Some(MinimapCache {
+            revision: tab.revision,
+            row_count,
+            theme: theme_key,
+            max_chars,
+            samples: samples.clone(),
+        });
+        (samples, max_chars)
+    };
     let max_chars = max_chars.clamp(1, 120) as f32;
     let mut panel = div()
         .id("editor-minimap")
@@ -700,13 +749,14 @@ pub(crate) fn minimap(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(rgb(0x21252b))
+        .bg(rgb(theme.panel))
         .border_l_1()
-        .border_color(rgb(0x181a1f));
-    for (line_index, indent, visible_chars, color) in samples {
-        let indent_px = (indent as f32 * 1.0).min(28.0);
-        let width = ((visible_chars as f32 / max_chars) * (78.0 - indent_px)).clamp(2.0, 78.0);
-        let map_line = line_index;
+        .border_color(rgb(theme.background));
+    for sample in samples {
+        let indent_px = (sample.indent as f32 * 1.0).min(28.0);
+        let width =
+            ((sample.visible_chars as f32 / max_chars) * (78.0 - indent_px)).clamp(2.0, 78.0);
+        let map_line = sample.line;
         panel = panel.child(
             div()
                 .w_full()
@@ -732,7 +782,7 @@ pub(crate) fn minimap(
                         .ml(px(2.0 + indent_px))
                         .w(px(width))
                         .h(px(2.))
-                        .bg(rgb(color)),
+                        .bg(rgb(sample.color)),
                 ),
         );
     }
@@ -915,6 +965,7 @@ pub(crate) fn build_prepared_line(
     }
     CachedLine {
         text: SharedString::from(text),
+        source_text: SharedString::from(line),
         runs,
         line_start,
         line_end,

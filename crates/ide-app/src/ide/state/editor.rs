@@ -23,6 +23,7 @@ pub(crate) struct LineCacheKey {
 #[derive(Clone)]
 pub(crate) struct CachedLine {
     pub(crate) text: SharedString,
+    pub(crate) source_text: SharedString,
     pub(crate) runs: Vec<TextRun>,
     pub(crate) line_start: usize,
     pub(crate) line_end: usize,
@@ -68,6 +69,23 @@ impl LineCache {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct MinimapSample {
+    pub(crate) line: usize,
+    pub(crate) indent: usize,
+    pub(crate) visible_chars: usize,
+    pub(crate) color: u32,
+}
+
+#[derive(Clone)]
+pub(crate) struct MinimapCache {
+    pub(crate) revision: u64,
+    pub(crate) row_count: usize,
+    pub(crate) theme: u64,
+    pub(crate) max_chars: usize,
+    pub(crate) samples: Vec<MinimapSample>,
+}
+
 pub(crate) struct OpenDocument {
     pub(crate) path: PathBuf,
     pub(crate) buffer: EditorBuffer,
@@ -85,6 +103,8 @@ pub(crate) struct OpenDocument {
     pub(crate) folded_lines: HashSet<usize>,
     pub(crate) semantic_revision: u64,
     pub(crate) semantic_spans: Vec<SyntaxSpan>,
+    pub(crate) scroll_line: usize,
+    pub(crate) minimap_cache: RefCell<Option<MinimapCache>>,
 }
 
 impl OpenDocument {
@@ -116,6 +136,8 @@ impl OpenDocument {
             folded_lines: HashSet::new(),
             semantic_revision: 0,
             semantic_spans: Vec::new(),
+            scroll_line: 0,
+            minimap_cache: RefCell::new(None),
         }
     }
 

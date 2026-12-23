@@ -6,6 +6,77 @@ mod explorer;
 pub(crate) use explorer::*;
 
 impl RustIde {
+    fn scroll_line_at(&self, handle: &UniformListScrollHandle) -> usize {
+        let line_height = (self.preferences.font_size * 1.7).round().max(1.0);
+        ((-f32::from(handle.0.borrow().base_handle.offset().y)) / line_height).max(0.0) as usize
+    }
+
+    pub(crate) fn capture_document_scrolls(&mut self) {
+        let active_handle = if self.editor.split_view && self.editor.split_active {
+            &self.editor.split_scroll
+        } else {
+            &self.editor.editor_scroll
+        };
+        let active_line = self.scroll_line_at(active_handle);
+        if let Some(index) = self.editor.active
+            && let Some(tab) = self.workspace.tabs.get_mut(index)
+        {
+            tab.scroll_line = active_line;
+        }
+        if self.editor.split_view {
+            let split_handle = if self.editor.split_active {
+                &self.editor.editor_scroll
+            } else {
+                &self.editor.split_scroll
+            };
+            let split_line = self.scroll_line_at(split_handle);
+            if let Some(index) = self.editor.split_tab
+                && let Some(tab) = self.workspace.tabs.get_mut(index)
+            {
+                tab.scroll_line = split_line;
+            }
+        }
+    }
+
+    pub(crate) fn restore_document_scrolls(&self) {
+        if let Some(index) = self.editor.active
+            && let Some(tab) = self.workspace.tabs.get(index)
+        {
+            let handle = if self.editor.split_view && self.editor.split_active {
+                &self.editor.split_scroll
+            } else {
+                &self.editor.editor_scroll
+            };
+            handle.scroll_to_item_strict(tab.scroll_line, ScrollStrategy::Top);
+        }
+        if self.editor.split_view
+            && let Some(index) = self.editor.split_tab
+            && let Some(tab) = self.workspace.tabs.get(index)
+        {
+            let handle = if self.editor.split_active {
+                &self.editor.editor_scroll
+            } else {
+                &self.editor.split_scroll
+            };
+            handle.scroll_to_item_strict(tab.scroll_line, ScrollStrategy::Top);
+        }
+    }
+
+    pub(crate) fn activate_document_tab(&mut self, index: usize) {
+        if index >= self.workspace.tabs.len() {
+            return;
+        }
+        self.capture_document_scrolls();
+        if self.editor.active != Some(index)
+            && self.editor.split_view
+            && (self.editor.split_active || self.editor.split_tab == Some(index))
+        {
+            self.editor.split_tab = self.editor.active;
+        }
+        self.editor.active = Some(index);
+        self.restore_document_scrolls();
+    }
+
     pub(crate) fn choose_modal(&mut self, modal: Modal) {
         self.cancel_search();
         self.ui.modal = Some(modal);
@@ -55,42 +126,67 @@ impl RustIde {
     }
 
     pub(crate) fn session_data(&self) -> SessionData {
-        let line_height = (self.preferences.font_size * 1.7).round().max(1.0);
-        let scroll_line =
-            ((-f32::from(self.editor.editor_scroll.0.borrow().base_handle.offset().y))
-                / line_height)
-                .max(0.0) as usize;
-        let split_scroll_line = ((-f32::from(
-            self.editor.split_scroll.0.borrow().base_handle.offset().y,
-        )) / line_height)
-            .max(0.0) as usize;
+        let active_scroll_line =
+            self.scroll_line_at(if self.editor.split_view && self.editor.split_active {
+                &self.editor.split_scroll
+            } else {
+                &self.editor.editor_scroll
+            });
+        let split_scroll_line = self.scroll_line_at(if self.editor.split_active {
+            &self.editor.editor_scroll
+        } else {
+            &self.editor.split_scroll
+        });
         SessionData {
             tabs: self
                 .workspace
                 .tabs
                 .iter()
-                .map(|tab| SessionTab {
+                .enumerate()
+                .map(|(index, tab)| SessionTab {
                     path: tab.path.clone(),
                     draft: tab.buffer.is_modified().then(|| tab.buffer.to_string()),
                     cursors: tab.buffer.cursor_positions(),
                     primary_cursor: tab.buffer.cursor(),
+                    scroll_line: if self.editor.active == Some(index) {
+                        active_scroll_line
+                    } else if self.editor.split_tab == Some(index) {
+                        split_scroll_line
+                    } else {
+                        tab.scroll_line
+                    },
                 })
                 .collect(),
             active: self.editor.active,
             split_view: self.editor.split_view,
             split_active: self.editor.split_active,
             split_tab: self.editor.split_tab,
-            scroll_line,
+            scroll_line: active_scroll_line,
             split_scroll_line,
         }
     }
 
     pub(crate) fn save_session_now(&self) {
-        let _ = save_session_to(&session_file_path(), &self.session_data());
+        let path = session_file_path_for(&self.workspace.root);
+        let _ = save_session_to(&path, &self.session_data());
     }
 
     pub(crate) fn restore_session(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = load_session_from(&session_file_path()) else {
+        let project_session = session_file_path_for(&self.workspace.root);
+        let session = load_session_from(&project_session).or_else(|| {
+            let marker = session_migration_marker_path();
+            if marker.exists() {
+                return None;
+            }
+            let legacy = load_session_from(&session_file_path())?;
+            let _ = save_session_to(&project_session, &legacy);
+            if let Some(parent) = marker.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(marker, b"migrated\n");
+            Some(legacy)
+        });
+        let Some(session) = session else {
             return;
         };
         for saved in session.tabs {
@@ -140,6 +236,9 @@ impl RustIde {
                 binary,
                 large_file_mode,
             ));
+            if let Some(tab) = self.workspace.tabs.last_mut() {
+                tab.scroll_line = saved.scroll_line;
+            }
         }
         self.editor.active = session
             .active
@@ -150,12 +249,20 @@ impl RustIde {
             .split_tab
             .filter(|index| *index < self.workspace.tabs.len());
         self.editor.split_active = session.split_active && self.editor.split_view;
-        self.editor
-            .editor_scroll
-            .scroll_to_item_strict(session.scroll_line, ScrollStrategy::Top);
-        self.editor
-            .split_scroll
-            .scroll_to_item_strict(session.split_scroll_line, ScrollStrategy::Top);
+        if let Some(index) = self.editor.active
+            && let Some(tab) = self.workspace.tabs.get_mut(index)
+            && tab.scroll_line == 0
+        {
+            tab.scroll_line = session.scroll_line;
+        }
+        if self.editor.split_view
+            && let Some(index) = self.editor.split_tab
+            && let Some(tab) = self.workspace.tabs.get_mut(index)
+            && tab.scroll_line == 0
+        {
+            tab.scroll_line = session.split_scroll_line;
+        }
+        self.restore_document_scrolls();
         let gutter_jobs = self
             .workspace
             .tabs

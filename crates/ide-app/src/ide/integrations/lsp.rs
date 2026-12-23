@@ -1,5 +1,7 @@
 use super::*;
 
+const HOVER_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(450);
+
 impl RustIde {
     pub(crate) fn start_lsp_actor(&mut self, server_path: PathBuf, cx: &mut Context<Self>) {
         let root = self.workspace.root.clone();
@@ -202,10 +204,10 @@ impl RustIde {
                             let _ = reply.send(symbols);
                         }
                         LspCommand::Hover { path, position, request_id, reply } => {
-                            let text = if let Ok(uri) = ide_lsp::file_uri(&path) {
-                                client.hover_with_id(request_id, &uri, position).await.ok().flatten().and_then(|hover| ide_lsp::hover_text(Some(hover)))
+                            let info = if let Ok(uri) = ide_lsp::file_uri(&path) {
+                                client.hover_with_id(request_id, &uri, position).await.ok().flatten().and_then(|hover| ide_lsp::hover_info(Some(hover)))
                             } else { None };
-                            let _ = reply.send(text);
+                            let _ = reply.send(info);
                         }
                         LspCommand::TypeDefinition { path, position, reply } => {
                             let targets = if let Ok(uri) = ide_lsp::file_uri(&path) {
@@ -817,58 +819,61 @@ impl RustIde {
         cx.notify();
     }
 
-    pub(crate) fn request_hover(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_document() else {
-            return;
-        };
-        if !tab.lsp_enabled() {
-            return;
-        }
-        let path = tab.path.clone();
-        let position = cursor_lsp_position(&tab.buffer);
-        self.request_hover_at(path, position.line, position.character, cx);
+    pub(crate) fn set_hover_text(&mut self, text: Option<String>) {
+        self.set_hover_info(text.map(|text| ide_lsp::HoverInfo {
+            text,
+            format: ide_lsp::HoverFormat::Markdown,
+            range: None,
+        }));
     }
 
-    pub(crate) fn set_hover_text(&mut self, text: Option<String>) {
+    pub(crate) fn set_hover_info(&mut self, info: Option<ide_lsp::HoverInfo>) {
         self.language.hover_blocks.clear();
-        if let Some(text) = &text {
-            let translated = self.preferences.i18n.translate_hover(text);
-            self.language.hover_blocks = parse_hover_markdown(&translated);
+        self.language.hover_format = info
+            .as_ref()
+            .map_or(ide_lsp::HoverFormat::Markdown, |info| info.format);
+        self.language.hover_range = info.as_ref().and_then(|info| info.range);
+        if let Some(info) = &info {
+            let translated = self.preferences.i18n.translate_hover(&info.text);
+            self.language.hover_blocks = match info.format {
+                ide_lsp::HoverFormat::Markdown => parse_hover_markdown(&translated),
+                ide_lsp::HoverFormat::PlainText => vec![HoverBlock::Paragraph(translated)],
+            };
         }
-        self.language.hover_text = text;
+        self.language.hover_text = info.map(|info| info.text);
     }
 
     pub(crate) fn refresh_hover_translation(&mut self) {
         if self.language.hover_text.is_some() {
-            let text = self.language.hover_text.clone();
-            self.set_hover_text(text);
+            let info = self
+                .language
+                .hover_text
+                .clone()
+                .map(|text| ide_lsp::HoverInfo {
+                    text,
+                    format: self.language.hover_format,
+                    range: self.language.hover_range,
+                });
+            self.set_hover_info(info);
         }
     }
 
-    pub(crate) fn request_hover_at(
-        &mut self,
-        path: PathBuf,
-        line: u32,
-        character: u32,
-        cx: &mut Context<Self>,
-    ) {
-        if self
-            .workspace
-            .tabs
-            .iter()
-            .any(|tab| tab.path == path && !tab.lsp_enabled())
+    pub(crate) fn clear_hover(&mut self, cx: &mut Context<Self>) {
+        let had_hover = self.language.hover_text.is_some();
+        if self.language.hover_text.is_none()
+            && self.language.last_hover_position.is_none()
+            && self.language.hover_request_id.is_none()
         {
             return;
         }
-        if self.language.last_hover_position.as_ref() == Some(&(path.clone(), line, character)) {
-            return;
-        }
         self.cancel_lsp_request(LspRequestKind::Hover);
-        self.language.last_hover_position = Some((path.clone(), line, character));
         self.language.hover_generation = self.language.hover_generation.wrapping_add(1);
-        let generation = self.language.hover_generation;
+        self.language.last_hover_position = None;
+        self.language.hover_anchor = None;
         self.set_hover_text(None);
-        self.send_hover_request(path, line, character, generation, cx);
+        if had_hover {
+            cx.notify();
+        }
     }
 
     pub(crate) fn schedule_hover_at(
@@ -900,9 +905,7 @@ impl RustIde {
         }
         let (path, line, character) = position;
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(150))
-                .await;
+            cx.background_executor().timer(HOVER_DEBOUNCE).await;
             this.update(cx, |ide, cx| {
                 if ide.language.hover_generation == generation
                     && matches!(
@@ -956,7 +959,7 @@ impl RustIde {
                 this.update(cx, |ide, cx| {
                     if ide.language.hover_generation == generation {
                         ide.language.hover_request_id = None;
-                        ide.set_hover_text(text);
+                        ide.set_hover_info(text);
                         cx.notify();
                     }
                 })
@@ -1148,6 +1151,7 @@ impl RustIde {
                 }
                 ide_lsp::WorkspaceResourceUpdate::Deleted(uri) => {
                     if let Some(deleted) = ide_lsp::uri_path(&uri) {
+                        self.capture_document_scrolls();
                         self.workspace
                             .entries
                             .retain(|entry| !entry.path.starts_with(&deleted));
@@ -1170,6 +1174,14 @@ impl RustIde {
                                 self.workspace.tabs.iter().position(|tab| tab.path == path)
                             })
                             .or_else(|| (!self.workspace.tabs.is_empty()).then_some(0));
+                        if self.editor.split_view {
+                            self.editor.split_tab = self
+                                .editor
+                                .split_tab
+                                .filter(|index| *index < self.workspace.tabs.len())
+                                .or(self.editor.active);
+                        }
+                        self.restore_document_scrolls();
                     }
                 }
             }

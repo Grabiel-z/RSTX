@@ -219,18 +219,55 @@ pub fn inlay_hint_text(hint: &lsp_types::InlayHint) -> String {
     }
 }
 
-pub fn hover_text(hover: Option<Hover>) -> Option<String> {
+/// Carries the language server's hover text together with its declared format and range.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HoverInfo {
+    /// Original contents returned by the language server.
+    pub text: String,
+    /// Format declared by the server or implied by `MarkedString`.
+    pub format: HoverFormat,
+    /// Optional symbol range returned by the server.
+    pub range: Option<Range>,
+}
+
+/// The format declared by the language server for hover contents.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum HoverFormat {
+    #[default]
+    Markdown,
+    PlainText,
+}
+
+pub fn hover_info(hover: Option<Hover>) -> Option<HoverInfo> {
     let hover = hover?;
-    let text = match hover.contents {
-        lsp_types::HoverContents::Markup(markup) => markup.value,
-        lsp_types::HoverContents::Scalar(marked) => marked_string(marked),
-        lsp_types::HoverContents::Array(marked) => marked
-            .into_iter()
-            .map(marked_string)
-            .collect::<Vec<_>>()
-            .join("\n\n"),
+    let range = hover.range;
+    let (text, format) = match hover.contents {
+        lsp_types::HoverContents::Markup(markup) => (
+            markup.value,
+            match markup.kind {
+                lsp_types::MarkupKind::Markdown => HoverFormat::Markdown,
+                lsp_types::MarkupKind::PlainText => HoverFormat::PlainText,
+            },
+        ),
+        lsp_types::HoverContents::Scalar(marked) => (marked_string(marked), HoverFormat::Markdown),
+        lsp_types::HoverContents::Array(marked) => (
+            marked
+                .into_iter()
+                .map(marked_string)
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            HoverFormat::Markdown,
+        ),
     };
-    (!text.is_empty()).then_some(text)
+    (!text.is_empty()).then_some(HoverInfo {
+        text,
+        format,
+        range,
+    })
+}
+
+pub fn hover_text(hover: Option<Hover>) -> Option<String> {
+    hover_info(hover).map(|info| info.text)
 }
 
 pub(crate) fn marked_string(marked: lsp_types::MarkedString) -> String {
