@@ -6,6 +6,8 @@
 
 RSTX es un IDE nativo, ligero y especializado exclusivamente en el desarrollo con Rust. Repositorio oficial: <https://github.com/RSTX-Project/RSTX>. Su propósito es ofrecer un entorno enfocado en Rust, sin funcionalidades genéricas, extensiones innecesarias ni soporte para múltiples lenguajes.
 
+El desarrollo de RSTX cuenta con ayuda de herramientas de inteligencia artificial para analizar, diseñar, implementar y documentar el IDE.
+
 No es un editor de código multipropósito ni busca convertirse en un clon de VS Code o RustRover. La prioridad es simplicidad, rendimiento, integración y mantenibilidad.
 
 ## Estado del proyecto
