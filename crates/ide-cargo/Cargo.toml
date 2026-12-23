@@ -5,5 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+serde.workspace = true
 serde_json.workspace = true
-tokio = { version = "1.55.0", features = ["process", "io-util", "rt-multi-thread", "macros", "sync"] }
+tokio = { version = "1.55.0", features = ["process", "io-util", "rt-multi-thread", "macros", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -155,6 +155,45 @@ impl RustIde {
                 self.run_cargo(CargoAction::Check, cx);
             }
             IdeCommand::CargoClippy => self.run_cargo(CargoAction::Clippy, cx),
+            IdeCommand::CargoCenter => {
+                self.ui.panel_open = true;
+                self.ui.panel_tab = PanelTab::CargoCenter;
+                self.ui.panel_input = None;
+                if self.cargo_center.metadata_status == MetadataStatus::Failed {
+                    self.reload_cargo_center(cx);
+                }
+            }
+            IdeCommand::CargoBuild => {
+                self.ui.panel_open = true;
+                self.ui.panel_tab = PanelTab::CargoCenter;
+                self.start_cargo_operation(ide_cargo::CargoOperation::Build, cx);
+            }
+            IdeCommand::CargoBuildRelease => {
+                self.ui.panel_open = true;
+                self.ui.panel_tab = PanelTab::CargoCenter;
+                self.start_cargo_operation(ide_cargo::CargoOperation::BuildRelease, cx);
+            }
+            IdeCommand::CargoCancel => self.cancel_cargo_operation(cx),
+            IdeCommand::TestExplorer => self.open_test_explorer(false, cx),
+            IdeCommand::TestRunAll => {
+                self.ui.panel_open = true;
+                self.ui.panel_tab = PanelTab::TestExplorer;
+                if self.tests.discovery.status == TestDiscoveryStatus::Ready {
+                    self.run_all_tests(cx);
+                } else {
+                    self.tests.pending_run_all = true;
+                    self.open_test_explorer(false, cx);
+                }
+            }
+            IdeCommand::TestRunFailed => {
+                self.ui.panel_open = true;
+                self.ui.panel_tab = PanelTab::TestExplorer;
+                if self.tests.discovery.status == TestDiscoveryStatus::Ready {
+                    self.rerun_failed_tests(cx);
+                } else {
+                    self.open_test_explorer(false, cx);
+                }
+            }
             IdeCommand::DebugStart => self.start_debug(cx),
             IdeCommand::DebugContinue => self.run_debug_step(DebugButton::Continue, cx),
             IdeCommand::DebugStepOver => self.run_debug_step(DebugButton::Next, cx),

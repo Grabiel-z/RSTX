@@ -223,6 +223,65 @@ fn source_bin_paths_select_the_matching_cargo_target() {
 }
 
 #[test]
+fn program_arguments_split_without_shell_expansion() {
+    assert_eq!(
+        split_program_arguments("--port 8080 --host localhost"),
+        vec!["--port", "8080", "--host", "localhost"]
+    );
+    assert_eq!(
+        split_program_arguments("--name \"hello world\" 'two words'"),
+        vec!["--name", "hello world", "two words"]
+    );
+    assert_eq!(split_program_arguments("   "), Vec::<String>::new());
+    assert_eq!(
+        split_program_arguments("$(rm -rf /) ; echo hi"),
+        vec!["$(rm", "-rf", "/)", ";", "echo", "hi"]
+    );
+}
+
+#[test]
+fn cargo_center_and_test_explorer_commands_are_in_the_palette_and_menus() {
+    let commands = [
+        (
+            IdeCommand::CargoCenter,
+            "Cargo: Open Cargo Center",
+            "cargo.center",
+        ),
+        (IdeCommand::CargoBuild, "Cargo: Build", "cargo.build"),
+        (
+            IdeCommand::CargoBuildRelease,
+            "Cargo: Build Release",
+            "cargo.build_release",
+        ),
+        (
+            IdeCommand::CargoCancel,
+            "Cargo: Cancel Operation",
+            "cargo.cancel",
+        ),
+        (
+            IdeCommand::TestExplorer,
+            "Tests: Open Test Explorer",
+            "tests.open",
+        ),
+        (IdeCommand::TestRunAll, "Tests: Run All", "tests.run_all"),
+        (
+            IdeCommand::TestRunFailed,
+            "Tests: Rerun Failed",
+            "tests.rerun_failed",
+        ),
+    ];
+    for (command, label, action_id) in commands {
+        assert_eq!(command.palette_label(), Some(label));
+        assert_eq!(command.action_id(), action_id);
+        assert_eq!(IdeCommand::from_palette_label(label), Some(command));
+        assert_eq!(IdeCommand::from_action_id(action_id), Some(command));
+        assert!(COMMANDS.contains(&label));
+        assert!(IdeCommand::PALETTE.contains(&command));
+        assert!(IdeCommand::ALL.contains(&command));
+    }
+}
+
+#[test]
 fn workspace_text_edits_apply_in_utf16_coordinates() {
     let source = "a🦀b\nold\n";
     let edits = vec![

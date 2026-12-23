@@ -9,6 +9,7 @@ impl RustIde {
     pub(crate) fn choose_modal(&mut self, modal: Modal) {
         self.cancel_search();
         self.ui.modal = Some(modal);
+        self.ui.panel_input = None;
         self.ui.query.clear();
         self.workspace.search_results.clear();
         self.ui.command_index = 0;

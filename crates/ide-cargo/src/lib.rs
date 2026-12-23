@@ -6,6 +6,14 @@ use tokio::{
     process::Command,
 };
 
+mod command;
+mod metadata;
+mod test_runner;
+
+pub use command::*;
+pub use metadata::*;
+pub use test_runner::*;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CargoAction {
     Run,
@@ -87,10 +95,15 @@ async fn run_arguments(
     workspace: &Path,
     mut on_event: impl FnMut(CargoEvent) + Send,
 ) -> std::io::Result<ExitStatus> {
+    let parse_json = arguments
+        .iter()
+        .any(|argument| argument == "--message-format=json");
     let mut command = Command::new("cargo");
     command
         .args(&arguments)
         .current_dir(workspace)
+        .env("CARGO_TERM_COLOR", "never")
+        .kill_on_drop(true)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = command.spawn()?;
@@ -107,9 +120,12 @@ async fn run_arguments(
     let stdout_reader = tokio::spawn(async move {
         let mut reader = BufReader::new(stdout).lines();
         while let Some(line) = reader.next_line().await? {
-            let event = if arguments.first().is_some_and(|arg| arg == "check") {
-                parse_diagnostic(&line)
-                    .map_or_else(|| CargoEvent::Stdout(line.clone()), CargoEvent::Diagnostic)
+            let event = if parse_json {
+                match classify_stdout_line(&line) {
+                    StdoutLine::Diagnostic(diagnostic) => CargoEvent::Diagnostic(diagnostic),
+                    StdoutLine::JsonMetadata => continue,
+                    StdoutLine::Text => CargoEvent::Stdout(line),
+                }
             } else {
                 CargoEvent::Stdout(line)
             };

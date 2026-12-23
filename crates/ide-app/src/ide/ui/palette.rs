@@ -1,6 +1,6 @@
 use super::*;
 
-fn display_location_path(path: &std::path::Path, root: &std::path::Path) -> String {
+pub(crate) fn display_location_path(path: &std::path::Path, root: &std::path::Path) -> String {
     if let Ok(relative) = path.strip_prefix(root) {
         return relative.display().to_string();
     }

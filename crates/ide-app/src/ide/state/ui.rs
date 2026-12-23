@@ -101,6 +101,14 @@ pub(crate) enum PanelTab {
     Problems,
     Debug,
     Terminal,
+    CargoCenter,
+    TestExplorer,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PanelInput {
+    CargoArgs,
+    TestFilter,
 }
 
 /// UI-only state: modals, menus, panels, layout flags and status message.
@@ -118,6 +126,7 @@ pub(crate) struct UiState {
     pub(crate) status_bar_open: bool,
     pub(crate) panel_open: bool,
     pub(crate) panel_tab: PanelTab,
+    pub(crate) panel_input: Option<PanelInput>,
     pub(crate) status: String,
 }
 
@@ -137,6 +146,7 @@ impl Default for UiState {
             status_bar_open: true,
             panel_open: false,
             panel_tab: PanelTab::Output,
+            panel_input: None,
             status: "Loading workspace…".to_owned(),
         }
     }

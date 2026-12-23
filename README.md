@@ -14,6 +14,7 @@
 - [Gestión de estado](#gestión-de-estado)
 - [Integración LSP y DAP](#integración-lsp-y-dap)
 - [Rust Intelligence (Fase 1)](#rust-intelligence-fase-1)
+- [Cargo Center y Test Explorer (Fase 2)](#cargo-center-y-test-explorer-fase-2)
 - [Aplicación transaccional de WorkspaceEdit](#aplicación-transaccional-de-workspaceedit)
 - [Terminal PTY y emulador VT](#terminal-pty-y-emulador-vt)
 - [Configuración y persistencia](#configuración-y-persistencia)
@@ -52,7 +53,7 @@ rstx (ide-app)
   └─ ide-toolchain  descarga y verificación de rust-analyzer y CodeLLDB
 ```
 
-El estado de la aplicación vive en `RustIde` (`ide-app`) y se agrupa por dominios en `ide/state/`: `workspace` (`WorkspaceState`), `editor` (`EditorState`), `language` (`LanguageState`), `build` (`BuildState`), `debugger` (`DebuggerState`), `terminal` (`TerminalState`), `git` (`GitState`), `ui` (`UiState`) y `preferences` (`PreferencesState`). Los motores devuelven datos y resultados; la capa `ide/` coordina la interfaz y las tareas asíncronas.
+El estado de la aplicación vive en `RustIde` (`ide-app`) y se agrupa por dominios en `ide/state/`: `workspace` (`WorkspaceState`), `editor` (`EditorState`), `language` (`LanguageState`), `build` (`BuildState`), `cargo_center` (`CargoCenterState`), `test_explorer` (`TestExplorerState`), `debugger` (`DebuggerState`), `terminal` (`TerminalState`), `git` (`GitState`), `ui` (`UiState`) y `preferences` (`PreferencesState`). Los motores devuelven datos y resultados; la capa `ide/` coordina la interfaz y las tareas asíncronas.
 
 ## Responsabilidades de los crates
 
@@ -62,7 +63,7 @@ El estado de la aplicación vive en `RustIde` (`ide-app`) y se agrupa por domini
 | `ide-editor` | Búfer Ropey, edición multi-cursor, auto-pares, selección, deshacer/rehacer, archivos binarios y Modo Archivo Grande, sintaxis Tree-sitter para Rust y TOML, folding y detección de archivos. |
 | `ide-lsp` | Transporte JSON-RPC por stdio, cliente LSP, conversión de posiciones UTF-16, diagnósticos, completado con Auto Import, hover, definición/referencias, typeDefinition, implementation, workspace/symbol, call hierarchy, macro expansion, semantic tokens, correcciones rápidas, rename y aplicación transaccional de `WorkspaceEdit`. |
 | `ide-dap` | Protocolo DAP, framing de mensajes, peticiones de depuración y adaptador de prueba. |
-| `ide-cargo` | Ejecución de Cargo (ejecutar, probar, verificar, clippy, check), argumentos, parseo de diagnósticos y selección de binarios. |
+| `ide-cargo` | Metadatos reales del workspace (`cargo metadata --format-version 1 --no-deps`), modelos de paquetes/targets, construcción segura de argumentos (`build`, `build --release`, `run`, `check`, `test`, `clippy`, `fmt`), ejecución cancelable con árbol de procesos, descubrimiento de pruebas (`cargo test -- --list` por target y doctests), parseo de resultados de libtest, diagnósticos y selección de binarios. |
 | `ide-git` | Parseo de estado, diffs y hunks para Git Gutter y atribución de líneas (blame). |
 | `ide-theme` | Tema oscuro, paleta y recursos SVG de iconos embebidos. |
 | `ide-i18n` | Catálogos de textos `es`/`en` con las mismas claves. |
@@ -82,15 +83,16 @@ El estado de la aplicación vive en `RustIde` (`ide-app`) y se agrupa por domini
 │   │           ├── config/{mod,persistence}.rs
 │   │           ├── editor/{mod,input,view,overlays,folding}.rs
 │   │           ├── integrations/{mod,lsp,explain,debug,cargo,git}.rs
-│   │           ├── state/{mod,build,debugger,editor,git,language,preferences,terminal,ui,workspace}.rs
+│   │           ├── state/{mod,build,cargo_center,debugger,editor,git,language,preferences,terminal,test_explorer,ui,workspace}.rs
 │   │           ├── terminal/{mod,session,emulator}.rs
-│   │           ├── ui/{mod,layout,menu,palette,panels,status_bar}.rs
+│   │           ├── ui/{mod,cargo_center,layout,menu,palette,panels,status_bar,test_explorer}.rs
 │   │           ├── workspace/{mod,documents,explorer}.rs
 │   │           ├── workspace_edit.rs (envoltorio de aplicación)
 │   │           └── tests.rs
 │   ├── ide-editor/src/ (lib, buffer/{mod,cursor,history}, files/{mod,persistence,inspection}, syntax/{mod,folding}, toml, tests)
 │   ├── ide-lsp/ (src/{lib,client,completion,conversion,diagnostics,protocol,semantic,transport,workspace_edit,tests}, tests/real_rust_analyzer.rs)
-│   ├── ide-dap/, ide-cargo/, ide-git/, ide-theme/, ide-i18n/, ide-toolchain/
+│   ├── ide-cargo/ (src/{lib,metadata,command,test_runner}, tests/real_cargo.rs)
+│   ├── ide-dap/, ide-git/, ide-theme/, ide-i18n/, ide-toolchain/
 ├── packaging/linux/{install.sh,uninstall.sh,rstx.desktop,rstx.svg}
 ├── .github/workflows/{ci.yml,cla.yml}
 ├── CONTRIBUTING.md, CLA.md, LICENSE
@@ -106,8 +108,8 @@ El estado de la aplicación vive en `RustIde` (`ide-app`) y se agrupa por domini
 - `ide/integrations/`: actores y tareas de LSP, DAP, Cargo y Git. Las tareas dejan de enviarse o se cancelan cuando cambia el documento o la consulta.
 - `ide/terminal/`: crea el PTY de forma perezosa, reenvía bytes al emulador VT100 y garantiza el cierre y reaping del proceso hijo.
 - `ide/config/`: valores por defecto, lectura/escritura de `config.toml`, migración desde `settings.json` y recarga en vivo por sondeo de mtime.
-- `ide/state/`: define los dominios de estado (`WorkspaceState`, `EditorState`, `LanguageState`, `BuildState`, `DebuggerState`, `TerminalState`, `GitState`, `UiState` y `PreferencesState`) que `RustIde` reúne.
-- `ide/ui/`: barra de menús integrada en la ventana, modales, Command Palette, Goto Symbol, paneles y barra de estado.
+- `ide/state/`: define los dominios de estado (`WorkspaceState`, `EditorState`, `LanguageState`, `BuildState`, `CargoCenterState`, `TestExplorerState`, `DebuggerState`, `TerminalState`, `GitState`, `UiState` y `PreferencesState`) que `RustIde` reúne.
+- `ide/ui/`: barra de menús integrada en la ventana, modales, Command Palette, Goto Symbol, panel inferior (incluidos Cargo Center y Test Explorer) y barra de estado.
 
 ## Flujo de comandos
 
@@ -174,6 +176,41 @@ Límites y dependencias reales:
 - Workspace Symbols devuelve los resultados que rust-analyzer indexa para la consulta enviada (una consulta vacía devuelve solo módulos/crates; al escribir aparecen funciones, structs, enums, traits, métodos y constantes).
 - El Error Explainer usa `rustc` de la toolchain activa; no necesita red ni IA y no aplica correcciones automáticas.
 - Las cachés nuevas están acotadas: 16 explicaciones, 50 llamadas por consulta, 200 símbolos de workspace y 50 000 tokens semánticos por documento.
+
+## Cargo Center y Test Explorer (Fase 2)
+
+Cargo Center y Test Explorer comparten los metadatos reales de Cargo y un único ejecutor centralizado en `ide/integrations/cargo.rs`. Solo puede haber una operación de Cargo o ejecución de pruebas activa a la vez: si se intenta lanzar otra, RSTX lo informa en la barra de estado sin sobrescribir resultados. Las tareas corren en Tokio fuera del hilo de GPUI y la cancelación mata el grupo de procesos completo (Cargo, `rustc` y el binario de pruebas).
+
+### Cargo Center
+
+- **Abrir:** botón `Cargo` de la barra superior, pestaña `CARGO CENTER` del panel inferior, menú `Tools → Cargo Center` o Command Palette `Cargo: Open Cargo Center`.
+- **Reconocimiento:** ejecuta `cargo metadata --format-version 1 --no-deps` en segundo plano y muestra el workspace, sus paquetes y todos los targets (library, binary, example, integration test, bench) con selección jerárquica. Si el manifiesto falla o no existe, muestra el error sin bloquear la interfaz. El reconocimiento se repite al cambiar de workspace, al refrescar y cuando cambia el `mtime` de los `Cargo.toml` conocidos.
+- **Selección:** clic en `Workspace` para todo el workspace, en un paquete para ese paquete, o en un target concreto (por ejemplo `bin cli`) para aislarlo. El botón `Release` alterna el perfil; acciones como `Build Release` siempre usan release.
+- **Operaciones:** `Build`, `Build Release`, `Run`, `Check`, `Test`, `Clippy` y `Format` (también en Command Palette como `Cargo: Build`, `Cargo: Build Release`, etc.). `Run` solo acepta targets `bin` o `example`; si se selecciona una library o un test, RSTX informa de la selección inválida sin ejecutar nada.
+- **Argumentos:** el campo `Program arguments` acepta argumentos del programa (no de Cargo), con comillas simples o dobles para agrupar palabras. Solo se añaden tras `--` en `cargo run`; nunca se invoca un shell.
+- **Salida:** muestra el comando ejecutado, salida estándar/error en streaming, estado (`Running`, `Completed`, `Failed`, `Cancelled`), código de salida, tiempo transcurrido y diagnósticos clicables que abren el archivo y la línea. La salida se limita a 2 000 líneas. Los botones `Refresh` y `Cancel` están en la cabecera del panel.
+- **Errores de compilación:** se reutilizan los diagnósticos JSON de Cargo y el panel `PROBLEMS` existente; no se duplica el sistema de diagnósticos de rust-analyzer.
+
+### Test Explorer
+
+- **Abrir:** botón `Tests` de la barra superior, pestaña `TEST EXPLORER`, menú `Tools → Test Explorer` o Command Palette `Tests: Open Test Explorer`.
+- **Descubrimiento:** ejecuta `cargo test --no-run -p <paquete>` y después `cargo test --list` por cada target testable del paquete (`--lib`, `--bin`, `--test`, `--example`, `--bench`) y `cargo test --doc -- --list` para doctests. No ejecuta la suite completa para listar pruebas; cada paquete se compila y lista por separado. La lista se guarda en memoria de sesión y no se redescubre cada vez que se abre el panel; `Refresh` fuerza un descubrimiento nuevo.
+- **Organización:** árbol `Paquete → Target → módulos (::) → prueba`. Cada paquete y target tiene un botón `▶` para ejecutar su grupo; las pruebas individuales tienen `▶` para ejecutarse solas. El filtro de texto y los grupos colapsables están en el panel.
+- **Estados:** `Not run`, `Running`, `Passed`, `Failed` e `Ignored`, confirmados solo por eventos reales de libtest. Al iniciar una ejecución se limpian los resultados anteriores y el resumen muestra total, aprobadas, fallidas, ignoradas y duración de la ejecución actual.
+- **Ejecución individual:** usa `cargo test -p <paquete> <selector de target> -- --exact <nombre>`; los doctests usan `cargo test --doc -p <paquete> -- <nombre>` porque rustdoc no admite `--exact`. Así no se ejecutan pruebas de otros paquetes ni coincidencias parciales.
+- **Grupos:** `Package`, `Target`, `Run All` (workspace con `--no-fail-fast`) y `Rerun Failed`, que ejecuta solo las pruebas fallidas de la última ejecución con sus identificadores reales de paquete, target y nombre.
+- **Detalles:** al seleccionar una prueba se muestra nombre, paquete, target, estado, duración, ubicación si se identifica (botón `Open` para ir al archivo/línea), y salida de fallo o errores de compilación. Los fallos se marcan en rojo y el resumen superior indica el estado de la última ejecución.
+- **Cancelación:** `Cancel` detiene Cargo y el proceso de pruebas; las pruebas sin resultado confirmado vuelven a `Not run` y la ejecución se marca `Cancelled`.
+
+Comandos nuevos (sin atajos nuevos para no chocar con los existentes):
+
+- `Cargo: Open Cargo Center` (`cargo.center`)
+- `Cargo: Build` (`cargo.build`)
+- `Cargo: Build Release` (`cargo.build_release`)
+- `Cargo: Cancel Operation` (`cargo.cancel`)
+- `Tests: Open Test Explorer` (`tests.open`)
+- `Tests: Run All` (`tests.run_all`)
+- `Tests: Rerun Failed` (`tests.rerun_failed`)
 
 ## Aplicación transaccional de WorkspaceEdit
 
@@ -268,7 +305,8 @@ La cobertura de pruebas del workspace incluye:
 - `ide-app`: CLI, comandos/menús/atajos, round-trip de configuración, migración, sesión, búsqueda global cancelable, explorador, Command Palette, Goto Symbol, emulador de terminal, streaming y reaping del PTY, y edición de workspace.
 - `ide-editor`: Ropey y Unicode, multi-cursor y undo conjunto, auto-pares, acciones de línea, guardado atómico, archivos binarios/grandes, sintaxis incremental, folding, selección TOML.
 - `ide-lsp`: WorkspaceEdit ordenado y rollback, rename de búfer abierto, `prepareRename`, símbolos, inserción en la misma posición, typeDefinition/implementation, workspace symbols, call hierarchy, macro expansion, semantic tokens, Auto Import con `additionalTextEdits` y `completionItem/resolve`, protocolo falso de extremo a extremo, cierre inesperado del servidor y rust-analyzer real (proyecto temporal con trait/impls, módulos, macro declarativa, `vec!`, `println!`, `HashMap` sin importar, hover e inlay hints).
-- `ide-dap`, `ide-cargo`, `ide-git`, `ide-i18n`: framing y adaptador falso, argumentos/parseo de Cargo, hunks de Git y paridad de claves de idioma.
+- `ide-dap`, `ide-git`, `ide-i18n`: framing y adaptador falso, hunks de Git y paridad de claves de idioma.
+- `ide-cargo`: pruebas unitarias de metadata, workspaces multi-paquete, selección de targets, argumentos seguros, listados y resultados de libtest, errores y entradas malformadas; pruebas de integración reales en `tests/real_cargo.rs` con un workspace temporal (librería, binario, dos paquetes, unit tests, integration tests, doctests, prueba aprobada, fallida e ignorada) que ejecutan Cargo de verdad para metadata, descubrimiento, prueba individual, target, paquete, workspace, reejecución de fallidas y cancelación del árbol de procesos.
 
 ## CI y validaciones
 
@@ -314,6 +352,7 @@ El workflow `.github/workflows/cla.yml` gestiona la firma del CLA en Pull Reques
 - **Dependencias del servidor:** Auto Import necesita `completionItem.resolveProvider`; Semantic Highlighting necesita `semanticTokensProvider` con leyenda; Expand Macro necesita la extensión `rust-analyzer/expandMacro`. Si faltan, RSTX informa del error o mantiene el respaldo Tree-sitter.
 - **Error Explainer:** requiere `rustc` disponible (`RUSTC` o `PATH`); los códigos distintos de `E####` no se explican y `rustc --explain` solo cubre errores con explicación extendida.
 - **Lenguajes:** el análisis sintáctico integrado y el LSP están orientados a Rust (más Tree-sitter/Taplo para TOML); otros lenguajes se abren como texto plano.
+- **Cargo Center / Test Explorer:** solo se permite una operación de Cargo o ejecución de pruebas activa a la vez; no hay colas ni ejecuciones concurrentes. El descubrimiento compila los targets de pruebas del paquete (puede tardar en proyectos grandes) y requiere el toolchain de Cargo disponible. libtest no informa duración por prueba individual: la duración mostrada es la del resumen de la ejecución. Los benchmarks no se listan como pruebas. Los doctests individuales usan filtro por nombre porque `--exact` no funciona con rustdoc. No se persisten resultados de pruebas entre sesiones ni hay configuraciones de depuración avanzadas en esta fase.
 
 ## Contribuir y mantener
 

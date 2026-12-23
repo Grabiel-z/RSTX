@@ -1,16 +1,20 @@
 use super::*;
 
+mod cargo_center;
 mod layout;
 mod menu;
 mod palette;
 mod panels;
 mod status_bar;
+mod test_explorer;
 
+pub(crate) use cargo_center::*;
 pub(crate) use layout::*;
 pub(crate) use menu::*;
 pub(crate) use palette::*;
 pub(crate) use panels::*;
 pub(crate) use status_bar::*;
+pub(crate) use test_explorer::*;
 
 impl RustIde {
     pub(crate) fn show_toolchain_status(&mut self, cx: &mut Context<Self>) {

@@ -59,6 +59,8 @@ pub(crate) struct RustIde {
     editor: EditorState,
     language: LanguageState,
     build: BuildState,
+    cargo_center: CargoCenterState,
+    tests: TestExplorerState,
     debugger: DebuggerState,
     terminal: TerminalState,
     git: GitState,
@@ -84,6 +86,8 @@ impl RustIde {
             editor: EditorState::default(),
             language: LanguageState::new(),
             build: BuildState::new(toolchain.clone()),
+            cargo_center: CargoCenterState::default(),
+            tests: TestExplorerState::default(),
             debugger: DebuggerState::new(),
             terminal: TerminalState::default(),
             git: GitState::default(),
@@ -97,6 +101,8 @@ impl RustIde {
             ide.open_file(file, cx);
         }
         ide.watch_config(cx);
+        ide.reload_cargo_center(cx);
+        ide.watch_cargo_manifests(cx);
         let toolchain_task = cx.background_spawn(async move {
             let analyzer = install_rust_analyzer(&toolchain);
             let debugger = install_codelldb(&toolchain);

@@ -146,6 +146,52 @@ pub(crate) fn top_bar(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl Into
     .child(debug_button(ide, cx, "toolbar.stop", DebugButton::Stop))
     .child(
         div()
+            .id("toolbar-cargo-center")
+            .mx_1()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .text_size(px(12.))
+            .text_color(rgb(0xaeb6c2))
+            .hover(|style| style.bg(rgb(0x2c313a)))
+            .cursor_pointer()
+            .on_click(cx.listener(|ide, _, _, cx| {
+                ide.execute_command(IdeCommand::CargoCenter, None, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(toolbar_icon("run"))
+                    .child(ide.preferences.i18n.t("toolbar.cargo").to_owned()),
+            ),
+    )
+    .child(
+        div()
+            .id("toolbar-test-explorer")
+            .mx_1()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .text_size(px(12.))
+            .text_color(rgb(0xaeb6c2))
+            .hover(|style| style.bg(rgb(0x2c313a)))
+            .cursor_pointer()
+            .on_click(cx.listener(|ide, _, _, cx| {
+                ide.execute_command(IdeCommand::TestExplorer, None, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(toolbar_icon("test"))
+                    .child(ide.preferences.i18n.t("toolbar.tests").to_owned()),
+            ),
+    )
+    .child(
+        div()
             .id("panel-toggle")
             .mx_1()
             .px_2()
@@ -269,8 +315,9 @@ pub(crate) fn bottom_panel(
     if !ide.ui.panel_open {
         return div().h(px(0.)).into_any_element();
     }
+    let panel_height = bottom_panel_height(ide);
     let mut panel = div()
-        .h(px(150.))
+        .h(px(panel_height))
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -286,6 +333,36 @@ pub(crate) fn bottom_panel(
                 .gap_4()
                 .text_xs()
                 .text_color(rgb(0x9da5b4))
+                .child(
+                    div()
+                        .id("panel-tab-cargo")
+                        .cursor_pointer()
+                        .child(ide.preferences.i18n.t("panel.cargo_center").to_owned())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|ide, _, _, cx| {
+                                ide.ui.panel_tab = PanelTab::CargoCenter;
+                                ide.ui.panel_input = None;
+                                ide.terminal.focused = false;
+                                if ide.cargo_center.metadata_status == MetadataStatus::Failed {
+                                    ide.reload_cargo_center(cx);
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("panel-tab-tests")
+                        .cursor_pointer()
+                        .child(ide.preferences.i18n.t("panel.test_explorer").to_owned())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|ide, _, _, cx| {
+                                ide.open_test_explorer(false, cx);
+                            }),
+                        ),
+                )
                 .child(
                     div()
                         .cursor_pointer()
@@ -354,6 +431,16 @@ pub(crate) fn bottom_panel(
                         ),
                 ),
         );
+    if ide.ui.panel_tab == PanelTab::CargoCenter {
+        ide.terminal.focused = false;
+        panel = panel.child(cargo_center_body(ide, cx));
+        return panel.into_any_element();
+    }
+    if ide.ui.panel_tab == PanelTab::TestExplorer {
+        ide.terminal.focused = false;
+        panel = panel.child(test_explorer_body(ide, cx));
+        return panel.into_any_element();
+    }
     if ide.ui.panel_tab == PanelTab::Terminal {
         let viewport = window.viewport_size();
         let cols = ((f32::from(viewport.width) - 330.0) / 8.0).max(20.0) as u16;

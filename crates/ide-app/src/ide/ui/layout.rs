@@ -3,6 +3,7 @@ use super::*;
 pub(crate) const MENU_BAR_HEIGHT: f32 = 27.0;
 pub(crate) const TOP_BAR_HEIGHT: f32 = 33.0;
 pub(crate) const BOTTOM_PANEL_HEIGHT: f32 = 150.0;
+pub(crate) const CARGO_CENTER_PANEL_HEIGHT: f32 = 340.0;
 pub(crate) const STATUS_BAR_HEIGHT: f32 = 22.0;
 pub(crate) const EXPLORER_WIDTH: f32 = 220.0;
 pub(crate) const EDITOR_TAB_STRIP_HEIGHT: f32 = 1.0;
@@ -10,6 +11,19 @@ pub(crate) const HOVER_GAP: f32 = 6.0;
 pub(crate) const HOVER_EDGE_MARGIN: f32 = 8.0;
 pub(crate) const HOVER_POPUP_WIDTH: f32 = 520.0;
 pub(crate) const HOVER_POPUP_MAX_HEIGHT: f32 = 340.0;
+
+pub(crate) fn bottom_panel_height(ide: &RustIde) -> f32 {
+    if !ide.ui.panel_open {
+        0.0
+    } else if matches!(
+        ide.ui.panel_tab,
+        PanelTab::CargoCenter | PanelTab::TestExplorer
+    ) {
+        CARGO_CENTER_PANEL_HEIGHT
+    } else {
+        BOTTOM_PANEL_HEIGHT
+    }
+}
 
 pub(crate) fn editor_left_inset(sidebar_open: bool) -> f32 {
     if sidebar_open { EXPLORER_WIDTH } else { 0.0 }

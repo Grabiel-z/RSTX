@@ -656,11 +656,7 @@ pub(crate) fn hover_popup(ide: &RustIde, window: &Window) -> impl IntoElement {
     let editor_height = f32::from(viewport.height)
         - MENU_BAR_HEIGHT
         - TOP_BAR_HEIGHT
-        - if ide.ui.panel_open {
-            BOTTOM_PANEL_HEIGHT
-        } else {
-            0.0
-        }
+        - bottom_panel_height(ide)
         - if ide.ui.status_bar_open {
             STATUS_BAR_HEIGHT
         } else {

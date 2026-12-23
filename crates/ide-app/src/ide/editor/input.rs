@@ -65,6 +65,40 @@ impl RustIde {
             }
             return;
         }
+        if self.ui.modal.is_none()
+            && let Some(input) = self.ui.panel_input
+        {
+            if matches!(key, "escape" | "enter") {
+                self.ui.panel_input = None;
+                cx.notify();
+                return;
+            }
+            if key == "backspace" {
+                match input {
+                    PanelInput::CargoArgs => {
+                        self.cargo_center.program_args.pop();
+                    }
+                    PanelInput::TestFilter => {
+                        self.tests.discovery.query.pop();
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            if !command
+                && !alt
+                && let Some(character) = event.keystroke.key_char.as_deref()
+                && !character.is_empty()
+                && character.chars().all(|ch| !ch.is_control())
+            {
+                match input {
+                    PanelInput::CargoArgs => self.cargo_center.program_args.push_str(character),
+                    PanelInput::TestFilter => self.tests.discovery.query.push_str(character),
+                }
+                cx.notify();
+            }
+            return;
+        }
         if let Some(modal) = self.ui.modal {
             match modal {
                 Modal::CodeView => {
@@ -454,6 +488,7 @@ impl RustIde {
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
+        self.ui.panel_input = None;
         let sidebar_open = self.ui.sidebar_open;
         if let Some(tab) = self.workspace.tabs.get_mut(tab_index) {
             let prefix_chars = tab

@@ -436,8 +436,10 @@ impl RustIde {
     pub(crate) fn open_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.workspace.root = folder.clone();
         self.workspace.collapsed.clear();
+        self.ui.panel_input = None;
         self.record_recent(&folder);
         self.refresh_workspace_entries(cx);
+        self.reload_cargo_center(cx);
         self.start_lsp_actor(self.build.toolchain.rust_analyzer_path(), cx);
         self.ui.status = format!("Workspace: {}", folder.display());
         cx.notify();
