@@ -107,6 +107,7 @@ pub(crate) struct OpenDocument {
     pub(crate) semantic_spans: Vec<SyntaxSpan>,
     pub(crate) scroll_line: usize,
     pub(crate) minimap_cache: RefCell<Option<MinimapCache>>,
+    pub(crate) opened_mtime: Option<std::time::SystemTime>,
 }
 
 impl OpenDocument {
@@ -117,6 +118,7 @@ impl OpenDocument {
         binary: bool,
         large_file_mode: bool,
     ) -> Self {
+        let opened_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         Self {
             path,
             buffer,
@@ -140,6 +142,7 @@ impl OpenDocument {
             semantic_spans: Vec::new(),
             scroll_line: 0,
             minimap_cache: RefCell::new(None),
+            opened_mtime,
         }
     }
 
@@ -283,6 +286,8 @@ pub(crate) struct EditorState {
     pub(crate) line_cache: RefCell<LineCache>,
     /// Tabs waiting for the user to save, discard or cancel a close.
     pub(crate) pending_close: Option<PendingClose>,
+    /// Recovery snapshots detected for this workspace (crash recovery).
+    pub(crate) recovery: Option<Vec<RecoverySnapshot>>,
 }
 
 /// A close request that was stopped because some tabs have unsaved changes.
@@ -307,6 +312,7 @@ impl Default for EditorState {
             editor_scroll: UniformListScrollHandle::new(),
             line_cache: RefCell::new(LineCache::default()),
             pending_close: None,
+            recovery: None,
         }
     }
 }

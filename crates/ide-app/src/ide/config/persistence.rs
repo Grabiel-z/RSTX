@@ -297,7 +297,11 @@ pub(crate) fn set_workspace_trusted(root: &Path, trusted: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_workspace_trusted_in, load_trusted_workspaces, set_workspace_trusted_in};
+    use super::{
+        RecoverySnapshot, clear_recovery_snapshots, is_workspace_trusted_in,
+        load_recovery_snapshots, load_trusted_workspaces, save_recovery_snapshots,
+        set_workspace_trusted_in,
+    };
 
     #[test]
     fn workspace_trust_is_persisted_per_canonical_path() {
@@ -339,4 +343,121 @@ mod tests {
         }
         std::fs::remove_dir_all(&root).expect("remove trust root");
     }
+
+    #[test]
+    fn recovery_snapshots_round_trip() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is after Unix epoch")
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("rstx-recovery-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("recovery root");
+        let file = root.join("a.rs");
+        let snapshots = vec![RecoverySnapshot {
+            path: file.clone(),
+            text: "fn main() {}".to_owned(),
+            revision: 7,
+            saved_at: 42,
+        }];
+        save_recovery_snapshots(&root, &snapshots).expect("save snapshots");
+        let loaded = load_recovery_snapshots(&root).expect("load snapshots");
+        assert_eq!(loaded, snapshots);
+        // Empty save clears the file.
+        save_recovery_snapshots(&root, &[]).expect("clear via empty");
+        assert!(load_recovery_snapshots(&root).is_none());
+        // clear_recovery_snapshots is idempotent.
+        clear_recovery_snapshots(&root);
+        assert!(load_recovery_snapshots(&root).is_none());
+
+        // A corrupt snapshot file is treated as "no recovery".
+        let corrupt = recovery_file_path(&root);
+        std::fs::create_dir_all(corrupt.parent().expect("recovery dir")).expect("recovery dir");
+        std::fs::write(&corrupt, "{not json").expect("corrupt snapshot");
+        assert!(load_recovery_snapshots(&root).is_none());
+
+        // An incomplete snapshot (missing required fields) is rejected.
+        std::fs::write(&corrupt, r#"[{"path":"/tmp/a.rs"}]"#).expect("incomplete snapshot");
+        assert!(load_recovery_snapshots(&root).is_none());
+
+        // A snapshot whose file changed externally must not overwrite the disk file.
+        let conflict_root = root.join("conflict");
+        std::fs::create_dir_all(&conflict_root).expect("conflict root");
+        let conflict_file = conflict_root.join("a.rs");
+        std::fs::write(&conflict_file, "original").expect("original");
+        let snapshot = RecoverySnapshot {
+            path: conflict_file.clone(),
+            text: "recovered".to_owned(),
+            revision: 1,
+            saved_at: 1,
+        };
+        save_recovery_snapshots(&conflict_root, std::slice::from_ref(&snapshot))
+            .expect("save conflict snapshot");
+        // Simulate an external edit: mtime changes.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&conflict_file, "external").expect("external");
+        // The snapshot still loads (conflict detection happens at restore time).
+        let loaded = load_recovery_snapshots(&conflict_root).expect("load");
+        assert_eq!(loaded[0].text, "recovered");
+        // The disk file must remain untouched by load (no write happens here).
+        assert_eq!(std::fs::read_to_string(&conflict_file).expect("disk"), "external");
+
+        std::fs::remove_dir_all(&root).expect("remove recovery root");
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RecoverySnapshot {
+    pub path: PathBuf,
+    pub text: String,
+    pub revision: u64,
+    pub saved_at: u64,
+}
+
+fn recovery_hash(root: &Path) -> u64 {
+    let normalized = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in normalized.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+pub(crate) fn recovery_dir() -> PathBuf {
+    rstx_data_dir().join("recovery")
+}
+
+pub(crate) fn recovery_file_path(root: &Path) -> PathBuf {
+    recovery_dir().join(format!("{:016x}.json", recovery_hash(root)))
+}
+
+pub(crate) fn save_recovery_snapshots(
+    root: &Path,
+    snapshots: &[RecoverySnapshot],
+) -> std::io::Result<()> {
+    let path = recovery_file_path(root);
+    if snapshots.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        restrict_permissions(parent, 0o700);
+    }
+    let text = serde_json::to_string_pretty(snapshots)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    ide_editor::write_file_atomic(&path, &text)?;
+    restrict_permissions(&path, 0o600);
+    Ok(())
+}
+
+pub(crate) fn load_recovery_snapshots(root: &Path) -> Option<Vec<RecoverySnapshot>> {
+    let path = recovery_file_path(root);
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub(crate) fn clear_recovery_snapshots(root: &Path) {
+    let _ = std::fs::remove_file(recovery_file_path(root));
 }

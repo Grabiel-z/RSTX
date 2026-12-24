@@ -119,6 +119,10 @@ impl RustIde {
                 self.ui.panel_open = true;
                 self.ui.panel_tab = PanelTab::Debug;
             }
+            IdeCommand::ShowLspLogs => {
+                self.ui.panel_open = true;
+                self.ui.panel_tab = PanelTab::LspLogs;
+            }
             IdeCommand::ToggleTerminal => self.toggle_terminal_panel(cx),
             IdeCommand::ToggleSplit => self.toggle_split(cx),
             IdeCommand::ToggleWordWrap => {

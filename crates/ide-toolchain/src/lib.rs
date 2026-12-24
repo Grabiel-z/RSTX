@@ -229,8 +229,60 @@ fn unique_part(base: &Path) -> PathBuf {
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     let mut name = base.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.{nonce}.part", std::process::id()));
+    name.push(format!(
+        ".{}-{:?}.{}.part",
+        std::process::id(),
+        std::thread::current().id(),
+        nonce
+    ));
     base.with_file_name(name)
+}
+
+/// Removes stale partial downloads and staging directories left by interrupted
+/// installations. A file is considered stale when its mtime is older than
+/// `stale_after`. Never removes a file that is currently being written.
+pub fn cleanup_stale_parts(directories: &DataDirectories, stale_after: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(&directories.bin) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let stale = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= stale_after);
+        if !stale {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.contains(".part") {
+            if metadata.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        } else if name.ends_with(".staging") || name.ends_with(".gz") && name.contains('.') {
+            // Only remove obvious staging dirs.
+            if metadata.is_dir() && name.contains("staging") {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
+    // Recover an interrupted CodeLLDB activation.
+    let backup = directories.bin.join("codelldb.previous");
+    let destination = directories.bin.join("codelldb");
+    if backup.exists() {
+        if destination.exists() {
+            let _ = std::fs::remove_dir_all(&backup);
+        } else {
+            let _ = std::fs::rename(&backup, &destination);
+        }
+    }
 }
 
 /// Serializes activation of installed tools across RSTX processes.
@@ -245,7 +297,31 @@ const INSTALL_LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(6
 
 impl InstallLock {
     fn acquire(bin: &Path) -> Result<Self> {
-        Self::acquire_with_stale_after(bin, INSTALL_LOCK_STALE)
+        Self::acquire_with_timeout(bin, INSTALL_LOCK_STALE, std::time::Duration::from_secs(30))
+    }
+
+    fn acquire_with_timeout(
+        bin: &Path,
+        stale_after: std::time::Duration,
+        timeout: std::time::Duration,
+    ) -> Result<Self> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match Self::acquire_with_stale_after(bin, stale_after) {
+                Ok(lock) => return Ok(lock),
+                Err(error) => {
+                    let message = error.to_string();
+                    if message.contains("already in progress") {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(error);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
     }
 
     fn acquire_with_stale_after(bin: &Path, stale_after: std::time::Duration) -> Result<Self> {

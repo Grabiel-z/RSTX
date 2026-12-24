@@ -3,7 +3,7 @@ use serde::Deserialize;
 pub const ONE_DARK_PRO_JSON: &str = include_str!("../assets/one-dark-pro.json");
 pub const EDITOR_MONO_FONT: &[u8] = include_bytes!("../assets/fonts/DejaVuSansMono.ttf");
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Hash, PartialEq, Eq)]
 pub struct Theme {
     pub background: u32,
     pub foreground: u32,

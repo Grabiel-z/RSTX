@@ -56,8 +56,26 @@ impl RustIde {
                     LspActorUpdate::StartFailed(message) => {
                         ide.language.lsp_control = None;
                         ide.language.lsp_sender = None;
+                        ide.language.lsp_state = LspServerState::Failed;
+                        ide.language.lsp_last_error = Some(message.clone());
                         ide.build.tool_error = true;
                         ide.build.tool_status = message;
+                    }
+                    LspActorUpdate::ServerInfo(info) => {
+                        if let Some((name, version)) = info {
+                            ide.language.lsp_server_name = Some(name);
+                            ide.language.lsp_server_version = version;
+                        }
+                    }
+                    LspActorUpdate::StderrBatch(lines) => {
+                        ide.language.lsp_stderr.extend(lines);
+                        if ide.language.lsp_stderr.len() > 2000 {
+                            let excess = ide.language.lsp_stderr.len() - 2000;
+                            ide.language.lsp_stderr.drain(0..excess);
+                        }
+                    }
+                    LspActorUpdate::State(state) => {
+                        ide.language.lsp_state = state;
                     }
                 })
                 .ok();
@@ -82,6 +100,7 @@ impl RustIde {
             run_tokio_runtime(async move {
                 let mut trusted = trusted;
                 let mut client = {
+                    let _ = updates.send(LspActorUpdate::State(LspServerState::Starting));
                     let mut attempt = 0;
                     loop {
                         match LspClient::spawn(&server_path, &root).await {
@@ -101,16 +120,22 @@ impl RustIde {
                         }
                     }
                 };
+                let _ = updates.send(LspActorUpdate::State(LspServerState::Initializing));
                 client.set_allow_destructive_edits(trusted);
                 install_lsp_control(&client, &updates);
+                let info = client.server_info().map(|(n, v)| (n.to_owned(), v.map(str::to_owned)));
+                let _ = updates.send(LspActorUpdate::ServerInfo(info));
+                let _ = updates.send(LspActorUpdate::State(LspServerState::Running));
                 let mut version = 1_i32;
                 let mut server_alive = true;
                 loop {
                     let command = tokio::select! {
                         command = receiver.recv() => command,
                         result = client.poll_notification(), if server_alive => {
-                            if result.is_err() { server_alive = false; continue; }
+                            if result.is_err() { server_alive = false; let _ = updates.send(LspActorUpdate::State(LspServerState::Failed)); continue; }
                             let diagnostics = client.take_diagnostics().into_iter().filter_map(|(uri, diagnostics)| ide_lsp::uri_path(&uri).map(|path| (path, diagnostics))).collect();
+                            let stderr = client.take_stderr_log();
+                            if !stderr.is_empty() { let _ = updates.send(LspActorUpdate::StderrBatch(stderr)); }
                             let _ = updates.send(LspActorUpdate::Diagnostics(diagnostics));
                             let resources = client.take_workspace_resource_updates();
                             if !resources.is_empty() { let _ = updates.send(LspActorUpdate::WorkspaceResources(resources)); }
@@ -134,6 +159,7 @@ impl RustIde {
                                 continue;
                             }
                             server_alive = true;
+                            let _ = updates.send(LspActorUpdate::State(LspServerState::Running));
                             client.set_allow_destructive_edits(trusted);
                             install_lsp_control(&client, &updates);
                             for (file, contents) in documents {

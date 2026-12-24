@@ -605,5 +605,16 @@
   "a11y.maximize": "Maximizar ventana",
   "a11y.close_window": "Cerrar ventana",
   "a11y.modified": "modificado",
-  "explorer.project": "PROYECTO"
+  "explorer.project": "PROYECTO",
+  "pending_close.title": "Cambios sin guardar",
+  "pending_close.message": "Algunos documentos tienen cambios sin guardar",
+  "pending_close.save": "Guardar",
+  "pending_close.discard": "Descartar",
+  "pending_close.cancel": "Cancelar",
+  "recovery.title": "Cambios sin guardar recuperados",
+  "recovery.restore": "Restaurar",
+  "recovery.discard": "Descartar",
+  "file.changed_externally": "Archivo modificado externamente; guardado cancelado",
+  "view.lsp_logs": "Registros de Rust Analyzer",
+  "status.ra_logs": "Registros RA"
 }

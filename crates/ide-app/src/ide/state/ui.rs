@@ -105,6 +105,7 @@ pub(crate) enum PanelTab {
     TestExplorer,
     Inspector,
     SourceControl,
+    LspLogs,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

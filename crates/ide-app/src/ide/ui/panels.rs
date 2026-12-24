@@ -962,6 +962,10 @@ pub(crate) fn bottom_panel(
         panel = panel.child(source_control_body(ide, cx));
         return panel.into_any_element();
     }
+    if ide.ui.panel_tab == PanelTab::LspLogs {
+        panel = panel.child(lsp_logs_body(ide, cx));
+        return panel.into_any_element();
+    }
     if ide.ui.panel_tab == PanelTab::Terminal {
         // Geometry is applied after layout, never during render: `resize`
         // issues a PTY ioctl and can reflow the whole terminal screen.
@@ -1143,4 +1147,267 @@ pub(crate) fn problem_label(i18n: &I18n, problem: &CargoDiagnostic) -> (String, 
         );
     }
     (format!("{location}: {}", problem.message), None)
+}
+
+pub(crate) fn pending_close_overlay(
+    ide: &mut RustIde,
+    cx: &mut Context<RustIde>,
+) -> impl IntoElement {
+    let Some(pending) = ide.editor.pending_close.clone() else {
+        return div().into_any_element();
+    };
+    let theme = ide_theme::from_name(&ide.preferences.theme);
+    let count = pending.tabs.len();
+    let title = ide.preferences.i18n.t("pending_close.title").to_owned();
+    let message = ide.preferences.i18n.t("pending_close.message").to_owned();
+    let save_label = ide.preferences.i18n.t("pending_close.save").to_owned();
+    let discard_label = ide.preferences.i18n.t("pending_close.discard").to_owned();
+    let cancel_label = ide.preferences.i18n.t("pending_close.cancel").to_owned();
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x00000088))
+        .child(
+            div()
+                .w(px(420.))
+                .rounded_md()
+                .bg(rgb(theme.panel))
+                .border_1()
+                .border_color(rgb(theme.comment))
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(theme.foreground))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme.comment))
+                        .child(format!("{message} ({count})")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("pending-close-save")
+                                .px_3()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(rgb(theme.accent))
+                                .text_color(rgb(theme.background))
+                                .cursor_pointer()
+                                .child(save_label)
+                                .on_click(cx.listener(|ide, _, _, cx| {
+                                    ide.confirm_pending_close_save(cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("pending-close-discard")
+                                .px_3()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(rgb(theme.panel))
+                                .border_1()
+                                .border_color(rgb(theme.comment))
+                                .text_color(rgb(theme.foreground))
+                                .cursor_pointer()
+                                .child(discard_label)
+                                .on_click(cx.listener(|ide, _, _, cx| {
+                                    ide.confirm_pending_close_discard(cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("pending-close-cancel")
+                                .px_3()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(rgb(theme.panel))
+                                .border_1()
+                                .border_color(rgb(theme.comment))
+                                .text_color(rgb(theme.foreground))
+                                .cursor_pointer()
+                                .child(cancel_label)
+                                .on_click(cx.listener(|ide, _, _, cx| {
+                                    ide.cancel_pending_close(cx);
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+pub(crate) fn recovery_overlay(ide: &mut RustIde, cx: &mut Context<RustIde>) -> impl IntoElement {
+    if ide.editor.recovery.is_none() {
+        return div().into_any_element();
+    }
+    let theme = ide_theme::from_name(&ide.preferences.theme);
+    let count = ide.editor.recovery.as_ref().map_or(0, Vec::len);
+    let title = ide.preferences.i18n.t("recovery.title").to_owned();
+    let restore_label = ide.preferences.i18n.t("recovery.restore").to_owned();
+    let discard_label = ide.preferences.i18n.t("recovery.discard").to_owned();
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x00000088))
+        .child(
+            div()
+                .w(px(420.))
+                .rounded_md()
+                .bg(rgb(theme.panel))
+                .border_1()
+                .border_color(rgb(theme.comment))
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(theme.foreground))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme.comment))
+                        .child(format!("{} documents", count)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("recovery-restore")
+                                .px_3()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(rgb(theme.accent))
+                                .text_color(rgb(theme.background))
+                                .cursor_pointer()
+                                .child(restore_label)
+                                .on_click(cx.listener(|ide, _, _, cx| {
+                                    ide.restore_recovery_snapshots(cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("recovery-discard")
+                                .px_3()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(rgb(theme.panel))
+                                .border_1()
+                                .border_color(rgb(theme.comment))
+                                .text_color(rgb(theme.foreground))
+                                .cursor_pointer()
+                                .child(discard_label)
+                                .on_click(cx.listener(|ide, _, _, cx| {
+                                    ide.clear_recovery_snapshots();
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+pub(crate) fn lsp_logs_body(ide: &mut RustIde, _cx: &mut Context<RustIde>) -> impl IntoElement {
+    let theme = ide_theme::from_name(&ide.preferences.theme);
+    let logs = ide.language.lsp_stderr.clone();
+    let state = ide.language.lsp_state;
+    let server = ide
+        .language
+        .lsp_server_name
+        .clone()
+        .unwrap_or_else(|| "rust-analyzer".to_owned());
+    let version = ide
+        .language
+        .lsp_server_version
+        .clone()
+        .unwrap_or_else(|| "unknown".to_owned());
+    let last_error = ide.language.lsp_last_error.clone();
+    let status = match state {
+        LspServerState::NotStarted => "Not started",
+        LspServerState::NotInstalled => "Not installed",
+        LspServerState::Starting => "Starting…",
+        LspServerState::Initializing => "Initializing…",
+        LspServerState::Running => "Running",
+        LspServerState::Restarting => "Restarting…",
+        LspServerState::Failed => "Failed",
+        LspServerState::Stopped => "Stopped",
+    };
+    let mut panel = div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(rgb(theme.background))
+        .child(
+            div()
+                .h(px(28.))
+                .px_3()
+                .flex()
+                .items_center()
+                .gap_3()
+                .text_xs()
+                .text_color(rgb(theme.comment))
+                .child(format!("Rust Analyzer Logs — {status}")),
+        )
+        .child(
+            div()
+                .px_3()
+                .py_1()
+                .text_xs()
+                .text_color(rgb(theme.comment))
+                .child(format!("{server} {version}")),
+        );
+    if let Some(error) = &last_error {
+        panel = panel.child(
+            div()
+                .px_3()
+                .py_1()
+                .text_xs()
+                .text_color(rgb(0xe06c75))
+                .child(format!("Last error: {error}")),
+        );
+    }
+    if logs.is_empty() {
+        panel = panel.child(
+            div()
+                .px_3()
+                .py_2()
+                .text_xs()
+                .text_color(rgb(theme.comment))
+                .child("No logs yet."),
+        );
+    } else {
+        for line in logs.iter().rev().take(200) {
+            panel = panel.child(
+                div()
+                    .px_3()
+                    .text_xs()
+                    .text_color(rgb(theme.foreground))
+                    .child(line.clone()),
+            );
+        }
+    }
+    panel
 }

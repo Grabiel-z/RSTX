@@ -225,8 +225,20 @@ impl RustIde {
         let Some(tab) = self.active_document() else {
             return;
         };
+        let opened_mtime = tab.opened_mtime;
         let path = tab.path.clone();
         let saved_revision = tab.revision;
+        let current_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if let (Some(opened), Some(current)) = (opened_mtime, current_mtime)
+            && opened != current
+        {
+            self.ui.status = self
+                .preferences
+                .i18n
+                .t("file.changed_externally")
+                .to_owned();
+            return;
+        }
         let original = tab.buffer.to_string();
         let format_on_save = self.preferences.format_on_save;
         let tab_size = self.preferences.tab_size as u32;
@@ -685,6 +697,21 @@ impl RustIde {
         if index >= self.workspace.tabs.len() {
             return;
         }
+        if !self.workspace.tabs[index].binary && self.workspace.tabs[index].buffer.is_modified() {
+            self.editor.pending_close = Some(PendingClose {
+                tabs: vec![index],
+                next_workspace: None,
+            });
+            cx.notify();
+            return;
+        }
+        self.close_tab_now(index, cx);
+    }
+
+    pub(crate) fn close_tab_now(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.workspace.tabs.len() {
+            return;
+        }
         self.capture_document_scrolls();
         let path = self.workspace.tabs.remove(index).path;
         self.release_document_state(&path);
@@ -730,25 +757,127 @@ impl RustIde {
         }
     }
 
-    pub(crate) fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
-        self.capture_document_scrolls();
-        let paths = self
-            .workspace
-            .tabs
-            .drain(..)
-            .map(|tab| tab.path)
-            .collect::<Vec<_>>();
-        for path in &paths {
-            self.release_document_state(path);
+    #[allow(dead_code)]
+    pub(crate) fn pending_close(&self) -> Option<&PendingClose> {
+        self.editor.pending_close.as_ref()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn confirm_pending_close_save(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.editor.pending_close.take() else {
+            return;
+        };
+        let mut dirty = Vec::new();
+        let mut clean = Vec::new();
+        for index in &pending.tabs {
+            let Some(tab) = self.workspace.tabs.get(*index) else {
+                continue;
+            };
+            if tab.binary || !tab.buffer.is_modified() {
+                clean.push(*index);
+            } else {
+                dirty.push((
+                    *index,
+                    tab.path.clone(),
+                    tab.buffer.to_string(),
+                    tab.revision,
+                ));
+            }
         }
-        self.editor.active = None;
-        self.editor.split_tab = None;
-        self.editor.split_view = false;
-        self.editor.split_active = false;
-        self.git.gutter.clear();
-        self.set_hover_text(None);
-        self.language.hover_anchor = None;
+        for index in clean.into_iter().rev() {
+            self.close_tab_now(index, cx);
+        }
+        if dirty.is_empty() {
+            if let Some(folder) = pending.next_workspace {
+                self.open_folder_now(folder, cx);
+            }
+            return;
+        }
+        let writes = dirty
+            .iter()
+            .map(|(_, path, text, _)| (path.clone(), text.clone()))
+            .collect::<Vec<_>>();
+        let written = cx.background_spawn(async move {
+            for (path, text) in &writes {
+                ide_editor::write_file_atomic(path, text)?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = written.await;
+            this.update(cx, |ide, cx| {
+                match result {
+                    Ok(()) => {
+                        let mut kept = false;
+                        for (_, path, text, revision) in dirty {
+                            let Some(index) =
+                                ide.workspace.tabs.iter().position(|tab| tab.path == path)
+                            else {
+                                continue;
+                            };
+                            if ide.workspace.tabs[index].revision != revision {
+                                kept = true;
+                                ide.ui.status =
+                                    format!("{} changed while saving; kept open", path.display());
+                                continue;
+                            }
+                            ide.workspace.tabs[index].buffer.mark_saved();
+                            if let Some(sender) = &ide.language.lsp_sender {
+                                let _ = sender.send(LspCommand::Save {
+                                    path: path.clone(),
+                                    text,
+                                });
+                            }
+                            ide.close_tab_now(index, cx);
+                        }
+                        if !kept && let Some(folder) = pending.next_workspace {
+                            ide.open_folder_now(folder, cx);
+                        }
+                    }
+                    Err(error) => ide.ui.status = format!("Save failed: {error}"),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn confirm_pending_close_discard(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.editor.pending_close.take() else {
+            return;
+        };
+        for index in pending.tabs.into_iter().rev() {
+            self.close_tab_now(index, cx);
+        }
+        if let Some(folder) = pending.next_workspace {
+            self.open_folder_now(folder, cx);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn cancel_pending_close(&mut self, cx: &mut Context<Self>) {
+        if self.editor.pending_close.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
+        let dirty = (0..self.workspace.tabs.len()).collect::<Vec<_>>();
+        if dirty.iter().any(|index| {
+            let tab = &self.workspace.tabs[*index];
+            !tab.binary && tab.buffer.is_modified()
+        }) {
+            self.editor.pending_close = Some(PendingClose {
+                tabs: dirty,
+                next_workspace: None,
+            });
+            cx.notify();
+            return;
+        }
+        self.close_all_tabs_now(cx);
     }
 
     pub(crate) fn revert_active_tab(&mut self, cx: &mut Context<Self>) {
@@ -777,6 +906,64 @@ impl RustIde {
             }
             self.ui.status = "Reverted file".to_owned();
         }
+        cx.notify();
+    }
+
+    pub(crate) fn write_recovery_snapshots(&mut self) {
+        let saved_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let snapshots = self
+            .workspace
+            .tabs
+            .iter()
+            .filter(|tab| !tab.binary && tab.buffer.is_modified())
+            .map(|tab| RecoverySnapshot {
+                path: tab.path.clone(),
+                text: tab.buffer.to_string(),
+                revision: tab.revision,
+                saved_at,
+            })
+            .collect::<Vec<_>>();
+        let _ = save_recovery_snapshots(&self.workspace.root, &snapshots);
+    }
+
+    pub(crate) fn clear_recovery_snapshots(&mut self) {
+        clear_recovery_snapshots(&self.workspace.root);
+        self.editor.recovery = None;
+    }
+
+    pub(crate) fn restore_recovery_snapshots(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshots) = self.editor.recovery.take() else {
+            return;
+        };
+        for snapshot in snapshots {
+            // Never overwrite a file that changed on disk since the snapshot.
+            let current_mtime = std::fs::metadata(&snapshot.path)
+                .and_then(|m| m.modified())
+                .ok();
+            let opened_mtime = self
+                .workspace
+                .tabs
+                .iter()
+                .find(|tab| tab.path == snapshot.path)
+                .and_then(|tab| tab.opened_mtime);
+            let conflict = match (opened_mtime, current_mtime) {
+                (Some(opened), Some(current)) => opened != current,
+                _ => false,
+            };
+            if conflict {
+                self.ui.status =
+                    format!("Skipped {} (changed externally)", snapshot.path.display());
+                continue;
+            }
+            if ide_editor::write_file_atomic(&snapshot.path, &snapshot.text).is_ok() {
+                self.open_file(snapshot.path.clone(), cx);
+            }
+        }
+        clear_recovery_snapshots(&self.workspace.root);
+        self.ui.status = "Recovered unsaved changes".to_owned();
         cx.notify();
     }
 }

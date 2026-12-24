@@ -605,5 +605,16 @@
   "a11y.maximize": "Maximize window",
   "a11y.close_window": "Close window",
   "a11y.modified": "modified",
-  "explorer.project": "PROJECT"
+  "explorer.project": "PROJECT",
+  "pending_close.title": "Unsaved changes",
+  "pending_close.message": "Some documents have unsaved changes",
+  "pending_close.save": "Save",
+  "pending_close.discard": "Discard",
+  "pending_close.cancel": "Cancel",
+  "recovery.title": "Unsaved changes recovered",
+  "recovery.restore": "Restore",
+  "recovery.discard": "Discard",
+  "file.changed_externally": "File changed externally; save canceled",
+  "view.lsp_logs": "Rust Analyzer Logs",
+  "status.ra_logs": "RA Logs"
 }

@@ -1,24 +1,31 @@
 use super::*;
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 
 /// Upper bound for any single LSP round trip, including `initialize`.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound for server notifications kept while they have no consumer.
 const MAX_PENDING_NOTIFICATIONS: usize = 256;
+/// Upper bound for captured stderr lines kept in memory.
+const MAX_STDERR_LOG_LINES: usize = 2000;
 
 pub struct LspClient {
     child: Child,
     handle: LspHandle,
     messages: tokio::sync::mpsc::UnboundedReceiver<Result<Value, String>>,
+    /// Receiver for captured stderr lines, if the process has a stderr pipe.
+    stderr_receiver: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
     workspace_uri: Uri,
     diagnostics: Vec<(Uri, Vec<Diagnostic>)>,
     notifications: Vec<Value>,
+    /// Circular buffer of stderr lines captured from the server process.
+    stderr_log: VecDeque<String>,
     open_documents: HashMap<Uri, String>,
     workspace_updates: Vec<(Uri, String)>,
     workspace_resource_updates: Vec<WorkspaceResourceUpdate>,
     incremental_sync: bool,
     capabilities: ServerCapabilities,
+    server_info: Option<(String, Option<String>)>,
     request_timeout: Duration,
     /// Set when the stream may hold a partially written frame; every later
     /// request fails fast instead of corrupting the protocol.
@@ -74,7 +81,7 @@ impl LspClient {
             .current_dir(workspace)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .context("could not start language server")?;
@@ -86,6 +93,26 @@ impl LspClient {
             .stdout
             .take()
             .context("LSP process has no stdout pipe")?;
+        let stderr = child
+            .stderr
+            .take()
+            .context("LSP process has no stderr pipe")?;
+        let (stderr_sender, stderr_receiver) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if stderr_sender.send(line.clone()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
         let (message_sender, messages) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             let mut output = BufReader::new(output);
@@ -111,14 +138,17 @@ impl LspClient {
             child,
             handle,
             messages,
+            stderr_receiver: Some(stderr_receiver),
             workspace_uri: workspace_uri.clone(),
             diagnostics: Vec::new(),
             notifications: Vec::new(),
+            stderr_log: VecDeque::new(),
             open_documents: HashMap::new(),
             workspace_updates: Vec::new(),
             workspace_resource_updates: Vec::new(),
             incremental_sync: false,
             capabilities: ServerCapabilities::default(),
+            server_info: None,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             poisoned: false,
             allow_destructive_edits: true,
@@ -172,6 +202,14 @@ impl LspClient {
             .await?;
         client.incremental_sync = server_supports_incremental_sync(&initialize);
         client.capabilities = server_capabilities_from_initialize(&initialize);
+        client.server_info = initialize.get("serverInfo").and_then(|info| {
+            let name = info.get("name")?.as_str()?.to_owned();
+            let version = info
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Some((name, version))
+        });
         client.notify("initialized", json!({})).await?;
         Ok(client)
     }
@@ -186,6 +224,12 @@ impl LspClient {
 
     pub fn capabilities(&self) -> &ServerCapabilities {
         &self.capabilities
+    }
+
+    pub fn server_info(&self) -> Option<(&str, Option<&str>)> {
+        self.server_info
+            .as_ref()
+            .map(|(name, version)| (name.as_str(), version.as_deref()))
     }
 
     pub async fn cancel_request(&mut self, id: u64) -> Result<()> {
@@ -617,8 +661,27 @@ impl LspClient {
         std::mem::take(&mut self.diagnostics)
     }
 
-    pub fn take_notifications(&mut self) -> Vec<Value> {
-        std::mem::take(&mut self.notifications)
+    /// Drains captured stderr lines accumulated since the last call.
+    pub fn take_stderr_log(&mut self) -> Vec<String> {
+        self.drain_stderr_receiver();
+        std::mem::take(&mut self.stderr_log).into()
+    }
+
+    /// Current captured stderr lines (non-destructive snapshot).
+    pub fn stderr_log(&self) -> Vec<String> {
+        self.stderr_log.iter().cloned().collect()
+    }
+
+    fn drain_stderr_receiver(&mut self) {
+        if let Some(receiver) = &mut self.stderr_receiver {
+            while let Ok(line) = receiver.try_recv() {
+                let trimmed = line.trim_end_matches(['\n', '\r']).to_owned();
+                if self.stderr_log.len() >= MAX_STDERR_LOG_LINES {
+                    self.stderr_log.pop_front();
+                }
+                self.stderr_log.push_back(trimmed);
+            }
+        }
     }
 
     pub fn take_workspace_updates(&mut self) -> Vec<(Uri, String)> {
@@ -630,6 +693,7 @@ impl LspClient {
     }
 
     pub async fn poll_notification(&mut self) -> Result<()> {
+        self.drain_stderr_receiver();
         let message = self
             .messages
             .recv()
@@ -675,6 +739,7 @@ impl LspClient {
                 .write_message(&json!({"jsonrpc":"2.0", "id":id, "result":result}))
                 .await;
         }
+        self.drain_stderr_receiver();
         if !process_diagnostics(&message, &mut self.diagnostics) {
             self.push_notification(message);
         }

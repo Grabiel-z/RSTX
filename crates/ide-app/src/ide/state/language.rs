@@ -76,6 +76,9 @@ pub(crate) enum LspActorUpdate {
     WorkspaceResources(Vec<ide_lsp::WorkspaceResourceUpdate>),
     Control(LspControl),
     StartFailed(String),
+    StderrBatch(Vec<String>),
+    ServerInfo(Option<(String, Option<String>)>),
+    State(LspServerState),
 }
 
 pub(crate) fn install_lsp_control(
@@ -236,9 +239,20 @@ pub(crate) enum LspCommand {
     },
 }
 
-/// Language intelligence state: LSP actor, diagnostics, completion, hover,
-/// inlay hints, quick fixes, rename and request identifiers.
-#[derive(Default)]
+/// LSP server lifecycle state exposed to the UI.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[allow(dead_code)]
+pub(crate) enum LspServerState {
+    #[default]
+    NotStarted,
+    NotInstalled,
+    Starting,
+    Initializing,
+    Running,
+    Restarting,
+    Failed,
+    Stopped,
+}
 pub(crate) struct LanguageState {
     pub(crate) lsp_sender: Option<tokio::sync::mpsc::UnboundedSender<LspCommand>>,
     pub(crate) lsp_control: Option<LspControl>,
@@ -281,6 +295,18 @@ pub(crate) struct LanguageState {
     pub(crate) semantic_generation: u64,
     pub(crate) semantic_supported: Option<bool>,
     pub(crate) error_explanations: Vec<(String, String)>,
+    /// LSP server lifecycle state for UI display.
+    #[allow(dead_code)]
+    pub(crate) lsp_state: LspServerState,
+    /// Captured stderr lines from rust-analyzer.
+    #[allow(dead_code)]
+    pub(crate) lsp_stderr: Vec<String>,
+    #[allow(dead_code)]
+    pub(crate) lsp_server_name: Option<String>,
+    #[allow(dead_code)]
+    pub(crate) lsp_server_version: Option<String>,
+    #[allow(dead_code)]
+    pub(crate) lsp_last_error: Option<String>,
 }
 
 impl LanguageState {
@@ -289,6 +315,59 @@ impl LanguageState {
             completion_anchor: (320.0, 56.0),
             quick_fixes_anchor: (420.0, 90.0),
             ..Self::default()
+        }
+    }
+}
+
+impl Default for LanguageState {
+    fn default() -> Self {
+        Self {
+            lsp_sender: None,
+            lsp_control: None,
+            hover_request_id: None,
+            completion_request_id: None,
+            inlay_request_id: None,
+            completions: Vec::new(),
+            completion_index: 0,
+            snippet_tabstops: Vec::new(),
+            snippet_index: 0,
+            snippet_start: 0,
+            completion_anchor: (320.0, 56.0),
+            lsp_diagnostics: Vec::new(),
+            completion_generation: 0,
+            inlay_generation: 0,
+            last_inlay_window: None,
+            pending_inlay_window: None,
+            quick_fixes: Vec::new(),
+            quick_fixes_anchor: (420.0, 90.0),
+            rename_prompt: None,
+            symbols: Vec::new(),
+            inlay_hints: Vec::new(),
+            hover_text: None,
+            hover_format: ide_lsp::HoverFormat::default(),
+            hover_range: None,
+            hover_blocks: Vec::new(),
+            hover_generation: 0,
+            last_hover_position: None,
+            hover_anchor: None,
+            path_completions: Vec::new(),
+            path_completion_generation: 0,
+            workspace_symbol_request_id: None,
+            workspace_symbol_generation: 0,
+            workspace_symbols: Vec::new(),
+            call_hierarchy: None,
+            call_hierarchy_generation: 0,
+            macro_request_id: None,
+            macro_generation: 0,
+            semantic_request_id: None,
+            semantic_generation: 0,
+            semantic_supported: None,
+            error_explanations: Vec::new(),
+            lsp_state: LspServerState::NotStarted,
+            lsp_stderr: Vec::new(),
+            lsp_server_name: None,
+            lsp_server_version: None,
+            lsp_last_error: None,
         }
     }
 }

@@ -101,6 +101,15 @@ impl RustIde {
         if restore_session {
             ide.restore_session(cx);
         }
+        if let Some(snapshots) = load_recovery_snapshots(&root)
+            && !snapshots.is_empty()
+        {
+            ide.editor.recovery = Some(snapshots);
+            ide.ui.status = format!(
+                "Recovery available: {} documents",
+                ide.editor.recovery.as_ref().map_or(0, Vec::len)
+            );
+        }
         if let Some(file) = open_file {
             ide.open_file(file, cx);
         }
@@ -157,6 +166,20 @@ impl RustIde {
                     cx.notify();
                 })
                 .ok();
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(60))
+                    .await;
+                if this
+                    .update(cx, |ide, _| ide.write_recovery_snapshots())
+                    .is_err()
+                {
+                    break;
+                }
             }
         })
         .detach();

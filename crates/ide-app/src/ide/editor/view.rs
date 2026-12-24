@@ -380,7 +380,12 @@ pub(crate) fn editor_pane(
                         .iter()
                         .map(|range| (range.start, range.end))
                         .collect(),
-                    theme: theme_fingerprint(&theme),
+                    theme: {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        theme.hash(&mut h);
+                        h.finish()
+                    },
                     annotations: annotation_hasher.finish(),
                 });
                 let font_family = ide.preferences.font_family.clone();
@@ -678,7 +683,12 @@ pub(crate) fn minimap(
         * editor_height;
     let viewport_height = minimap_viewport_height(editor_height, viewport_top, viewport_height);
     let theme = ide_theme::from_name(&ide.preferences.theme);
-    let theme_key = theme_fingerprint(&theme);
+    let theme_key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        theme.hash(&mut h);
+        h.finish()
+    };
     let cached = tab
         .minimap_cache
         .borrow()
@@ -804,33 +814,6 @@ pub(crate) fn minimap(
 
 pub(crate) fn visible_line_count_of(total_lines: usize, hidden: &[Range<usize>]) -> usize {
     visible_line_count(total_lines, hidden)
-}
-
-pub(crate) fn theme_fingerprint(theme: &ide_theme::Theme) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    theme.background.hash(&mut hasher);
-    theme.foreground.hash(&mut hasher);
-    theme.panel.hash(&mut hasher);
-    theme.accent.hash(&mut hasher);
-    theme.keyword.hash(&mut hasher);
-    theme.type_color.hash(&mut hasher);
-    theme.function.hash(&mut hasher);
-    theme.string.hash(&mut hasher);
-    theme.number.hash(&mut hasher);
-    theme.comment.hash(&mut hasher);
-    theme.doc_comment.hash(&mut hasher);
-    theme.todo.hash(&mut hasher);
-    theme.fixme.hash(&mut hasher);
-    theme.question.hash(&mut hasher);
-    theme.emphasis.hash(&mut hasher);
-    theme.variable.hash(&mut hasher);
-    theme.parameter.hash(&mut hasher);
-    theme.property.hash(&mut hasher);
-    theme.macro_color.hash(&mut hasher);
-    theme.module.hash(&mut hasher);
-    theme.lifetime.hash(&mut hasher);
-    theme.attribute.hash(&mut hasher);
-    hasher.finish()
 }
 
 pub(crate) fn push_text_run(

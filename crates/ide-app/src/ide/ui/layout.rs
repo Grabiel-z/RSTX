@@ -103,4 +103,6 @@ pub(crate) fn main_area(
     layout
         .child(body.child(workspace))
         .child(modal_overlay(ide, cx))
+        .child(pending_close_overlay(ide, cx))
+        .child(recovery_overlay(ide, cx))
 }
