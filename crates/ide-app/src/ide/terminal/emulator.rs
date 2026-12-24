@@ -59,6 +59,10 @@ impl TerminalEmulator {
         self.parser.set_size(rows, cols);
     }
 
+    pub(crate) fn size(&self) -> (u16, u16) {
+        (self.cols, self.rows)
+    }
+
     /// Number of rows currently stored in scrollback history.
     #[cfg(test)]
     pub(crate) fn history_len(&self) -> usize {

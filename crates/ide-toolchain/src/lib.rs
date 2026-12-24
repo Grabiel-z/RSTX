@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use directories::ProjectDirs;
 use flate2::read::GzDecoder;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 mod tools;
 pub use tools::*;
@@ -64,6 +65,8 @@ struct Release {
 struct Asset {
     name: String,
     browser_download_url: String,
+    /// `sha256:<hex>` published by the GitHub releases API, when available.
+    digest: Option<String>,
 }
 
 pub fn rust_analyzer_asset_name(os: &str, arch: &str) -> Result<String> {
@@ -182,30 +185,172 @@ fn extract_codelldb_archive<R: Read + Seek>(
     result
 }
 
-fn download_to_part<R: Read>(mut source: R, part: &Path) -> Result<()> {
-    if part.exists() {
-        std::fs::remove_file(part).context("could not remove stale download partial")?;
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(output, "{byte:02x}");
     }
-    let result = (|| -> Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(part)
-            .context("could not create download partial")?;
-        io::copy(&mut source, &mut file).context("download response was interrupted")?;
+    output
+}
+
+/// Checks a downloaded asset against the digest published by the release API.
+/// An asset without a digest is refused: HTTPS alone is not an integrity
+/// guarantee for an executable that is about to run.
+fn verify_asset_digest(asset: &Asset, actual: &str) -> Result<()> {
+    let Some(expected) = asset.digest.as_deref() else {
+        bail!(
+            "release asset {} has no published digest; refusing to install an unverified binary",
+            asset.name
+        );
+    };
+    let expected = match expected.split_once(':') {
+        Some((algorithm, value)) if algorithm.eq_ignore_ascii_case("sha256") => value,
+        Some((algorithm, _)) => {
+            bail!(
+                "unsupported digest algorithm {algorithm} for release asset {}",
+                asset.name
+            )
+        }
+        None => expected,
+    };
+    if !expected.eq_ignore_ascii_case(actual) {
+        bail!(
+            "checksum mismatch for {}: expected {expected}, got {actual}",
+            asset.name
+        );
+    }
+    Ok(())
+}
+
+fn unique_part(base: &Path) -> PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let mut name = base.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.{nonce}.part", std::process::id()));
+    base.with_file_name(name)
+}
+
+/// Serializes activation of installed tools across RSTX processes.
+struct InstallLock {
+    path: PathBuf,
+    /// Unique owner token: `Drop` only removes a lock it still owns.
+    token: String,
+    _file: std::fs::File,
+}
+
+const INSTALL_LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(600);
+
+impl InstallLock {
+    fn acquire(bin: &Path) -> Result<Self> {
+        Self::acquire_with_stale_after(bin, INSTALL_LOCK_STALE)
+    }
+
+    fn acquire_with_stale_after(bin: &Path, stale_after: std::time::Duration) -> Result<Self> {
+        let path = bin.join(".install.lock");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let token = format!("{}:{nonce}", std::process::id());
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{token}");
+                    return Ok(Self {
+                        path,
+                        token,
+                        _file: file,
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|metadata| metadata.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age >= stale_after);
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    bail!("another RSTX installation is already in progress");
+                }
+                Err(error) => return Err(error).context("could not create installation lock"),
+            }
+        }
+        bail!("could not acquire the installation lock")
+    }
+}
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        // Never remove a lock that a newer owner took over after a stale break.
+        let owned =
+            std::fs::read_to_string(&self.path).is_ok_and(|contents| contents.trim() == self.token);
+        if owned {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Streams an asset to disk while hashing it. The returned handle is positioned
+/// at the start and is the exact file that was hashed, so extraction never
+/// reopens a path that another process could have swapped (no TOCTOU).
+fn download_to_part<R: Read>(mut source: R, part: &Path) -> Result<(std::fs::File, String)> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(part)
+        .context("could not create download partial")?;
+    let result = (|| -> Result<String> {
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = match source.read(&mut buffer) {
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(error).context("download response was interrupted");
+                }
+            };
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            file.write_all(&buffer[..read])
+                .context("could not store download partial")?;
+        }
         file.sync_all()
             .context("could not flush download partial")?;
-        Ok(())
+        file.seek(std::io::SeekFrom::Start(0))
+            .context("could not rewind download partial")?;
+        Ok(hex_digest(&hasher.finalize()))
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(part);
+    match result {
+        Ok(digest) => Ok((file, digest)),
+        Err(error) => {
+            let _ = std::fs::remove_file(part);
+            Err(error)
+        }
     }
-    result
 }
 
 fn activate_staging(staging: &Path, destination: &Path, backup: &Path) -> Result<()> {
+    // Recover from an interrupted previous activation.
     if backup.exists() {
-        bail!("CodeLLDB backup path already exists");
+        if destination.exists() {
+            std::fs::remove_dir_all(backup).context("could not remove stale CodeLLDB backup")?;
+        } else {
+            std::fs::rename(backup, destination)
+                .context("could not restore the previous CodeLLDB install")?;
+        }
     }
     let had_install = destination.exists();
     if had_install {
@@ -276,14 +421,19 @@ fn codelldb_install_complete(destination: &Path) -> bool {
     true
 }
 
-pub fn install_codelldb(directories: &DataDirectories) -> Result<PathBuf> {
+/// Returns the CodeLLDB adapter already installed on disk, without downloading.
+pub fn installed_codelldb(directories: &DataDirectories) -> Option<PathBuf> {
     let destination = directories.bin.join("codelldb");
     let adapter = destination.join(if cfg!(windows) {
         "adapter/codelldb.exe"
     } else {
         "adapter/codelldb"
     });
-    if adapter.is_file() && codelldb_install_complete(&destination) {
+    (adapter.is_file() && codelldb_install_complete(&destination)).then_some(adapter)
+}
+
+pub fn install_codelldb(directories: &DataDirectories) -> Result<PathBuf> {
+    if let Some(adapter) = installed_codelldb(directories) {
         return Ok(adapter);
     }
     let asset_name = codelldb_asset_name(std::env::consts::OS, std::env::consts::ARCH)?;
@@ -304,21 +454,37 @@ pub fn install_codelldb(directories: &DataDirectories) -> Result<PathBuf> {
         .into_iter()
         .find(|asset| asset.name == asset_name)
         .with_context(|| format!("CodeLLDB release has no {asset_name}"))?;
-    let archive_part = directories.bin.join("codelldb.vsix.part");
-    let staging = directories.bin.join("codelldb.part");
+    let response = client
+        .get(asset.browser_download_url.as_str())
+        .send()
+        .context("could not download CodeLLDB")?
+        .error_for_status()
+        .context("CodeLLDB download returned an error")?;
+    install_codelldb_from(directories, &asset, response)
+}
+
+fn install_codelldb_from<R: Read>(
+    directories: &DataDirectories,
+    asset: &Asset,
+    source: R,
+) -> Result<PathBuf> {
+    if let Some(adapter) = installed_codelldb(directories) {
+        return Ok(adapter);
+    }
+    let destination = directories.bin.join("codelldb");
+    let adapter = destination.join(if cfg!(windows) {
+        "adapter/codelldb.exe"
+    } else {
+        "adapter/codelldb"
+    });
+    let archive_part = unique_part(&directories.bin.join("codelldb.vsix"));
+    let staging = unique_part(&directories.bin.join("codelldb.staging"));
     let result = (|| -> Result<()> {
-        let mut response = client
-            .get(asset.browser_download_url)
-            .send()
-            .context("could not download CodeLLDB")?
-            .error_for_status()
-            .context("CodeLLDB download returned an error")?;
-        download_to_part(&mut response, &archive_part)
-            .context("could not save CodeLLDB archive")?;
-        let archive =
-            std::fs::File::open(&archive_part).context("could not reopen CodeLLDB archive")?;
+        let (mut archive, actual) =
+            download_to_part(source, &archive_part).context("could not save CodeLLDB archive")?;
+        verify_asset_digest(asset, &actual)?;
         extract_codelldb_archive(
-            archive,
+            &mut archive,
             &staging,
             if cfg!(windows) {
                 "adapter/codelldb.exe"
@@ -326,13 +492,17 @@ pub fn install_codelldb(directories: &DataDirectories) -> Result<PathBuf> {
                 "adapter/codelldb"
             },
         )?;
+        let _lock = InstallLock::acquire(&directories.bin)?;
+        if installed_codelldb(directories).is_some() {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Ok(());
+        }
         let backup = directories.bin.join("codelldb.previous");
-        activate_staging(&staging, &destination, &backup)?;
-        Ok(())
+        activate_staging(&staging, &destination, &backup)
     })();
-    let _ = std::fs::remove_file(archive_part);
+    let _ = std::fs::remove_file(&archive_part);
     if result.is_err() {
-        let _ = std::fs::remove_dir_all(staging);
+        let _ = std::fs::remove_dir_all(&staging);
     }
     result?;
     Ok(adapter)
@@ -363,26 +533,36 @@ pub fn install_rust_analyzer(directories: &DataDirectories) -> Result<PathBuf> {
         .into_iter()
         .find(|asset| asset.name == asset_name)
         .with_context(|| format!("official release does not contain {asset_name}"))?;
+    let response = client
+        .get(asset.browser_download_url.as_str())
+        .send()
+        .context("could not download rust-analyzer")?
+        .error_for_status()
+        .context("rust-analyzer download returned an error")?;
+    install_rust_analyzer_from(directories, &asset, response)
+}
 
-    let archive_part = destination.with_extension("gz.part");
-    let binary_part = destination.with_extension("part");
-    if binary_part.exists() {
-        std::fs::remove_file(&binary_part)
-            .context("could not remove stale rust-analyzer partial")?;
+fn install_rust_analyzer_from<R: Read>(
+    directories: &DataDirectories,
+    asset: &Asset,
+    source: R,
+) -> Result<PathBuf> {
+    let destination = directories.rust_analyzer_path();
+    if destination.is_file() {
+        return Ok(destination);
     }
+    let archive_part = unique_part(&destination.with_extension("gz"));
+    let binary_part = unique_part(&destination);
     let result = (|| -> Result<()> {
-        let mut response = client
-            .get(asset.browser_download_url)
-            .send()
-            .context("could not download rust-analyzer")?
-            .error_for_status()
-            .context("rust-analyzer download returned an error")?;
-        download_to_part(&mut response, &archive_part)
+        let (mut archive, actual) = download_to_part(source, &archive_part)
             .context("could not save rust-analyzer archive")?;
-
-        let source =
-            std::fs::File::open(&archive_part).context("could not reopen downloaded archive")?;
-        extract_rust_analyzer(source, &binary_part)?;
+        verify_asset_digest(asset, &actual)?;
+        extract_rust_analyzer(&mut archive, &binary_part)?;
+        let _lock = InstallLock::acquire(&directories.bin)?;
+        if destination.is_file() {
+            let _ = std::fs::remove_file(&binary_part);
+            return Ok(());
+        }
         std::fs::rename(&binary_part, &destination).with_context(|| {
             format!(
                 "could not install rust-analyzer at {}",
@@ -546,11 +726,13 @@ fn cache_is_fresh(fetched_at: u64, now: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        activate_staging, cache_is_fresh, codelldb_asset_name, dependency_requirements,
-        download_to_part, extract_codelldb_archive, extract_rust_analyzer,
-        rust_analyzer_asset_name,
+        Asset, DataDirectories, InstallLock, activate_staging, cache_is_fresh, codelldb_asset_name,
+        dependency_requirements, download_to_part, extract_codelldb_archive, extract_rust_analyzer,
+        hex_digest, install_codelldb_from, install_rust_analyzer_from, installed_codelldb,
+        rust_analyzer_asset_name, verify_asset_digest,
     };
-    use std::io::{Cursor, Write};
+    use sha2::{Digest, Sha256};
+    use std::io::{Cursor, Read, Write};
 
     #[test]
     fn maps_supported_platforms_to_official_assets() {
@@ -753,5 +935,201 @@ libc = "0.2"
         let part = temp.path().join("release.gz.part");
         assert!(download_to_part(Interrupted(false), &part).is_err());
         assert!(!part.exists(), "failed download must not leave a partial");
+    }
+
+    #[test]
+    fn download_hashes_bytes_and_rejects_unverified_assets() {
+        let temp = tempfile::tempdir().expect("temporary download directory");
+        let part = temp.path().join("asset.part");
+        let (mut archive, digest) =
+            download_to_part(std::io::Cursor::new(b"hello"), &part).expect("download succeeds");
+        // SHA-256("hello")
+        assert_eq!(
+            digest,
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        assert!(part.exists());
+        let mut contents = String::new();
+        archive
+            .read_to_string(&mut contents)
+            .expect("the verified handle is readable");
+        assert_eq!(contents, "hello");
+
+        let verified = Asset {
+            name: "release.gz".to_owned(),
+            browser_download_url: String::new(),
+            digest: Some(format!("sha256:{}", digest.to_uppercase())),
+        };
+        verify_asset_digest(&verified, &digest).expect("matching digest is accepted");
+
+        let mismatched = Asset {
+            digest: Some("sha256:00".to_owned()),
+            ..verified
+        };
+        assert!(verify_asset_digest(&mismatched, &digest).is_err());
+
+        let unverified = Asset {
+            digest: None,
+            ..mismatched
+        };
+        let error =
+            verify_asset_digest(&unverified, &digest).expect_err("missing digest is refused");
+        assert!(error.to_string().contains("no published digest"), "{error}");
+    }
+
+    fn data_directories(root: &std::path::Path) -> DataDirectories {
+        let directories = DataDirectories {
+            root: root.to_path_buf(),
+            bin: root.join("bin"),
+            cache: root.join("cache"),
+            themes: root.join("themes"),
+        };
+        std::fs::create_dir_all(&directories.bin).expect("bin directory");
+        directories
+    }
+
+    fn asset_with_digest(name: &str, digest: Option<String>) -> Asset {
+        Asset {
+            name: name.to_owned(),
+            browser_download_url: String::new(),
+            digest,
+        }
+    }
+
+    fn gzip_archive(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).expect("gzip payload");
+        encoder.finish().expect("finish gzip")
+    }
+
+    fn codelldb_vsix() -> Vec<u8> {
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        archive
+            .start_file("extension/adapter/codelldb", options)
+            .expect("adapter entry");
+        archive
+            .write_all(b"debug-adapter")
+            .expect("adapter payload");
+        #[cfg(unix)]
+        let server_options = options.unix_permissions(0o755);
+        #[cfg(not(unix))]
+        let server_options = options;
+        archive
+            .start_file("extension/lldb/bin/lldb-server", server_options)
+            .expect("lldb server entry");
+        archive.write_all(b"server").expect("lldb server payload");
+        archive
+            .start_file("extension/lang_support/rust.py", options)
+            .expect("rust support entry");
+        archive.write_all(b"support").expect("rust support payload");
+        archive.finish().expect("finish VSIX").into_inner()
+    }
+
+    #[test]
+    fn installation_lock_is_exclusive_and_recovers_stale_locks() {
+        let temp = tempfile::tempdir().expect("temporary lock directory");
+        let held = InstallLock::acquire(temp.path()).expect("lock is free");
+        assert!(
+            InstallLock::acquire(temp.path()).is_err(),
+            "a second installation must not run concurrently"
+        );
+        drop(held);
+        let released = InstallLock::acquire(temp.path()).expect("lock is released on drop");
+        drop(released);
+        assert!(!temp.path().join(".install.lock").exists());
+
+        std::fs::write(temp.path().join(".install.lock"), "dead owner").expect("stale lock file");
+        let recovered =
+            InstallLock::acquire_with_stale_after(temp.path(), std::time::Duration::ZERO)
+                .expect("stale lock is broken");
+        drop(recovered);
+        assert!(!temp.path().join(".install.lock").exists());
+
+        // An owner whose lock was broken must never remove the new owner's lock.
+        let old = InstallLock::acquire(temp.path()).expect("lock is free");
+        let new = InstallLock::acquire_with_stale_after(temp.path(), std::time::Duration::ZERO)
+            .expect("stale lock is broken");
+        drop(old);
+        assert!(
+            temp.path().join(".install.lock").exists(),
+            "the previous owner must not delete the new lock"
+        );
+        drop(new);
+        assert!(!temp.path().join(".install.lock").exists());
+    }
+
+    #[test]
+    fn install_rust_analyzer_wiring_verifies_digest_before_extracting() {
+        let archive = gzip_archive(b"verified binary");
+        let digest = hex_digest(&Sha256::digest(&archive));
+
+        let good_dir = tempfile::tempdir().expect("temporary install directory");
+        let good = data_directories(good_dir.path());
+        let installed = install_rust_analyzer_from(
+            &good,
+            &asset_with_digest("rust-analyzer.gz", Some(format!("sha256:{digest}"))),
+            Cursor::new(archive.clone()),
+        )
+        .expect("verified asset installs");
+        assert_eq!(
+            std::fs::read(&installed).expect("installed binary"),
+            b"verified binary"
+        );
+
+        let bad_dir = tempfile::tempdir().expect("temporary bad install directory");
+        let bad = data_directories(bad_dir.path());
+        let error = install_rust_analyzer_from(
+            &bad,
+            &asset_with_digest("rust-analyzer.gz", Some("sha256:00".to_owned())),
+            Cursor::new(archive.clone()),
+        )
+        .expect_err("checksum mismatch must abort before extraction");
+        assert!(error.to_string().contains("checksum mismatch"), "{error}");
+        assert!(!bad.rust_analyzer_path().exists());
+        assert_eq!(
+            std::fs::read_dir(&bad.bin).expect("bin entries").count(),
+            0,
+            "a refused install must not leave partials"
+        );
+
+        let unverified_dir = tempfile::tempdir().expect("temporary unverified directory");
+        let unverified = data_directories(unverified_dir.path());
+        let error = install_rust_analyzer_from(
+            &unverified,
+            &asset_with_digest("rust-analyzer.gz", None),
+            Cursor::new(archive),
+        )
+        .expect_err("asset without digest must be refused");
+        assert!(error.to_string().contains("no published digest"), "{error}");
+        assert!(!unverified.rust_analyzer_path().exists());
+    }
+
+    #[test]
+    fn install_codelldb_wiring_verifies_digest_before_extracting() {
+        let vsix = codelldb_vsix();
+        let digest = hex_digest(&Sha256::digest(&vsix));
+
+        let good_dir = tempfile::tempdir().expect("temporary install directory");
+        let good = data_directories(good_dir.path());
+        let adapter = install_codelldb_from(
+            &good,
+            &asset_with_digest("codelldb.vsix", Some(format!("sha256:{digest}"))),
+            Cursor::new(vsix.clone()),
+        )
+        .expect("verified CodeLLDB installs");
+        assert!(adapter.is_file());
+        assert!(installed_codelldb(&good).is_some());
+
+        let bad_dir = tempfile::tempdir().expect("temporary bad install directory");
+        let bad = data_directories(bad_dir.path());
+        let error = install_codelldb_from(
+            &bad,
+            &asset_with_digest("codelldb.vsix", Some("sha256:00".to_owned())),
+            Cursor::new(vsix),
+        )
+        .expect_err("checksum mismatch must abort before extraction");
+        assert!(error.to_string().contains("checksum mismatch"), "{error}");
+        assert!(installed_codelldb(&bad).is_none());
     }
 }

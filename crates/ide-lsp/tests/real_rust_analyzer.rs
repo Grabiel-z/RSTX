@@ -270,6 +270,146 @@ while True:
 }
 
 #[tokio::test]
+async fn oversized_message_length_is_rejected_without_allocating() {
+    use std::process::Stdio;
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipping oversized message test: python3 is unavailable");
+        return;
+    }
+    let temp = tempfile::tempdir().expect("temporary project");
+    let script = r#"import sys, time
+length = None
+while True:
+    line = sys.stdin.buffer.readline()
+    if not line:
+        sys.exit(0)
+    if line in (b"\r\n", b"\n"):
+        break
+    if line.lower().startswith(b"content-length:"):
+        length = int(line.split(b":", 1)[1].strip())
+sys.stdin.buffer.read(length)
+sys.stdout.buffer.write(b"Content-Length: 1000000000000\r\n\r\n")
+sys.stdout.buffer.flush()
+time.sleep(60)
+"#;
+    let mut command = tokio::process::Command::new("python3");
+    command
+        .arg("-u")
+        .arg("-c")
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let error = match LspClient::spawn_command(command, temp.path()).await {
+        Ok(_) => panic!("an oversized message must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("exceeds"), "{error}");
+}
+
+#[tokio::test]
+async fn oversized_header_is_rejected_without_buffering_it_all() {
+    use std::process::Stdio;
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipping oversized header test: python3 is unavailable");
+        return;
+    }
+    let temp = tempfile::tempdir().expect("temporary project");
+    let script = r#"import sys, time
+length = None
+while True:
+    line = sys.stdin.buffer.readline()
+    if not line:
+        sys.exit(0)
+    if line in (b"\r\n", b"\n"):
+        break
+    if line.lower().startswith(b"content-length:"):
+        length = int(line.split(b":", 1)[1].strip())
+sys.stdin.buffer.read(length)
+sys.stdout.buffer.write(b"X-Pad: " + b"a" * 20000)
+sys.stdout.buffer.flush()
+time.sleep(60)
+"#;
+    let mut command = tokio::process::Command::new("python3");
+    command
+        .arg("-u")
+        .arg("-c")
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let error = match LspClient::spawn_command(command, temp.path()).await {
+        Ok(_) => panic!("an oversized header must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("header exceeded"), "{error}");
+}
+
+#[tokio::test]
+async fn request_timeout_unblocks_a_hung_server() {
+    use std::process::Stdio;
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipping hung server test: python3 is unavailable");
+        return;
+    }
+    let temp = tempfile::tempdir().expect("temporary project");
+    let script = r#"import json, sys, time
+def read_message():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            sys.exit(0)
+        if line in (b"\r\n", b"\n"):
+            break
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(length))
+while True:
+    request = read_message()
+    method = request.get("method", "")
+    if "id" in request:
+        if method == "initialize":
+            body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"capabilities": {}}}).encode()
+            sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+            sys.stdout.buffer.flush()
+        else:
+            time.sleep(60)
+    if method == "exit":
+        sys.exit(0)
+"#;
+    let mut command = tokio::process::Command::new("python3");
+    command
+        .arg("-u")
+        .arg("-c")
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut client = LspClient::spawn_command(command, temp.path())
+        .await
+        .expect("initialize is answered");
+    client.set_request_timeout(Duration::from_millis(300));
+    let uri = file_uri(&temp.path().join("src.rs")).expect("file URI");
+    let started = std::time::Instant::now();
+    let error = client
+        .hover(&uri, Position::new(0, 0))
+        .await
+        .expect_err("a hung request must time out");
+    assert!(error.to_string().contains("timed out"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
 async fn stdio_client_reports_an_unexpected_server_exit() {
     use std::process::Stdio;
     let temp = tempfile::tempdir().expect("temporary project");

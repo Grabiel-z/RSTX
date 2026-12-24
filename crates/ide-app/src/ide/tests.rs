@@ -447,6 +447,22 @@ fn session_round_trip_preserves_tabs_drafts_cursors_scrolls_and_split() {
         split_scroll_line: 7,
     };
     save_session_to(&path, &session).expect("save session");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path)
+            .expect("session metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "session files must be private");
+        let dir_mode = std::fs::metadata(&dir)
+            .expect("session dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "session directories must be private");
+    }
     let loaded = load_session_from(&path).expect("load session");
     assert_eq!(loaded, session);
     assert_eq!(loaded.tabs[0].draft.as_deref(), Some("fn draft() {}\n"));
@@ -533,7 +549,16 @@ fn config_default_is_created_and_round_trips() {
     assert_eq!(partial.tab_size, 4);
     assert_eq!(partial.language, Language::Es);
     assert!(default_config_text().contains("tab_size = 4"));
-    assert!(config_file_path().ends_with(".config/rstx/config.toml"));
+    let config_path = config_file_path();
+    assert!(config_path.ends_with("config.toml"));
+    assert!(
+        config_path
+            .to_string_lossy()
+            .to_lowercase()
+            .contains("rustlangide"),
+        "configuration lives under the unified application directory: {}",
+        config_path.display()
+    );
     let invalid = dir.join("invalid.toml");
     std::fs::write(&invalid, "font_size = [broken").expect("write invalid config");
     assert_eq!(load_or_create_config(&invalid), Config::default());
@@ -567,7 +592,7 @@ fn cli_arguments_parse_workspace_file_version_and_help() {
     assert!(help.help && !help.version);
     let text = cli_help_text();
     assert!(text.contains("rstx archivo.rs"));
-    assert!(text.contains("~/.config/rstx/config.toml"));
+    assert!(text.contains("~/.config/rustlangide/config.toml"));
     assert!(text.contains(env!("CARGO_PKG_VERSION")));
 }
 
@@ -825,6 +850,71 @@ fn legacy_settings_json_migrates_once_without_overwriting_config_toml() {
     assert_eq!(loaded.theme, "custom");
 
     std::fs::remove_dir_all(&dir).expect("remove migration dir");
+}
+
+#[test]
+fn legacy_state_is_copied_to_unified_directories_without_deleting_originals() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock is after Unix epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("rstx-paths-{}-{nonce}", std::process::id()));
+    let legacy_data = root.join("legacy-data");
+    let legacy_config = root.join("legacy-config").join("config.toml");
+    let data = root.join("data");
+    let config = root.join("config").join("config.toml");
+    std::fs::create_dir_all(legacy_data.join("sessions")).expect("legacy sessions");
+    std::fs::create_dir_all(legacy_config.parent().expect("config parent")).expect("legacy config");
+    std::fs::write(legacy_data.join("session.json"), "{\"tabs\":[]}").expect("legacy session");
+    std::fs::write(legacy_data.join("sessions/abc.json"), "{}").expect("legacy project session");
+    std::fs::write(legacy_data.join("recent.json"), "[\"/tmp/a\"]").expect("legacy recent");
+    std::fs::write(&legacy_config, "font_size = 15.0\n").expect("legacy config");
+
+    migrate_legacy_paths_from(&legacy_data, &legacy_config, &data, &config);
+    assert_eq!(
+        std::fs::read_to_string(data.join("session.json")).expect("migrated session"),
+        "{\"tabs\":[]}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(data.join("sessions/abc.json")).expect("migrated project session"),
+        "{}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config).expect("migrated config"),
+        "font_size = 15.0\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(data.join("recent.json")).expect("migrated recent"),
+        "[\"/tmp/a\"]"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(data.join("session.json"))
+            .expect("migrated session metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "migrated session files must be private");
+    }
+    assert!(
+        legacy_data.join("session.json").exists() && legacy_config.exists(),
+        "legacy data must be preserved"
+    );
+
+    // Existing destinations always win.
+    std::fs::write(data.join("session.json"), "newer").expect("new session");
+    std::fs::write(&config, "font_size = 20.0\n").expect("new config");
+    migrate_legacy_paths_from(&legacy_data, &legacy_config, &data, &config);
+    assert_eq!(
+        std::fs::read_to_string(data.join("session.json")).expect("kept session"),
+        "newer"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config).expect("kept config"),
+        "font_size = 20.0\n"
+    );
+    std::fs::remove_dir_all(&root).expect("remove migration root");
 }
 
 #[test]

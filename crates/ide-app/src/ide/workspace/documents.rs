@@ -442,10 +442,33 @@ impl RustIde {
             self.refresh_workspace_entries(cx);
             return;
         }
+        let dirty = (0..self.workspace.tabs.len()).collect::<Vec<_>>();
+        if dirty.iter().any(|index| {
+            let tab = &self.workspace.tabs[*index];
+            !tab.binary && tab.buffer.is_modified()
+        }) {
+            self.editor.pending_close = Some(PendingClose {
+                tabs: dirty,
+                next_workspace: Some(folder),
+            });
+            cx.notify();
+            return;
+        }
+        self.open_folder_now(folder, cx);
+    }
+
+    /// Opens a folder without asking about unsaved tabs. Used after the user
+    /// has already resolved the pending close.
+    pub(crate) fn open_folder_now(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        if folder == self.workspace.root {
+            self.refresh_workspace_entries(cx);
+            return;
+        }
         self.save_session_now();
-        self.close_all_tabs(cx);
+        self.close_all_tabs_now(cx);
         self.stop_debug(cx);
         self.workspace.root = folder.clone();
+        self.workspace.trusted = is_workspace_trusted(&folder);
         self.workspace.collapsed.clear();
         self.ui.panel_input = None;
         self.record_recent(&folder);
@@ -462,10 +485,37 @@ impl RustIde {
         self.git.message = None;
         self.refresh_workspace_entries(cx);
         self.reload_cargo_center(cx);
-        self.start_lsp_actor(self.build.toolchain.rust_analyzer_path(), cx);
+        let analyzer = self.build.toolchain.rust_analyzer_path();
+        if analyzer.is_file() {
+            self.start_lsp_actor(analyzer, cx);
+        } else {
+            self.build.tool_status =
+                "rust-analyzer is not installed · run Tools: Retry Downloads".to_owned();
+        }
         self.request_git_refresh(true, cx);
         self.restore_session(cx);
         self.ui.status = format!("Workspace: {}", folder.display());
+        cx.notify();
+    }
+
+    pub(crate) fn close_all_tabs_now(&mut self, cx: &mut Context<Self>) {
+        self.capture_document_scrolls();
+        let paths = self
+            .workspace
+            .tabs
+            .drain(..)
+            .map(|tab| tab.path)
+            .collect::<Vec<_>>();
+        for path in &paths {
+            self.release_document_state(path);
+        }
+        self.editor.active = None;
+        self.editor.split_tab = None;
+        self.editor.split_view = false;
+        self.editor.split_active = false;
+        self.git.gutter.clear();
+        self.set_hover_text(None);
+        self.language.hover_anchor = None;
         cx.notify();
     }
 

@@ -373,6 +373,8 @@ pub(crate) fn editor_pane(
                 ide.editor.line_cache.borrow_mut().prepare(LineCacheKey {
                     path: active_path.clone(),
                     revision: tab.revision,
+                    syntax_version: tab.syntax_version,
+                    semantic_revision: tab.semantic_revision,
                     font_size_bits: font_size.to_bits(),
                     selections: selection_chars
                         .iter()
@@ -671,11 +673,10 @@ pub(crate) fn minimap(
     let bottom_actual = visible_to_actual_line(bottom_visible, hidden).min(total_lines - 1);
     let viewport_top =
         (top_actual as f32 / total_lines as f32 * editor_height).clamp(0.0, editor_height);
-    let viewport_height = (((bottom_actual.saturating_sub(top_actual) + 1) as f32
+    let viewport_height = ((bottom_actual.saturating_sub(top_actual) + 1) as f32
         / total_lines as f32)
-        * editor_height)
-        .clamp(10.0, editor_height - viewport_top.max(0.0))
-        .max(10.0);
+        * editor_height;
+    let viewport_height = minimap_viewport_height(editor_height, viewport_top, viewport_height);
     let theme = ide_theme::from_name(&ide.preferences.theme);
     let theme_key = theme_fingerprint(&theme);
     let cached = tab
@@ -1049,5 +1050,27 @@ impl RustIde {
         };
         scroll.scroll_to_item_strict(visible_index, ScrollStrategy::Top);
         cx.notify();
+    }
+}
+
+/// Height of the minimap viewport thumb, clamped to the minimap area.
+///
+/// `viewport_top` can reach `editor_height` near the end of a long file, so the
+/// upper bound is clamped separately: `f32::clamp` panics when `min > max`.
+fn minimap_viewport_height(editor_height: f32, viewport_top: f32, raw_height: f32) -> f32 {
+    raw_height
+        .clamp(10.0, (editor_height - viewport_top.max(0.0)).max(10.0))
+        .max(10.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::minimap_viewport_height;
+
+    #[test]
+    fn minimap_viewport_height_never_panics_at_the_bottom_of_a_file() {
+        assert_eq!(minimap_viewport_height(600.0, 590.0, 300.0), 10.0);
+        assert_eq!(minimap_viewport_height(600.0, 0.0, 300.0), 300.0);
+        assert_eq!(minimap_viewport_height(600.0, 650.0, 10.0), 10.0);
     }
 }

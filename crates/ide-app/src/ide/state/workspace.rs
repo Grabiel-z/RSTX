@@ -27,10 +27,13 @@ pub(crate) struct WorkspaceState {
     pub(crate) search_generation: u64,
     pub(crate) search_cancel: Arc<AtomicBool>,
     pub(crate) recent: Vec<PathBuf>,
+    /// Whether the user authorized destructive operations in this workspace.
+    pub(crate) trusted: bool,
 }
 
 impl WorkspaceState {
     pub(crate) fn new(root: PathBuf, recent: Vec<PathBuf>) -> Self {
+        let trusted = is_workspace_trusted(&root);
         Self {
             root,
             entries: Vec::new(),
@@ -43,6 +46,7 @@ impl WorkspaceState {
             search_generation: 0,
             search_cancel: Arc::new(AtomicBool::new(false)),
             recent,
+            trusted,
         }
     }
 }

@@ -19,7 +19,7 @@ use lsp_types::{GotoDefinitionResponse, Hover};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::Mutex as AsyncMutex,
 };
@@ -59,7 +59,7 @@ pub use semantic::{
 };
 pub use workspace_edit::{
     WorkspaceEditOutcome, WorkspaceResourceUpdate, apply_lsp_text_edits, apply_workspace_edit,
-    prepare_rename_placeholder, workspace_edit_text_edits,
+    prepare_rename_placeholder, workspace_edit_text_edits, workspace_edit_trust_requirement,
 };
 
 pub(crate) use diagnostics::process_diagnostics;
@@ -70,3 +70,4 @@ pub(crate) use protocol::{
 pub(crate) use transport::{
     cancel_request_notification, encode_framed_message, json_rpc_notification, read_framed_message,
 };
+pub(crate) use workspace_edit::ensure_edit_allowed;

@@ -87,7 +87,8 @@ impl Default for DebugConfig {
     }
 }
 
-/// Single source of truth for user preferences (`~/.config/rstx/config.toml`).
+/// Single source of truth for user preferences (under the platform
+/// configuration directory resolved by `ProjectDirs`).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct Config {

@@ -325,6 +325,16 @@ pub async fn discover_tests(
     package_filter: Option<&str>,
 ) -> Result<Vec<DiscoveredTest>, CargoError> {
     let mut discovered = Vec::new();
+    // Discovery compiles targets, so Cargo would happily rewrite a stale
+    // `Cargo.lock`. Never touch the user's lock file: with a lock present the
+    // commands run `--locked` and fail loudly instead of updating it.
+    let locked = project.workspace_root.join("Cargo.lock").is_file();
+    let start_test_command = |arguments: &mut Vec<String>| {
+        arguments.push("test".to_owned());
+        if locked {
+            arguments.push("--locked".to_owned());
+        }
+    };
     for package in &project.packages {
         if package_filter.is_some_and(|filter| filter != package.name) {
             continue;
@@ -340,12 +350,9 @@ pub async fn discover_tests(
             }
         }
         if has_test_target || has_doctests {
-            let no_run = vec![
-                "test".to_owned(),
-                "--no-run".to_owned(),
-                "-p".to_owned(),
-                package.name.clone(),
-            ];
+            let mut no_run = Vec::new();
+            start_test_command(&mut no_run);
+            no_run.extend(["--no-run".to_owned(), "-p".to_owned(), package.name.clone()]);
             let (success, _, stderr) = run_capture(&no_run, &project.workspace_root).await?;
             if !success {
                 return Err(CargoError::Process(format!(
@@ -362,12 +369,9 @@ pub async fn discover_tests(
             let Some(flag) = target.kind.selector_flag() else {
                 continue;
             };
-            let mut arguments = vec![
-                "test".to_owned(),
-                "-p".to_owned(),
-                package.name.clone(),
-                flag.to_owned(),
-            ];
+            let mut arguments = Vec::new();
+            start_test_command(&mut arguments);
+            arguments.extend(["-p".to_owned(), package.name.clone(), flag.to_owned()]);
             if target.kind != TargetKind::Lib {
                 arguments.push(target.name.clone());
             }
@@ -394,14 +398,10 @@ pub async fn discover_tests(
             }
         }
         if has_doctests {
-            let arguments = vec![
-                "test".to_owned(),
-                "-p".to_owned(),
-                package.name.clone(),
-                "--doc".to_owned(),
-                "--".to_owned(),
-                "--list".to_owned(),
-            ];
+            let mut arguments = Vec::new();
+            start_test_command(&mut arguments);
+            arguments.extend(["-p".to_owned(), package.name.clone(), "--doc".to_owned()]);
+            arguments.extend(["--".to_owned(), "--list".to_owned()]);
             let (success, stdout, stderr) =
                 run_capture(&arguments, &project.workspace_root).await?;
             if !success {

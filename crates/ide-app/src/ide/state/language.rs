@@ -75,6 +75,7 @@ pub(crate) enum LspActorUpdate {
     WorkspaceText(Vec<(PathBuf, String)>),
     WorkspaceResources(Vec<ide_lsp::WorkspaceResourceUpdate>),
     Control(LspControl),
+    StartFailed(String),
 }
 
 pub(crate) fn install_lsp_control(
@@ -102,17 +103,25 @@ pub(crate) type LspInlayResult = (
 );
 
 pub(crate) fn run_tokio_runtime<F: Future>(future: F) -> Result<F::Output, String> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("could not start Tokio runtime: {error}"))?;
-    Ok(runtime.block_on(future))
+    static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    let runtime = RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("could not start Tokio runtime: {error}"))
+    });
+    match runtime {
+        Ok(runtime) => Ok(runtime.block_on(future)),
+        Err(error) => Err(error.clone()),
+    }
 }
 
 pub(crate) enum LspCommand {
     Restart {
         documents: Vec<(PathBuf, String)>,
     },
+    SetTrust(bool),
     Open {
         path: PathBuf,
         text: String,

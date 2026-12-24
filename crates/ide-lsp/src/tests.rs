@@ -1059,3 +1059,62 @@ fn utf16_position_to_char_handles_astral_characters() {
         6
     );
 }
+
+#[test]
+fn destructive_workspace_edits_require_a_trusted_workspace() {
+    use lsp_types::{DocumentChangeOperation, DocumentChanges, ResourceOp};
+
+    let uri = "file:///tmp/workspace/src/main.rs"
+        .parse::<Uri>()
+        .expect("file URI");
+    let text_only = WorkspaceEdit {
+        changes: Some(std::collections::HashMap::from([(
+            uri.clone(),
+            vec![TextEdit::new(
+                Range::new(Position::new(0, 0), Position::new(0, 1)),
+                "x".to_owned(),
+            )],
+        )])),
+        document_changes: None,
+        change_annotations: None,
+    };
+    assert!(super::workspace_edit_trust_requirement(&text_only).is_none());
+    super::ensure_edit_allowed(false, &text_only).expect("plain text edits never need trust");
+
+    let delete = WorkspaceEdit {
+        changes: None,
+        document_changes: Some(DocumentChanges::Operations(vec![
+            DocumentChangeOperation::Op(ResourceOp::Delete(lsp_types::DeleteFile {
+                uri: uri.clone(),
+                options: None,
+            })),
+        ])),
+        change_annotations: None,
+    };
+    let summary = super::workspace_edit_trust_requirement(&delete).expect("delete needs trust");
+    assert!(summary.contains("delete"), "{summary}");
+    let error = super::ensure_edit_allowed(false, &delete)
+        .expect_err("untrusted workspaces must block resource operations");
+    assert!(error.to_string().contains("not trusted"), "{error}");
+    super::ensure_edit_allowed(true, &delete).expect("trusted workspaces allow the edit");
+
+    let rename = WorkspaceEdit {
+        changes: None,
+        document_changes: Some(DocumentChanges::Operations(vec![
+            DocumentChangeOperation::Op(ResourceOp::Rename(lsp_types::RenameFile {
+                old_uri: uri.clone(),
+                new_uri: "file:///tmp/workspace/src/lib.rs"
+                    .parse::<Uri>()
+                    .expect("file URI"),
+                options: None,
+                annotation_id: None,
+            })),
+        ])),
+        change_annotations: None,
+    };
+    assert!(
+        super::workspace_edit_trust_requirement(&rename)
+            .expect("rename needs trust")
+            .contains("rename")
+    );
+}

@@ -202,6 +202,19 @@ impl EditorBuffer {
         let len = rope.len_chars();
         for cursor in &mut self.cursors {
             let head = cursor.head.min(len);
+            let anchor = cursor.anchor.min(len);
+            if !extend_selection && anchor != head {
+                // Collapse an existing selection to the edge matching the
+                // direction instead of stepping from the head into it.
+                let target = if right {
+                    anchor.max(head)
+                } else {
+                    anchor.min(head)
+                };
+                cursor.anchor = target;
+                cursor.head = target;
+                continue;
+            }
             let target = if right {
                 (head + 1).min(len)
             } else {
@@ -718,7 +731,7 @@ impl EditorBuffer {
         {
             end_line -= 1;
         }
-        if (up && start_line == 0) || (!up && end_line + 1 >= total_lines) {
+        if (up && start_line == 0) || (!up && end_line >= last_content_line(&rope)) {
             return None;
         }
         let first_affected = if up { start_line - 1 } else { start_line };
@@ -729,23 +742,27 @@ impl EditorBuffer {
         } else {
             rope.len_chars()
         };
-        let had_trailing_newline = region_end > region_start && rope.char(region_end - 1) == '\n';
-        let mut lines = (first_affected..=last_affected)
-            .map(|index| {
-                let line = rope.line(index).to_string();
-                line.trim_end_matches(['\r', '\n']).to_owned()
-            })
-            .collect::<Vec<_>>();
-        if up {
-            let previous = lines.remove(0);
-            lines.push(previous);
-        } else {
-            let next = lines.pop().expect("affected range has a next line");
-            lines.insert(0, next);
+        // Rotate line contents while keeping each line's original terminator,
+        // so CRLF files stay CRLF and the text length never changes.
+        let mut contents = Vec::with_capacity(last_affected - first_affected + 1);
+        let mut terminators = Vec::with_capacity(contents.capacity());
+        for index in first_affected..=last_affected {
+            let line = rope.line(index).to_string();
+            let content_end = line.trim_end_matches(['\r', '\n']).len();
+            contents.push(line[..content_end].to_owned());
+            terminators.push(line[content_end..].to_owned());
         }
-        let mut replacement = lines.join("\n");
-        if had_trailing_newline {
-            replacement.push('\n');
+        if up {
+            let previous = contents.remove(0);
+            contents.push(previous);
+        } else {
+            let next = contents.pop().expect("affected range has a next line");
+            contents.insert(0, next);
+        }
+        let mut replacement = String::new();
+        for (content, terminator) in contents.into_iter().zip(terminators) {
+            replacement.push_str(&content);
+            replacement.push_str(&terminator);
         }
         let start_column = start_char.saturating_sub(rope.line_to_char(start_line));
         let end_column = end_char.saturating_sub(rope.line_to_char(end_line));
@@ -798,10 +815,17 @@ impl EditorBuffer {
         let (insert_at, insertion, new_cursor) = if line_text.ends_with('\n') {
             (line_end, line_text.clone(), line_end + column)
         } else {
+            // Keep the file's line-ending style when duplicating the last line.
+            let terminator =
+                if line_index > 0 && rope.line(line_index - 1).to_string().ends_with("\r\n") {
+                    "\r\n"
+                } else {
+                    "\n"
+                };
             (
                 line_end,
-                format!("\n{line_text}"),
-                line_end + 1 + column.min(line_text.chars().count()),
+                format!("{terminator}{line_text}"),
+                line_end + terminator.chars().count() + column.min(line_text.chars().count()),
             )
         };
         let change = self.replace(insert_at..insert_at, &insertion);
@@ -857,8 +881,16 @@ impl EditorBuffer {
                 let content = line_text.trim_end_matches(['\r', '\n']);
                 let mut remove_start = line_start + indent.min(content.chars().count());
                 let mut remove_len = 2usize;
-                let after_slashes = content.chars().nth(indent + 2);
-                if after_slashes == Some(' ') {
+                let rest = content.chars().skip(indent).collect::<String>();
+                // `////` is a decorative separator, not a doc comment.
+                let is_doc = rest.starts_with("//!")
+                    || (rest.starts_with("///") && !rest.starts_with("////"));
+                if is_doc {
+                    remove_len = 3;
+                    if rest.chars().nth(3) == Some(' ') {
+                        remove_len = 4;
+                    }
+                } else if rest.chars().nth(2) == Some(' ') {
                     remove_len = 3;
                 }
                 if !commented {
@@ -867,7 +899,7 @@ impl EditorBuffer {
                 remove_start = remove_start.min(len);
                 let remove_end = (remove_start + remove_len).min(len);
                 edits.push((remove_start, remove_end, String::new()));
-            } else {
+            } else if !commented {
                 edits.push((line_start, line_start, "// ".to_owned()));
             }
         }
@@ -945,6 +977,17 @@ impl EditorBuffer {
 impl fmt::Display for EditorBuffer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.text, formatter)
+    }
+}
+
+/// Last line that holds content: the phantom empty line after a final line
+/// break (any of ropey's break characters) cannot be moved down into.
+fn last_content_line(rope: &ropey::Rope) -> usize {
+    let last = rope.len_lines().saturating_sub(1);
+    if last > 0 && rope.line(last).len_chars() == 0 {
+        last - 1
+    } else {
+        last
     }
 }
 

@@ -71,7 +71,11 @@ impl RustIde {
                     let rope = tab.buffer.text().clone();
                     let line = rope.char_to_line(cursor.min(rope.len_chars()));
                     let start = rope.line_to_char(line);
-                    let end = rope.line_to_char((line + 1).min(rope.len_lines().saturating_sub(1)));
+                    let end = if line + 1 < rope.len_lines() {
+                        rope.line_to_char(line + 1)
+                    } else {
+                        rope.len_chars()
+                    };
                     tab.buffer.move_cursor(start, false);
                     tab.buffer.move_cursor(end, true);
                 }
@@ -148,6 +152,7 @@ impl RustIde {
             IdeCommand::OpenCommandPalette => self.choose_modal(Modal::Commands),
             IdeCommand::RetryDownloads => self.retry_toolchain(cx),
             IdeCommand::RestartLsp => self.restart_lsp(cx),
+            IdeCommand::ToggleWorkspaceTrust => self.toggle_workspace_trust(cx),
             IdeCommand::CargoRun => self.run_cargo(CargoAction::Run, cx),
             IdeCommand::CargoTest => self.run_cargo(CargoAction::Test, cx),
             IdeCommand::CargoCheck => {

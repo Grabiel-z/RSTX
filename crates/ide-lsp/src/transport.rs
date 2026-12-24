@@ -15,17 +15,36 @@ pub(crate) fn encode_framed_message(message: &Value) -> Result<Vec<u8>> {
     Ok(framed)
 }
 
+/// Hard limit for a single message coming from the language server.
+pub(crate) const MAX_LSP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_LSP_HEADER_BYTES: usize = 8 * 1024;
+
 pub(crate) async fn read_framed_message(output: &mut BufReader<ChildStdout>) -> Result<Value> {
     let mut content_length = None;
+    let mut header_bytes = 0usize;
     loop {
-        let mut line = String::new();
-        let read = output
-            .read_line(&mut line)
-            .await
-            .context("could not read LSP header")?;
-        if read == 0 {
-            bail!("language server closed its output")
+        // Read the header line byte by byte so a server that never sends a
+        // newline cannot grow the buffer past the limit.
+        let mut header = Vec::new();
+        loop {
+            let mut byte = [0u8; 1];
+            let read = output
+                .read(&mut byte)
+                .await
+                .context("could not read LSP header")?;
+            if read == 0 {
+                bail!("language server closed its output")
+            }
+            header.push(byte[0]);
+            header_bytes += 1;
+            if header_bytes > MAX_LSP_HEADER_BYTES {
+                bail!("LSP header exceeded {MAX_LSP_HEADER_BYTES} bytes");
+            }
+            if byte[0] == b'\n' {
+                break;
+            }
         }
+        let line = String::from_utf8_lossy(&header);
         if line == "\r\n" || line == "\n" {
             break;
         }
@@ -41,6 +60,9 @@ pub(crate) async fn read_framed_message(output: &mut BufReader<ChildStdout>) -> 
         }
     }
     let length = content_length.context("LSP message omitted Content-Length")?;
+    if length > MAX_LSP_MESSAGE_BYTES {
+        bail!("LSP message of {length} bytes exceeds the {MAX_LSP_MESSAGE_BYTES} byte limit");
+    }
     let mut payload = vec![0; length];
     output
         .read_exact(&mut payload)

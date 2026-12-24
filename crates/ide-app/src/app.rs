@@ -90,7 +90,7 @@ where
 
 pub(crate) fn cli_help_text() -> String {
     format!(
-        "RSTX (Rust Text) {}\n\nUso:\n  rstx                 Abre el último workspace restaurando la sesión (Hot Exit)\n  rstx .               Abre el directorio actual como workspace\n  rstx archivo.rs      Abre un archivo en su workspace\n  rstx --version       Muestra la versión\n  rstx --help          Muestra esta ayuda\n\nConfiguración: ~/.config/rstx/config.toml\nSesión:        ~/.local/share/rstx/session.json\n",
+        "RSTX (Rust Text) {}\n\nUso:\n  rstx                 Abre el último workspace restaurando la sesión (Hot Exit)\n  rstx .               Abre el directorio actual como workspace\n  rstx archivo.rs      Abre un archivo en su workspace\n  rstx --version       Muestra la versión\n  rstx --help          Muestra esta ayuda\n\nConfiguración: ~/.config/rustlangide/config.toml\nSesión:        ~/.local/share/rustlangide/session.json\n",
         env!("CARGO_PKG_VERSION")
     )
 }

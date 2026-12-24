@@ -529,6 +529,17 @@ pub fn merge_syntax_spans(base: &[SyntaxSpan], semantic: &[SyntaxSpan]) -> Vec<S
     }
     boundaries.sort_unstable();
     boundaries.dedup();
+
+    // Sweep each span set once in start order instead of rescanning it for
+    // every boundary interval: highlighting stays cheap on large files while
+    // preserving the "last started span wins" precedence for nested captures.
+    let mut semantic_spans = semantic.iter().collect::<Vec<_>>();
+    semantic_spans.sort_by_key(|span| span.range.start);
+    let mut base_spans = base.iter().collect::<Vec<_>>();
+    base_spans.sort_by_key(|span| span.range.start);
+    let mut semantic_active = ActiveSpans::default();
+    let mut base_active = ActiveSpans::default();
+
     let mut merged: Vec<SyntaxSpan> = Vec::new();
     for pair in boundaries.windows(2) {
         let start = pair[0];
@@ -536,16 +547,10 @@ pub fn merge_syntax_spans(base: &[SyntaxSpan], semantic: &[SyntaxSpan]) -> Vec<S
         if start >= end {
             continue;
         }
-        let Some(covering) = semantic
-            .iter()
-            .rev()
-            .find(|span| span.range.start <= start && span.range.end >= end)
-            .or_else(|| {
-                base.iter()
-                    .rev()
-                    .find(|span| span.range.start <= start && span.range.end >= end)
-            })
-        else {
+        let covering = semantic_active
+            .covering(&semantic_spans, start, end)
+            .or_else(|| base_active.covering(&base_spans, start, end));
+        let Some(covering) = covering else {
             continue;
         };
         if let Some(last) = merged.last_mut()
@@ -563,4 +568,34 @@ pub fn merge_syntax_spans(base: &[SyntaxSpan], semantic: &[SyntaxSpan]) -> Vec<S
         }
     }
     merged
+}
+
+/// Sliding window of spans that start at or before the current interval.
+#[derive(Default)]
+struct ActiveSpans<'a> {
+    active: Vec<&'a SyntaxSpan>,
+    next: usize,
+}
+
+impl<'a> ActiveSpans<'a> {
+    fn covering(
+        &mut self,
+        spans: &[&'a SyntaxSpan],
+        start: usize,
+        end: usize,
+    ) -> Option<&'a SyntaxSpan> {
+        while let Some(span) = spans.get(self.next) {
+            if span.range.start > start {
+                break;
+            }
+            self.active.push(span);
+            self.next += 1;
+        }
+        self.active.retain(|span| span.range.end > start);
+        self.active
+            .iter()
+            .rev()
+            .find(|span| span.range.end >= end)
+            .copied()
+    }
 }

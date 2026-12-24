@@ -377,7 +377,28 @@ impl DebugAdapter {
         self.wait_for_any_event(&[name]).await
     }
 
+    /// Waits for the next matching event without a deadline; callers cancel it
+    /// through their own `select!` (the debug actor does).
     pub async fn wait_for_any_event(&mut self, names: &[&str]) -> Result<DapEvent> {
+        self.wait_for_any_event_until(names, None).await
+    }
+
+    /// Like [`Self::wait_for_any_event`], but fails after `timeout` without a
+    /// matching event. The deadline covers the whole wait, not each read.
+    pub async fn wait_for_any_event_timeout(
+        &mut self,
+        names: &[&str],
+        timeout: Duration,
+    ) -> Result<DapEvent> {
+        self.wait_for_any_event_until(names, Some(timeout)).await
+    }
+
+    async fn wait_for_any_event_until(
+        &mut self,
+        names: &[&str],
+        timeout: Option<Duration>,
+    ) -> Result<DapEvent> {
+        let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
         if let Some(index) = self.events.iter().position(|event| {
             event
                 .get("event")
@@ -388,7 +409,17 @@ impl DebugAdapter {
             return serde_json::from_value(event).context("invalid DAP event");
         }
         loop {
-            let message = self.read().await?;
+            let read = self.read();
+            let message = match deadline {
+                Some(deadline) => {
+                    tokio::time::timeout_at(deadline, read)
+                        .await
+                        .map_err(|_| {
+                            anyhow!("timed out waiting for DAP event: {}", names.join(", "))
+                        })??
+                }
+                None => read.await?,
+            };
             if message["type"] == "event" {
                 if message
                     .get("event")

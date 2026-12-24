@@ -106,6 +106,43 @@ pub fn apply_workspace_edit(
     execute_workspace_steps(&root, &steps, objects)
 }
 
+/// Summary of the operations in a `WorkspaceEdit` that require an explicitly
+/// trusted workspace: resource operations can create, move or destroy files.
+pub fn workspace_edit_trust_requirement(edit: &WorkspaceEdit) -> Option<String> {
+    let mut operations = Vec::new();
+    if let Some(DocumentChanges::Operations(changes)) = &edit.document_changes {
+        for change in changes {
+            if let lsp_types::DocumentChangeOperation::Op(operation) = change {
+                match operation {
+                    ResourceOp::Create(create) => {
+                        operations.push(format!("create {}", create.uri.as_str()))
+                    }
+                    ResourceOp::Rename(rename) => operations.push(format!(
+                        "rename {} -> {}",
+                        rename.old_uri.as_str(),
+                        rename.new_uri.as_str()
+                    )),
+                    ResourceOp::Delete(delete) => {
+                        operations.push(format!("delete {}", delete.uri.as_str()))
+                    }
+                }
+            }
+        }
+    }
+    (!operations.is_empty()).then(|| operations.join(", "))
+}
+
+/// Rejects an edit that needs a trusted workspace when trust is missing.
+pub(crate) fn ensure_edit_allowed(
+    allow_destructive_edits: bool,
+    edit: &WorkspaceEdit,
+) -> Result<()> {
+    if !allow_destructive_edits && let Some(summary) = workspace_edit_trust_requirement(edit) {
+        bail!("workspace is not trusted; blocked operation: {summary}");
+    }
+    Ok(())
+}
+
 fn document_edits(document: &lsp_types::TextDocumentEdit) -> Vec<TextEdit> {
     document
         .edits

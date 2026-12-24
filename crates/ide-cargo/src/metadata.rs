@@ -420,7 +420,9 @@ pub async fn load_metadata(directory: &Path) -> Result<CargoProject, CargoError>
     let output = tokio::time::timeout(
         METADATA_TIMEOUT,
         Command::new("cargo")
-            .args(["metadata", "--format-version", "1", "--no-deps"])
+            // `--no-deps` never resolves dependencies, so `--locked` cannot
+            // fail here; it only guarantees metadata can never rewrite the lock.
+            .args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
             .current_dir(directory)
             .env("CARGO_TERM_COLOR", "never")
             .kill_on_drop(true)

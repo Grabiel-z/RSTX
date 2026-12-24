@@ -1,12 +1,75 @@
 use super::*;
 
+fn project_dirs() -> Option<directories::ProjectDirs> {
+    directories::ProjectDirs::from("org", "RustlangIDE", "RustlangIDE")
+}
+
+/// Unified application data root, shared with the toolchain manager so every
+/// component writes under one directory tree.
 pub(crate) fn rstx_data_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
+    project_dirs()
+        .map(|dirs| dirs.data_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(".local")
-        .join("share")
-        .join("rstx")
+}
+
+/// Copies data written by older versions into the unified directories.
+/// Existing destinations always win and nothing is deleted.
+pub(crate) fn migrate_legacy_paths() {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    migrate_legacy_paths_from(
+        &home.join(".local").join("share").join("rstx"),
+        &home.join(".config").join("rstx").join("config.toml"),
+        &rstx_data_dir(),
+        &config_file_path(),
+    );
+}
+
+pub(crate) fn migrate_legacy_paths_from(
+    legacy_data: &Path,
+    legacy_config: &Path,
+    data: &Path,
+    config: &Path,
+) {
+    for name in ["session.json", "recent.json", "session-migration-v1"] {
+        copy_if_missing(&legacy_data.join(name), &data.join(name));
+    }
+    if let Ok(entries) = std::fs::read_dir(legacy_data.join("sessions")) {
+        for entry in entries.flatten() {
+            if entry.path().is_file() {
+                copy_if_missing(
+                    &entry.path(),
+                    &data.join("sessions").join(entry.file_name()),
+                );
+            }
+        }
+    }
+    copy_if_missing(legacy_config, config);
+}
+
+fn copy_if_missing(source: &Path, destination: &Path) {
+    if destination.exists() || !source.is_file() {
+        return;
+    }
+    if let Some(parent) = destination.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        restrict_permissions(parent, 0o700);
+    }
+    if std::fs::copy(source, destination).is_ok() {
+        restrict_permissions(destination, 0o600);
+    }
+}
+
+/// Restricts permissions on private state. No-op outside Unix.
+fn restrict_permissions(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
 }
 
 pub(crate) fn session_file_path() -> PathBuf {
@@ -33,10 +96,13 @@ pub(crate) fn session_migration_marker_path() -> PathBuf {
 pub(crate) fn save_session_to(path: &Path, session: &SessionData) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
+        restrict_permissions(parent, 0o700);
     }
     let text = serde_json::to_string_pretty(session)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    ide_editor::write_file_atomic(path, &text)
+    ide_editor::write_file_atomic(path, &text)?;
+    restrict_permissions(path, 0o600);
+    Ok(())
 }
 
 pub(crate) fn load_session_from(path: &Path) -> Option<SessionData> {
@@ -45,12 +111,9 @@ pub(crate) fn load_session_from(path: &Path) -> Option<SessionData> {
 }
 
 pub(crate) fn config_file_path() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".config")
-        .join("rstx")
-        .join("config.toml")
+    project_dirs()
+        .map(|dirs| dirs.config_dir().join("config.toml"))
+        .unwrap_or_else(|| PathBuf::from("config.toml"))
 }
 
 pub(crate) fn default_config_text() -> String {
@@ -65,13 +128,16 @@ pub(crate) fn load_or_create_config(path: &Path) -> Config {
     if !path.exists() {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
+            restrict_permissions(parent, 0o700);
         }
         let _ = ide_editor::write_file_atomic(path, &default_config_text());
+        restrict_permissions(path, 0o600);
         return Config::default();
     }
     let Ok(text) = std::fs::read_to_string(path) else {
         return Config::default();
     };
+    restrict_permissions(path, 0o600);
     toml::from_str::<Config>(&text)
         .map(Config::validate)
         .unwrap_or_default()
@@ -148,10 +214,13 @@ pub(crate) fn load_user_config(legacy_root: &Path) -> Config {
 pub(crate) fn save_config_to(path: &Path, config: &Config) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
+        restrict_permissions(parent, 0o700);
     }
     let body =
         toml::to_string_pretty(config).map_err(|error| std::io::Error::other(error.to_string()))?;
-    ide_editor::write_file_atomic(path, &format!("# RSTX (Rust Text) configuration\n{body}"))
+    ide_editor::write_file_atomic(path, &format!("# RSTX (Rust Text) configuration\n{body}"))?;
+    restrict_permissions(path, 0o600);
+    Ok(())
 }
 
 pub(crate) fn config_file_mtime(path: &Path) -> Option<std::time::SystemTime> {
@@ -170,6 +239,104 @@ pub(crate) fn load_recent(root: &Path) -> Vec<PathBuf> {
 pub(crate) fn save_recent(root: &Path, items: &[PathBuf]) {
     if let Ok(text) = serde_json::to_string_pretty(items) {
         let _ = std::fs::create_dir_all(root);
-        let _ = ide_editor::write_file_atomic(&root.join("recent.json"), &text);
+        restrict_permissions(root, 0o700);
+        if ide_editor::write_file_atomic(&root.join("recent.json"), &text).is_ok() {
+            restrict_permissions(&root.join("recent.json"), 0o600);
+        }
+    }
+}
+
+fn trusted_workspaces_path() -> PathBuf {
+    rstx_data_dir().join("trusted-workspaces.json")
+}
+
+fn workspace_key(root: &Path) -> PathBuf {
+    root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+}
+
+fn load_trusted_workspaces(path: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn is_workspace_trusted_in(path: &Path, root: &Path) -> bool {
+    let key = workspace_key(root);
+    load_trusted_workspaces(path)
+        .iter()
+        .any(|workspace| workspace_key(workspace) == key)
+}
+
+pub(crate) fn is_workspace_trusted(root: &Path) -> bool {
+    is_workspace_trusted_in(&trusted_workspaces_path(), root)
+}
+
+fn set_workspace_trusted_in(path: &Path, root: &Path, trusted: bool) {
+    let key = workspace_key(root);
+    let mut workspaces = load_trusted_workspaces(path);
+    workspaces.retain(|workspace| workspace_key(workspace) != key);
+    if trusted {
+        workspaces.push(key);
+    }
+    let Ok(text) = serde_json::to_string_pretty(&workspaces) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        restrict_permissions(parent, 0o700);
+    }
+    if ide_editor::write_file_atomic(path, &text).is_ok() {
+        restrict_permissions(path, 0o600);
+    }
+}
+
+pub(crate) fn set_workspace_trusted(root: &Path, trusted: bool) {
+    set_workspace_trusted_in(&trusted_workspaces_path(), root, trusted);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_workspace_trusted_in, load_trusted_workspaces, set_workspace_trusted_in};
+
+    #[test]
+    fn workspace_trust_is_persisted_per_canonical_path() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is after Unix epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rstx-trust-{}-{nonce}", std::process::id()));
+        let workspace = root.join("workspace");
+        let other = root.join("other");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::create_dir_all(&other).expect("other");
+        let store = root.join("trusted-workspaces.json");
+
+        assert!(!is_workspace_trusted_in(&store, &workspace));
+        set_workspace_trusted_in(&store, &workspace, true);
+        assert!(is_workspace_trusted_in(&store, &workspace));
+        assert!(!is_workspace_trusted_in(&store, &other));
+        // The same directory spelled differently matches after canonicalization.
+        assert!(is_workspace_trusted_in(&store, &workspace.join(".")));
+
+        set_workspace_trusted_in(&store, &workspace, false);
+        assert!(!is_workspace_trusted_in(&store, &workspace));
+        assert_eq!(
+            load_trusted_workspaces(&store),
+            Vec::<std::path::PathBuf>::new()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            set_workspace_trusted_in(&store, &workspace, true);
+            let mode = std::fs::metadata(&store)
+                .expect("trust store metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "trust store must be private");
+        }
+        std::fs::remove_dir_all(&root).expect("remove trust root");
     }
 }

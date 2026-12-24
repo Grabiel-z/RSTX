@@ -963,10 +963,26 @@ pub(crate) fn bottom_panel(
         return panel.into_any_element();
     }
     if ide.ui.panel_tab == PanelTab::Terminal {
+        // Geometry is applied after layout, never during render: `resize`
+        // issues a PTY ioctl and can reflow the whole terminal screen.
         let viewport = window.viewport_size();
-        let cols = ((f32::from(viewport.width) - 330.0) / 8.0).max(20.0) as u16;
-        let rows = (((150.0_f32 - 28.0) / 16.0).max(4.0)) as u16;
-        ide.resize_terminal(cols, rows);
+        let available_width = f32::from(viewport.width)
+            - if ide.ui.sidebar_open {
+                EXPLORER_WIDTH
+            } else {
+                0.0
+            }
+            - 24.0;
+        let cols = (available_width / 8.0).max(20.0) as u16;
+        let rows = ((bottom_panel_height(ide) - 28.0 - 8.0) / 16.0).max(4.0) as u16;
+        if ide.terminal_size() != (cols, rows) {
+            let ide_handle = cx.weak_entity();
+            window.defer(cx, move |_, cx| {
+                ide_handle
+                    .update(cx, |ide, _| ide.resize_terminal(cols, rows))
+                    .ok();
+            });
+        }
         let mut output = div()
             .id("terminal-output")
             .flex_1()
@@ -979,6 +995,7 @@ pub(crate) fn bottom_panel(
             .bg(rgb(theme.background))
             .font_family("DejaVu Sans Mono")
             .text_xs()
+            .line_height(px(16.))
             .text_color(rgb(theme.foreground))
             .cursor_text()
             .on_mouse_down(
@@ -994,12 +1011,7 @@ pub(crate) fn bottom_panel(
             ..Font::default()
         };
         let rows = ide.terminal_rows();
-        let mut visible = rows.iter().collect::<Vec<_>>();
-        while visible.len() > 1 && visible.last().is_some_and(|row| row.text.trim().is_empty()) {
-            visible.pop();
-        }
-        let start = visible.len().saturating_sub(8);
-        for row in &visible[start..] {
+        for row in &rows {
             let runs = terminal_text_runs(row, &font);
             output = output.child(
                 div()

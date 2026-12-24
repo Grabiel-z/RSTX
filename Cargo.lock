@@ -2659,6 +2659,7 @@ checksum = "913a7d294ad056474749152107309fdee3ec17d2482d1ab70fdc61a81c64b9a3"
 name = "ide-app"
 version = "1.0.0"
 dependencies = [
+ "directories",
  "gpui",
  "gpui_platform",
  "ide-cargo",
@@ -2763,6 +2764,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "toml 0.9.12+spec-1.1.0",

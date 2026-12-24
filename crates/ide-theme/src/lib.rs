@@ -10,6 +10,7 @@ pub struct Theme {
     pub panel: u32,
     pub accent: u32,
     pub keyword: u32,
+    #[serde(rename = "type")]
     pub type_color: u32,
     pub function: u32,
     pub string: u32,
@@ -66,30 +67,7 @@ pub fn one_light() -> Theme {
 }
 
 pub fn one_dark_pro() -> Theme {
-    serde_json::from_str(ONE_DARK_PRO_JSON).unwrap_or(Theme {
-        background: 0x282c34,
-        foreground: 0xabb2bf,
-        panel: 0x21252b,
-        accent: 0x61afef,
-        keyword: 0xc678dd,
-        type_color: 0xe5c07b,
-        function: 0x61afef,
-        string: 0x98c379,
-        number: 0xe5c07b,
-        comment: 0x5c6370,
-        doc_comment: 0x8490a3,
-        todo: 0x23a878,
-        fixme: 0xe06c75,
-        question: 0xe5c07b,
-        emphasis: 0x61afef,
-        variable: 0xe06c75,
-        parameter: 0xd19a66,
-        property: 0xe06c75,
-        macro_color: 0xc678dd,
-        module: 0xe5c07b,
-        lifetime: 0x56b6c2,
-        attribute: 0xe5c07b,
-    })
+    serde_json::from_str(ONE_DARK_PRO_JSON).expect("embedded One Dark Pro palette must be valid")
 }
 
 pub fn icon(name: &str) -> Option<&'static [u8]> {
@@ -135,6 +113,12 @@ mod tests {
         assert_eq!(theme.accent, 0x61afef);
         assert_eq!(theme.keyword, 0xc678dd);
         assert_eq!(theme.string, 0x98c379);
+        // Every field of `Theme` is required, so a successful parse proves each
+        // struct field has a matching key in the embedded JSON asset.
+        let parsed: super::Theme =
+            serde_json::from_str(super::ONE_DARK_PRO_JSON).expect("theme asset must match Theme");
+        assert_eq!(parsed.type_color, 0xe5c07b);
+        assert_eq!(parsed.background, theme.background);
     }
 
     #[test]

@@ -1,6 +1,9 @@
 use super::*;
 
 const HOVER_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(450);
+const LSP_START_ATTEMPTS: u32 = 5;
+const LSP_START_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+const LSP_START_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(8);
 
 impl RustIde {
     pub(crate) fn start_lsp_actor(&mut self, server_path: PathBuf, cx: &mut Context<Self>) {
@@ -50,6 +53,12 @@ impl RustIde {
                         }
                         ide.schedule_semantic_tokens(cx);
                     }
+                    LspActorUpdate::StartFailed(message) => {
+                        ide.language.lsp_control = None;
+                        ide.language.lsp_sender = None;
+                        ide.build.tool_error = true;
+                        ide.build.tool_status = message;
+                    }
                 })
                 .ok();
                 this.update(cx, |_, cx| cx.notify()).ok();
@@ -68,14 +77,31 @@ impl RustIde {
                 let _ = sender.send(LspCommand::Open { path, text });
             }
         }
+        let trusted = self.workspace.trusted;
         let actor_task = cx.background_spawn(async move {
             run_tokio_runtime(async move {
-                let mut client = loop {
-                    match LspClient::spawn(&server_path, &root).await {
-                        Ok(client) => break client,
-                        Err(_) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+                let mut trusted = trusted;
+                let mut client = {
+                    let mut attempt = 0;
+                    loop {
+                        match LspClient::spawn(&server_path, &root).await {
+                            Ok(client) => break client,
+                            Err(error) => {
+                                attempt += 1;
+                                if attempt >= LSP_START_ATTEMPTS {
+                                    let _ = updates.send(LspActorUpdate::StartFailed(format!(
+                                        "rust-analyzer could not start after {attempt} attempts: {error}"
+                                    )));
+                                    return;
+                                }
+                                let delay = (LSP_START_BACKOFF * 2u32.pow(attempt - 1))
+                                    .min(LSP_START_BACKOFF_MAX);
+                                tokio::time::sleep(delay).await;
+                            }
+                        }
                     }
                 };
+                client.set_allow_destructive_edits(trusted);
                 install_lsp_control(&client, &updates);
                 let mut version = 1_i32;
                 let mut server_alive = true;
@@ -95,12 +121,20 @@ impl RustIde {
                     };
                     let Some(command) = command else { break; };
                     match command {
+                        LspCommand::SetTrust(value) => {
+                            trusted = value;
+                            client.set_allow_destructive_edits(value);
+                        }
                         LspCommand::Restart { documents } => {
                             if client.restart(&server_path, &root).await.is_err() {
                                 server_alive = false;
+                                let _ = updates.send(LspActorUpdate::StartFailed(
+                                    "rust-analyzer could not be restarted".to_owned(),
+                                ));
                                 continue;
                             }
                             server_alive = true;
+                            client.set_allow_destructive_edits(trusted);
                             install_lsp_control(&client, &updates);
                             for (file, contents) in documents {
                                 if let Ok(uri) = ide_lsp::file_uri(&file) {
@@ -344,10 +378,25 @@ impl RustIde {
             .map(|tab| (tab.path.clone(), tab.buffer.to_string()))
             .collect();
         if sender.send(LspCommand::Restart { documents }).is_ok() {
-            self.build.tool_status = "rust-analyzer restarted".to_owned();
+            self.build.tool_status = "Restarting rust-analyzer".to_owned();
         } else {
             self.build.tool_status = "Could not restart rust-analyzer".to_owned();
         }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_workspace_trust(&mut self, cx: &mut Context<Self>) {
+        let trusted = !self.workspace.trusted;
+        set_workspace_trusted(&self.workspace.root, trusted);
+        self.workspace.trusted = trusted;
+        if let Some(sender) = &self.language.lsp_sender {
+            let _ = sender.send(LspCommand::SetTrust(trusted));
+        }
+        self.ui.status = if trusted {
+            "Workspace trusted".to_owned()
+        } else {
+            "Workspace untrusted".to_owned()
+        };
         cx.notify();
     }
 

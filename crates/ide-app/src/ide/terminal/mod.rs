@@ -46,15 +46,23 @@ impl RustIde {
         self.terminal.session = Some(session);
         self.terminal.output = TerminalEmulator::new(100, 24);
         self.terminal.running = true;
+        self.terminal.generation = self.terminal.generation.wrapping_add(1);
+        let generation = self.terminal.generation;
         cx.spawn(async move |this, cx| {
             while let Some(chunk) = receiver.recv().await {
                 this.update(cx, |ide, cx| {
+                    if ide.terminal.generation != generation {
+                        return;
+                    }
                     ide.terminal.output.process(&chunk);
                     cx.notify();
                 })
                 .ok();
             }
             this.update(cx, |ide, cx| {
+                if ide.terminal.generation != generation {
+                    return;
+                }
                 ide.terminal.running = false;
                 ide.terminal.session = None;
                 cx.notify();
@@ -115,15 +123,42 @@ impl RustIde {
     }
 
     pub(crate) fn resize_terminal(&mut self, cols: u16, rows: u16) {
-        let cols = cols.max(2);
-        let rows = rows.max(1);
-        let changed = self.terminal.session.as_mut().is_some_and(|session| {
-            let previous = session.size();
+        let cols = cols.max(20);
+        let rows = rows.max(4);
+        self.terminal.output.resize(cols, rows);
+        if let Some(session) = self.terminal.session.as_mut() {
             session.resize(cols, rows);
-            previous != (cols, rows)
-        });
-        if changed {
-            self.terminal.output.resize(cols, rows);
+        }
+    }
+
+    /// Current terminal geometry, from the PTY when alive or the screen otherwise.
+    pub(crate) fn terminal_size(&self) -> (u16, u16) {
+        self.terminal
+            .session
+            .as_ref()
+            .map_or_else(|| self.terminal.output.size(), TerminalSession::size)
+    }
+
+    /// Stops the shell and clears the screen; the reader task is fenced by the
+    /// generation counter so it cannot clobber a newer session.
+    #[allow(dead_code)]
+    pub(crate) fn stop_terminal(&mut self, cx: &mut Context<Self>) {
+        self.terminal.generation = self.terminal.generation.wrapping_add(1);
+        self.terminal.session = None;
+        self.terminal.output = TerminalEmulator::new(100, 24);
+        self.terminal.running = false;
+        cx.notify();
+    }
+
+    /// Restarts the shell when the workspace root changes, so the terminal
+    /// never keeps operating on the previous project directory.
+    #[allow(dead_code)]
+    pub(crate) fn restart_terminal(&mut self, cx: &mut Context<Self>) {
+        if self.terminal.session.is_some() || self.terminal.running {
+            self.stop_terminal(cx);
+        }
+        if self.ui.panel_open && self.ui.panel_tab == PanelTab::Terminal {
+            self.start_terminal(cx);
         }
     }
 }

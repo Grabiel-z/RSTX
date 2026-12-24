@@ -26,7 +26,7 @@ use ide_editor::{
 };
 use ide_i18n::{I18n, Language};
 use ide_lsp::LspClient;
-use ide_toolchain::{DataDirectories, install_codelldb, install_rust_analyzer};
+use ide_toolchain::{DataDirectories, install_codelldb, install_rust_analyzer, installed_codelldb};
 use ignore::{WalkBuilder, WalkState};
 use ropey::Rope;
 
@@ -77,6 +77,7 @@ impl RustIde {
         open_file: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Self {
+        migrate_legacy_paths();
         let recent = load_recent(&toolchain.root);
         let config_path = config_file_path();
         let config = load_user_config(&toolchain.root);
@@ -106,41 +107,25 @@ impl RustIde {
         ide.watch_config(cx);
         ide.reload_cargo_center(cx);
         ide.watch_cargo_manifests(cx);
-        let toolchain_task = cx.background_spawn(async move {
-            let analyzer = install_rust_analyzer(&toolchain);
-            let debugger = install_codelldb(&toolchain);
-            (analyzer, debugger)
-        });
-        cx.spawn(async move |this, cx| {
-            let (result, debugger) = toolchain_task.await;
-            this.update(cx, |ide, cx| {
-                match result {
-                    Ok(path) => {
-                        ide.build.tool_status = "RA: Ready".to_owned();
-                        ide.build.tool_error = false;
-                        ide.start_lsp_actor(path, cx);
-                    }
-                    Err(error) => {
-                        ide.build.tool_status = format!("Tool download failed: {error}");
-                        ide.build.tool_error = true;
-                    }
-                }
-                match debugger {
-                    Ok(path) => {
-                        ide.debugger.status_message = Some("LLDB: Ready".to_owned());
-                        ide.start_debug_actor(path, cx);
-                    }
-                    Err(error) => {
-                        ide.debugger.status_message =
-                            Some(format!("CodeLLDB unavailable: {error}"));
-                        ide.build.tool_error = true;
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        // Never download tools without an explicit user action: reuse what is
+        // already installed and let "Tools: Retry Downloads" install the rest.
+        let analyzer = toolchain.rust_analyzer_path();
+        if analyzer.is_file() {
+            ide.build.tool_status = "RA: Ready".to_owned();
+            ide.build.tool_error = false;
+            ide.start_lsp_actor(analyzer, cx);
+        } else {
+            ide.build.tool_status =
+                "rust-analyzer is not installed · run Tools: Retry Downloads".to_owned();
+            ide.build.tool_error = false;
+        }
+        if let Some(debugger) = installed_codelldb(&toolchain) {
+            ide.debugger.status_message = Some("LLDB: Ready".to_owned());
+            ide.start_debug_actor(debugger, cx);
+        } else {
+            ide.debugger.status_message =
+                Some("CodeLLDB is not installed · run Tools: Retry Downloads".to_owned());
+        }
         let scan_root = root.clone();
         let scan = cx.background_spawn(async move { scan_workspace(&scan_root) });
         cx.spawn(async move |this, cx| {

@@ -36,6 +36,9 @@ pub(crate) fn status_bar(ide: &RustIde, cx: &mut Context<RustIde>) -> impl IntoE
     } else {
         ide.preferences.i18n.t("status.lldb_offline").to_owned()
     };
+    let tools_missing = ide.language.lsp_sender.is_none() || ide.debugger.debug_sender.is_none();
+    let downloading = ide.build.tool_status.contains("Downloading");
+    let show_retry = ide.build.tool_error || (tools_missing && !downloading);
     let language_label = match ide
         .active_document()
         .map(|tab| SourceLanguage::from_path(&tab.path))
@@ -71,12 +74,32 @@ pub(crate) fn status_bar(ide: &RustIde, cx: &mut Context<RustIde>) -> impl IntoE
         .child(lldb)
         .child(
             div()
+                .id("workspace-trust")
+                .px_1()
+                .text_size(px(11.))
+                .cursor_pointer()
+                .text_color(rgb(if ide.workspace.trusted {
+                    theme.comment
+                } else {
+                    theme.question
+                }))
+                .child(if ide.workspace.trusted {
+                    ide.preferences.i18n.t("status.trusted").to_owned()
+                } else {
+                    ide.preferences.i18n.t("status.untrusted").to_owned()
+                })
+                .on_click(cx.listener(|ide, _, _, cx| {
+                    ide.execute_command(IdeCommand::ToggleWorkspaceTrust, None, cx);
+                })),
+        )
+        .child(
+            div()
                 .id("retry-tool-download")
                 .px_1()
                 .text_size(px(11.))
                 .cursor_pointer()
                 .text_color(rgb(theme.question))
-                .child(if ide.build.tool_error {
+                .child(if show_retry {
                     ide.preferences.i18n.t("status.retry_download").to_owned()
                 } else {
                     String::new()

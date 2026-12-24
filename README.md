@@ -115,7 +115,7 @@ Limitaciones conocidas del inspector:
 - **Fase 5 — Developer Experience:** mejorar temas, minimap, atajos, gestión de proyectos y experiencia de uso.
 - **Fase 6 — Performance, Distribution & Accessibility:** optimización, distribución, accesibilidad, pruebas prolongadas y preparación de versiones.
 
-Esta rama implementa las funciones principales de la Fase 5. Los temas disponibles se alternan desde **Preferences → Alternar tema de color** o se eligen en `~/.config/rstx/config.toml` con `theme = "one-dark-pro"` o `theme = "one-light"`; nombres desconocidos usan One Dark Pro. Las sesiones se guardan por carpeta de proyecto y el menú **Project → Open Recent Projects** permite volver a proyectos abiertos anteriormente. El cierre de fase aún requiere validación integral de hover con rust-analyzer, accesibilidad y rendimiento del minimapa.
+Esta rama implementa las funciones principales de la Fase 5. Los temas disponibles se alternan desde **Preferences → Alternar tema de color** o se eligen en el `config.toml` del directorio de configuración de la plataforma (en Linux `~/.config/rustlangide/config.toml`) con `theme = "one-dark-pro"` o `theme = "one-light"`; nombres desconocidos usan One Dark Pro. Las sesiones se guardan por carpeta de proyecto y el menú **Project → Open Recent Projects** permite volver a proyectos abiertos anteriormente. El cierre de fase aún requiere validación integral de hover con rust-analyzer, accesibilidad y rendimiento del minimapa.
 
 ## Principios y normas del proyecto
 

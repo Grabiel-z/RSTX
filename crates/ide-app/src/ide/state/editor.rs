@@ -14,6 +14,8 @@ pub(crate) const LINE_CACHE_LIMIT: usize = 256;
 pub(crate) struct LineCacheKey {
     pub(crate) path: PathBuf,
     pub(crate) revision: u64,
+    pub(crate) syntax_version: u64,
+    pub(crate) semantic_revision: u64,
     pub(crate) font_size_bits: u32,
     pub(crate) selections: Vec<(usize, usize)>,
     pub(crate) theme: u64,
@@ -279,6 +281,18 @@ pub(crate) struct EditorState {
     pub(crate) split_scroll: UniformListScrollHandle,
     pub(crate) editor_scroll: UniformListScrollHandle,
     pub(crate) line_cache: RefCell<LineCache>,
+    /// Tabs waiting for the user to save, discard or cancel a close.
+    pub(crate) pending_close: Option<PendingClose>,
+}
+
+/// A close request that was stopped because some tabs have unsaved changes.
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // Consumed by the pending-close UI flow.
+pub(crate) struct PendingClose {
+    pub(crate) tabs: Vec<usize>,
+    /// Workspace to open once the tabs are closed, when the close came from a
+    /// workspace switch.
+    pub(crate) next_workspace: Option<PathBuf>,
 }
 
 impl Default for EditorState {
@@ -292,6 +306,7 @@ impl Default for EditorState {
             split_scroll: UniformListScrollHandle::new(),
             editor_scroll: UniformListScrollHandle::new(),
             line_cache: RefCell::new(LineCache::default()),
+            pending_close: None,
         }
     }
 }

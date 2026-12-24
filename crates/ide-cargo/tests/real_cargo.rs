@@ -610,3 +610,45 @@ async fn real_workspace_inspector_reads_metadata_and_dependency_graph() {
     std::fs::remove_dir_all(&root).expect("remove fixture");
     std::fs::remove_dir_all(&missing_lock).expect("remove fixture");
 }
+
+#[tokio::test]
+async fn metadata_and_discovery_never_rewrite_the_lockfile() {
+    let root = create_inspector_workspace_fixture();
+    let lock = root.join("Cargo.lock");
+    let before = std::fs::read(&lock).expect("fixture lockfile exists");
+
+    let project = load_metadata(&root).await.expect("metadata loads");
+    assert_eq!(
+        before,
+        std::fs::read(&lock).expect("lockfile still exists"),
+        "load_metadata must not modify Cargo.lock"
+    );
+
+    let _discovered = discover_tests(&project, None)
+        .await
+        .expect("discovery succeeds with an up-to-date lockfile");
+    assert_eq!(
+        before,
+        std::fs::read(&lock).expect("lockfile still exists"),
+        "discover_tests must not modify Cargo.lock"
+    );
+
+    // A stale lock must produce a Cargo error instead of being rewritten.
+    let manifest = root.join("app/Cargo.toml");
+    let mut contents = std::fs::read_to_string(&manifest).expect("app manifest");
+    contents.push_str("\n[dev-dependencies]\nhelper = { path = \"../helper\" }\n");
+    std::fs::write(&manifest, contents).expect("stale app manifest");
+    let stale = discover_tests(&project, None)
+        .await
+        .expect_err("stale lockfile is reported, not rewritten");
+    assert!(
+        stale.to_string().contains("--locked") || stale.to_string().contains("lock file"),
+        "unexpected error: {stale}"
+    );
+    assert_eq!(
+        before,
+        std::fs::read(&lock).expect("lockfile still exists"),
+        "discovery must leave a stale Cargo.lock untouched"
+    );
+    std::fs::remove_dir_all(&root).expect("remove fixture");
+}

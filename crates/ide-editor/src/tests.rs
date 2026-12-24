@@ -611,3 +611,101 @@ fn tree_sitter_folds_rust_blocks_and_maps_visible_lines() {
     assert_eq!(super::actual_to_visible_line(3, &hidden), 1);
     assert_eq!(super::actual_to_visible_line(5, &hidden), 3);
 }
+
+#[test]
+fn line_actions_preserve_crlf_terminators_and_text_length() {
+    let mut buffer = EditorBuffer::new("one\r\ntwo\r\nthree\r\n");
+    buffer.move_cursor(5, false);
+    buffer.move_lines(true).expect("line moves up");
+    assert_eq!(buffer.to_string(), "two\r\none\r\nthree\r\n");
+    buffer.move_lines(false).expect("line moves down");
+    assert_eq!(buffer.to_string(), "one\r\ntwo\r\nthree\r\n");
+
+    // The phantom line after a final newline cannot be moved down into.
+    let mut single = EditorBuffer::new("a\n");
+    single.move_cursor(0, false);
+    assert!(single.move_lines(false).is_none());
+    assert_eq!(single.to_string(), "a\n");
+
+    let mut duplicate = EditorBuffer::new("abc\r\ndef");
+    duplicate.move_cursor(6, false);
+    duplicate
+        .duplicate_line_or_selection()
+        .expect("duplicate last line");
+    assert_eq!(duplicate.to_string(), "abc\r\ndef\r\ndef");
+}
+
+#[test]
+fn toggle_line_comment_preserves_doc_comments_and_skips_commented_lines() {
+    let mut buffer = EditorBuffer::new("/// docs\n//! module\n");
+    buffer.move_cursor(0, false);
+    buffer.move_cursor(buffer.to_string().chars().count(), true);
+    buffer.toggle_line_comment().expect("uncomment doc lines");
+    assert_eq!(buffer.to_string(), "docs\nmodule\n");
+
+    let mut mixed = EditorBuffer::new("// already\nlet x = 1;\n");
+    mixed.move_cursor(0, false);
+    mixed.move_cursor(mixed.to_string().chars().count(), true);
+    mixed.toggle_line_comment().expect("comment mixed lines");
+    assert_eq!(mixed.to_string(), "// already\n// let x = 1;\n");
+    mixed.toggle_line_comment().expect("uncomment lines");
+    assert_eq!(mixed.to_string(), "already\nlet x = 1;\n");
+
+    let mut separator = EditorBuffer::new("//// section\n");
+    separator.move_cursor(0, false);
+    separator.toggle_line_comment().expect("toggle separator");
+    assert_eq!(separator.to_string(), "// section\n");
+    separator.toggle_line_comment().expect("toggle again");
+    assert_eq!(separator.to_string(), "section\n");
+}
+
+#[test]
+fn merge_syntax_spans_prefers_semantics_and_keeps_nested_base_captures() {
+    let span = |range: std::ops::Range<usize>, kind| SyntaxSpan {
+        range,
+        kind,
+        modifiers: SemanticModifiers::default(),
+    };
+    // Nested tree-sitter captures: a function body containing a parameter.
+    let base = vec![
+        span(0..20, TokenKind::Function),
+        span(5..10, TokenKind::Parameter),
+    ];
+    let semantic = vec![span(0..8, TokenKind::Method)];
+    let merged = super::merge_syntax_spans(&base, &semantic);
+    // Semantic wins 0..8; the parameter still wins inside 8..10; the parent
+    // function still covers 10..20.
+    assert_eq!(
+        merged,
+        vec![
+            span(0..8, TokenKind::Method),
+            span(8..10, TokenKind::Parameter),
+            span(10..20, TokenKind::Function),
+        ]
+    );
+    // Adjacent spans with equal kind and modifiers are coalesced.
+    let merged = super::merge_syntax_spans(
+        &[
+            span(0..4, TokenKind::Keyword),
+            span(4..8, TokenKind::Keyword),
+        ],
+        &[span(2..6, TokenKind::Keyword)],
+    );
+    assert_eq!(merged, vec![span(0..8, TokenKind::Keyword)]);
+}
+
+#[test]
+fn horizontal_movement_collapses_selections_to_the_matching_edge() {
+    let mut buffer = EditorBuffer::new("abcdef");
+    buffer.move_cursor(5, false);
+    buffer.move_cursor(2, true);
+    buffer.move_horizontal(true, false);
+    assert_eq!(buffer.cursor(), 5);
+    assert_eq!(buffer.selection(), None);
+
+    buffer.move_cursor(5, false);
+    buffer.move_cursor(2, true);
+    buffer.move_horizontal(false, false);
+    assert_eq!(buffer.cursor(), 2);
+    assert_eq!(buffer.selection(), None);
+}

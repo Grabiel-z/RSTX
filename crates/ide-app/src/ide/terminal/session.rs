@@ -8,6 +8,7 @@ pub(crate) struct TerminalSession {
     child: Box<dyn Child + Send + Sync>,
     cols: u16,
     rows: u16,
+    closed: bool,
 }
 
 impl TerminalSession {
@@ -61,6 +62,7 @@ impl TerminalSession {
                 child,
                 cols,
                 rows,
+                closed: false,
             },
             receiver,
         ))
@@ -94,6 +96,10 @@ impl TerminalSession {
     }
 
     pub(crate) fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

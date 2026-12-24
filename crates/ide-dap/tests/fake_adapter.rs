@@ -374,3 +374,27 @@ sys.stdout.buffer.flush()
     let error = adapter.initialize().await.expect_err("missing length");
     assert!(error.to_string().contains("Content-Length"), "{error}");
 }
+
+#[tokio::test]
+async fn waiting_for_an_event_that_never_arrives_times_out() {
+    if !python_available() {
+        eprintln!("skipping fake adapter test: python3 is unavailable");
+        return;
+    }
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let log = directory.path().join("dap.log");
+    let mut adapter = spawn_fake(&log).await;
+    let started = std::time::Instant::now();
+    let error = adapter
+        .wait_for_any_event_timeout(&["never-sent"], Duration::from_millis(300))
+        .await
+        .expect_err("waiting forever for an event must time out");
+    assert!(error.to_string().contains("timed out"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // A timed-out wait must leave the stream usable.
+    adapter
+        .initialize()
+        .await
+        .expect("initialize after timeout");
+    adapter.kill().await;
+}

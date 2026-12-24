@@ -1,4 +1,11 @@
 use super::*;
+use std::time::Duration;
+
+/// Upper bound for any single LSP round trip, including `initialize`.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for server notifications kept while they have no consumer.
+const MAX_PENDING_NOTIFICATIONS: usize = 256;
 
 pub struct LspClient {
     child: Child,
@@ -12,6 +19,12 @@ pub struct LspClient {
     workspace_resource_updates: Vec<WorkspaceResourceUpdate>,
     incremental_sync: bool,
     capabilities: ServerCapabilities,
+    request_timeout: Duration,
+    /// Set when the stream may hold a partially written frame; every later
+    /// request fails fast instead of corrupting the protocol.
+    poisoned: bool,
+    /// Whether `workspace/applyEdit` may create, rename or delete files.
+    allow_destructive_edits: bool,
 }
 
 #[derive(Clone)]
@@ -42,9 +55,13 @@ impl LspHandle {
 
 impl LspClient {
     pub async fn restart(&mut self, server: &Path, workspace: &Path) -> Result<()> {
+        // Stop the previous server before starting the replacement: two
+        // rust-analyzer processes must never overlap. If the replacement
+        // fails to start, `self` is left stopped and the caller must rebuild
+        // the client (the actor reports `StartFailed` and keeps a manual retry).
+        self.stop().await.ok();
         let replacement = Self::spawn(server, workspace).await?;
-        let previous = std::mem::replace(self, replacement);
-        let _ = previous.shutdown().await;
+        *self = replacement;
         Ok(())
     }
 
@@ -58,6 +75,7 @@ impl LspClient {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .context("could not start language server")?;
         let input = child
@@ -101,6 +119,9 @@ impl LspClient {
             workspace_resource_updates: Vec::new(),
             incremental_sync: false,
             capabilities: ServerCapabilities::default(),
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            poisoned: false,
+            allow_destructive_edits: true,
         };
         let root_uri = workspace_uri;
         let initialize: Value = client
@@ -633,7 +654,10 @@ impl LspClient {
                         serde_json::from_value::<WorkspaceEdit>(edit)
                             .context("invalid workspace/applyEdit payload")
                     })
-                    .and_then(|edit| self.apply_workspace_text_edit(edit));
+                    .and_then(|edit| {
+                        ensure_edit_allowed(self.allow_destructive_edits, &edit)?;
+                        self.apply_workspace_text_edit(edit)
+                    });
                 let response = match result {
                     Ok(()) => json!({"applied": true}),
                     Err(error) => json!({"applied": false, "failureReason": error.to_string()}),
@@ -652,9 +676,18 @@ impl LspClient {
                 .await;
         }
         if !process_diagnostics(&message, &mut self.diagnostics) {
-            self.notifications.push(message);
+            self.push_notification(message);
         }
         Ok(())
+    }
+
+    /// Queues a server notification, dropping the oldest one past the cap:
+    /// nothing consumes them yet, so the queue must stay bounded.
+    fn push_notification(&mut self, message: Value) {
+        if self.notifications.len() >= MAX_PENDING_NOTIFICATIONS {
+            self.notifications.remove(0);
+        }
+        self.notifications.push(message);
     }
 
     fn apply_workspace_text_edit(&mut self, edit: WorkspaceEdit) -> Result<()> {
@@ -689,19 +722,38 @@ impl LspClient {
         Ok(())
     }
 
-    pub async fn shutdown(mut self) -> Result<()> {
-        let _: Value = self.request("shutdown", Value::Null).await?;
-        self.notify("exit", Value::Null).await?;
-        let status = self
-            .child
-            .wait()
+    /// Replaces the per-request timeout. Useful for tests and short probes.
+    pub fn set_request_timeout(&mut self, timeout: Duration) {
+        self.request_timeout = timeout;
+    }
+
+    /// Controls whether `workspace/applyEdit` may create, rename or delete
+    /// files. The application disables it for untrusted workspaces.
+    pub fn set_allow_destructive_edits(&mut self, allow: bool) {
+        self.allow_destructive_edits = allow;
+    }
+
+    /// Politely stops the server, killing it if it does not exit in time.
+    async fn stop(&mut self) -> Result<()> {
+        let _ = tokio::time::timeout(
+            SHUTDOWN_TIMEOUT,
+            self.request::<Value>("shutdown", Value::Null),
+        )
+        .await;
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.notify("exit", Value::Null)).await;
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, self.child.wait())
             .await
-            .context("could not wait for LSP shutdown")?;
-        if status.success() {
-            Ok(())
-        } else {
-            bail!("language server exited with {status}")
+            .is_err()
+        {
+            let _ = self.child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
         }
+        Ok(())
+    }
+
+    pub async fn shutdown(mut self) -> Result<()> {
+        self.stop().await?;
+        Ok(())
     }
 
     async fn notify(&mut self, method: &str, params: Value) -> Result<()> {
@@ -720,15 +772,32 @@ impl LspClient {
         params: Value,
     ) -> Result<T> {
         let id = request_id.unwrap_or_else(|| self.handle.allocate_request_id());
-        self.write_message(
-            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+        if self.poisoned {
+            bail!("language server connection is no longer usable");
+        }
+        let timeout = self.request_timeout;
+        // One deadline for the whole round trip: a server that keeps sending
+        // unrelated messages cannot extend the request forever.
+        let deadline = tokio::time::Instant::now() + timeout;
+        let write = tokio::time::timeout_at(
+            deadline,
+            self.write_message(
+                &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+            ),
         )
-        .await?;
+        .await;
+        if write.is_err() {
+            // A partially written frame desynchronizes the protocol: poison
+            // the client so no later request reuses this stream.
+            self.poisoned = true;
+            let _ = self.child.start_kill();
+        }
+        write
+            .map_err(|_| anyhow::anyhow!("LSP request {method} timed out after {timeout:?}"))??;
         loop {
-            let message = self
-                .messages
-                .recv()
+            let message = tokio::time::timeout_at(deadline, self.messages.recv())
                 .await
+                .map_err(|_| anyhow::anyhow!("LSP request {method} timed out after {timeout:?}"))?
                 .context("language server message reader stopped")?
                 .map_err(|error| anyhow::anyhow!(error))?;
             if message.get("method").and_then(Value::as_str)
@@ -747,7 +816,7 @@ impl LspClient {
                 continue;
             }
             if message.get("method").is_some() && message.get("id").is_none() {
-                self.notifications.push(message);
+                self.push_notification(message);
                 continue;
             }
             if message.get("id").and_then(Value::as_u64) != Some(id) {

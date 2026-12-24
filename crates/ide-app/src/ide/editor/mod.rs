@@ -548,12 +548,13 @@ impl RustIde {
         let text = tab.buffer.to_string();
         let cursor = tab.buffer.cursor();
         let byte_cursor = char_to_byte(&text, cursor.min(text.chars().count()));
+        let search_start = forward_search_start(&text, byte_cursor);
         let found = if backwards {
             text[..byte_cursor].rfind(&query)
         } else {
-            text[byte_cursor.saturating_add(1).min(text.len())..]
+            text[search_start..]
                 .find(&query)
-                .map(|index| index + byte_cursor.saturating_add(1).min(text.len()))
+                .map(|index| index + search_start)
         };
         if let Some(byte) = found {
             let start_char = text[..byte].chars().count();
@@ -636,5 +637,34 @@ impl RustIde {
             }
         }
         cx.notify();
+    }
+}
+
+/// Byte offset where a forward search starts: just past the character under
+/// the cursor. Snaps to a character boundary so it can never split UTF-8.
+fn forward_search_start(text: &str, byte_cursor: usize) -> usize {
+    let mut start = byte_cursor.min(text.len());
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..]
+        .chars()
+        .next()
+        .map_or(start, |character| start + character.len_utf8())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::forward_search_start;
+
+    #[test]
+    fn forward_search_start_never_splits_multibyte_characters() {
+        let text = "a🦀b";
+        assert_eq!(forward_search_start(text, 0), 1);
+        assert_eq!(forward_search_start(text, 1), 5);
+        assert!(text.is_char_boundary(forward_search_start(text, 1)));
+        // A cursor inside a multibyte character snaps to the next boundary.
+        assert_eq!(forward_search_start(text, 2), 6);
+        assert_eq!(forward_search_start(text, text.len()), text.len());
     }
 }
